@@ -5643,6 +5643,14 @@ def _c89_argument_is_a_statement_object(node, assignments_by_scope, scope_id="",
                 return False
     head = node
     while isinstance(head.func, ast.Attribute) and head.func.attr in CWE89_STATEMENT_CHAIN_METHODS:
+        # `update` and `delete` are chain methods (Postgres upsert builders) AND constructors. A
+        # receiver that is itself a call means a chain step (`stmt.update(...)`); a module-shaped
+        # receiver means the builder itself (`sqlalchemy.update(T)`, `sa.delete(T)`) -- strip past
+        # that one and the proof loses its constructor, which is how `sa.update(...).where(...)`
+        # used to stay loud.
+        if (not isinstance(head.func.value, ast.Call)
+                and (dotted_name(head.func) or "").rsplit(".", 1)[-1] in CWE89_STATEMENT_CONSTRUCTORS):
+            break
         head = head.func.value
         if not isinstance(head, ast.Call):
             return False
@@ -6074,6 +6082,20 @@ CWE862_PERMISSIONS_WITHOUT_A_CHECK = frozenset({"AllowAny"})
 # `request`, reports just as loudly as one named `*View`, so the marker set is what makes the clause
 # safe rather than the name of anything.
 CWE862_HTTP_VIEW_SUFFIXES = frozenset({"View", "APIView", "Endpoint", "ViewSet"})
+# Sentry's API endpoint bases carry the permission machinery through inheritance: `Endpoint.get()`
+# dispatches under the class's `permission_classes` (or the defaults) before any view body runs, so
+# a subclass is guarded even when the base lives in another module (`sentry.api.base`). An explicit
+# opt-out (`permission_classes = ()`) still outranks this proof -- `_c862_class_disables_permissions`.
+CWE862_SENTRY_ENDPOINT_BASES = frozenset({
+    "Endpoint", "OrganizationEndpoint", "ProjectEndpoint", "TeamEndpoint", "UserEndpoint",
+    "RegionSiloEndpoint", "ControlSiloEndpoint", "EnvironmentEndpoint", "ReleaseEndpoint",
+    "IntegrationEndpoint",
+})
+# Non-view helper trees (Sentry/Airflow arena traces): module directories and file names whose
+# functions are internal machinery, not dispatched views, unless they show a route decorator or a
+# view/Endpoint base. Checked against the dotted module name AND a path spelling alike.
+CWE862_HELPER_MODULE_DIRS = ("helpers", "auth")
+CWE862_HELPER_MODULE_FILE_SUFFIXES = ("authentication", "_helper")
 # The names a framework dispatches on. Django/DRF calls a view's `get`/`post`/`put`/`patch`/`delete`
 # and Flask's `MethodView` the same way; `dispatch` is the router entry every one of them funnels
 # through, and `process_request`/`process_view`/`process_exception` are Django middleware hooks that
@@ -18395,6 +18417,62 @@ class TaintTracker:
                     return True
         return False
 
+    def _c862_class_extends_a_framework_endpoint(self, cls: ast.ClassDef) -> bool:
+        """True for a subclass of a named Sentry-style API endpoint base.
+
+        Name-based on the written base (bare or dotted, `sentry.api.base.Endpoint` and `Endpoint`
+        both read as `Endpoint`) -- this is exactly the case an in-file resolution cannot see, the
+        base lives in another module (or in a package that was never scanned). The permission
+        machinery is a property of that framework contract, not of this file.
+        """
+        return any((dotted_name(base) or "").rsplit(".", 1)[-1] in CWE862_SENTRY_ENDPOINT_BASES
+                   for base in cls.bases)
+
+    def _c862_function_is_a_nonview_helper_in_helper_module(self, call: ast.Call, mod_name: str) -> bool:
+        """True for internal machinery inside `*/helpers/*`, `*/auth/*`, `authentication.py`, `*_helper.py`.
+
+        The charge against a view is that nobody checked who may call it. A helper called by a view
+        has no such decision to miss -- the view carries it -- and a module in the helper trees above
+        is that shape by construction. Two things still make a function a view for this purpose and
+        keep it loud: a route decorator on the function, or a class that ends in a view suffix,
+        subclasses one, or extends a framework endpoint base. Module-level (flat) bodies are never
+        exempted here: that is the blessed Flask/Django view shape.
+        """
+        norm = str(mod_name or "").replace("\\", "/").lower()
+        segments = [s for s in norm.replace("/", ".").split(".") if s]
+        if not segments:
+            return False
+        if (not any(s in CWE862_HELPER_MODULE_DIRS for s in segments[:-1])
+                and not segments[-1].endswith(tuple(CWE862_HELPER_MODULE_FILE_SUFFIXES))
+                and not any(s.endswith(".py") and s.removesuffix(".py").endswith(
+                    tuple(CWE862_HELPER_MODULE_FILE_SUFFIXES)) for s in segments)):
+            return False
+        func = None
+        classes: list[ast.ClassDef] = []
+        current = getattr(call, "parent", None)
+        while current is not None:
+            if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if func is None:
+                    func = current
+            elif isinstance(current, ast.ClassDef):
+                classes.append(current)
+            current = getattr(current, "parent", None)
+        if func is None:
+            return False
+        for decorator in func.decorator_list:
+            target = decorator.func if isinstance(decorator, ast.Call) else decorator
+            if (dotted_name(target) or "").rsplit(".", 1)[-1] in CWE862_HTTP_ROUTE_DECORATORS:
+                return False
+        for cls in classes:
+            if cls.name.endswith(tuple(CWE862_HTTP_VIEW_SUFFIXES)):
+                return False
+            if self._c862_class_extends_a_framework_endpoint(cls):
+                return False
+            for base in cls.bases:
+                if (dotted_name(base) or "").rsplit(".", 1)[-1].endswith(tuple(CWE862_HTTP_VIEW_SUFFIXES)):
+                    return False
+        return True
+
     def _c862_scope_is_guarded_or_off_http(self, call: ast.Call, mod_name: str) -> bool:
         """True when an object fetch is behind a declared permission class, or has no HTTP caller."""
         func = None
@@ -18431,6 +18509,12 @@ class TaintTracker:
             # The Django/NetBox spelling of the identical proof: the guard is a mixin base, not a
             # tuple, and the same opt-out (`permission_classes = ()`) still outranks it.
             if (self._c862_class_inherits_an_authorisation_mixin(cls)
+                    and not self._c862_class_disables_permissions(cls)):
+                return True
+            # The imported-base case the in-file walks cannot see: the permission machinery arrives
+            # through `sentry.api.base.Endpoint` (another module), so the written base name is the
+            # whole proof. The explicit opt-out still outranks it.
+            if (self._c862_class_extends_a_framework_endpoint(cls)
                     and not self._c862_class_disables_permissions(cls)):
                 return True
         # DRF routes an `@action` method through the ViewSet/APIView that owns it, and that class's
@@ -29973,6 +30057,8 @@ class TaintTracker:
                                     break
                             if (not has_owner_param and not has_owner_check
                                     and not scope_is_guarded_or_off_http
+                                    and not self._c862_function_is_a_nonview_helper_in_helper_module(
+                                        node, mod_name)
                                     and self._c862_scope_is_http_entrypoint(node, scope_id)):
                                 # One finding per view, not one per object fetch: a view that reads
                                 # three rows by client-supplied id has one authorisation gap, while
@@ -37358,6 +37444,21 @@ class TaintTracker:
                         return True
                 return any(_expr_reads_client_input(elt, scope_id, lineno, depth + 1)
                            for elt in expr.elts)
+            if isinstance(expr, ast.Dict):
+                # `reverse('detail', kwargs={"pk": pk})` is the dict spelling of the same
+                # route-parameter list: a kwarg table carries exactly what its values carry.
+                # A `**`-unpack, a non-literal key, or a `self.`-rooted value keeps the same
+                # fail-closed exception the list branch holds.
+                if any(not isinstance(key, ast.Constant) for key in expr.keys):
+                    return True
+                for value in expr.values:
+                    cursor = value
+                    while isinstance(cursor, ast.Attribute):
+                        cursor = cursor.value
+                    if isinstance(cursor, ast.Name) and cursor.id in ("self", "cls"):
+                        return True
+                return any(_expr_reads_client_input(value, scope_id, lineno, depth + 1)
+                           for value in expr.values)
             if isinstance(expr, ast.Call):
                 dname = dotted_name(expr.func) or ""
                 short = dname.rsplit(".", 1)[-1]
@@ -37493,6 +37594,19 @@ class TaintTracker:
                 return True
             if _is_safe_route_expr(target, scope_id, lineno):
                 return True
+            if isinstance(target, ast.Name):
+                # Local-variable resolution: `target = url_for(...)`, `nxt = "/orders/" + pk`,
+                # `t = reverse("x", kwargs={...})`. The safety proof belongs to the assigned
+                # expression, not to the name; an assigned value that reads client input never
+                # gets here, so `target = request.GET.get('next')` stays loud.
+                record = _assigned_value(target.id, scope_id, lineno)
+                if record is not None:
+                    resolved = record.value_node
+                    if (not _expr_reads_client_input(resolved, record.scope_id, record.lineno)
+                            and (_is_safe_route_expr(resolved, record.scope_id, record.lineno)
+                                 or _same_origin_relative_target(resolved, record.scope_id, record.lineno)
+                                 or _anchored_internal_template(resolved, record.scope_id, record.lineno))):
+                        return True
             if _same_origin_relative_target(target, scope_id, lineno):
                 return True
             if _anchored_internal_template(target, scope_id, lineno):
