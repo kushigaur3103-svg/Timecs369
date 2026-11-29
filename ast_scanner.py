@@ -7574,11 +7574,11 @@ def _normalise_parser_mode(parser_mode) -> str:
 def _normalize_future_py_syntax(source: str) -> str:
     out = []
     for line in source.splitlines(keepends=True):
-        st = line.lstrip(" 	")
+        st = line.lstrip(" \t")
         ind = line[:len(line) - len(st)]
-        if st.startswith(("lazy ", "lazy	")):
-            al = st[4:].lstrip(" 	")
-            if al.startswith(("import ", "import	", "from ", "from	")):
+        if st.startswith(("lazy ", "lazy\t")):
+            al = st[4:].lstrip(" \t")
+            if al.startswith(("import ", "import\t", "from ", "from\t")):
                 line = ind + al
         elif st.startswith("except ") and not st.startswith(("except (", "except*")):
             body, sep, com = st.partition("#")
@@ -7588,12 +7588,12 @@ def _normalize_future_py_syntax(source: str) -> str:
                 if "," in cl and " as " not in cl and "(" not in cl:
                     line = ind + "except (" + cl + "):" + body[len(rs):] + sep + com
         elif st.startswith("type ") and "=" in st:
-            rest = st[5:].lstrip(" 	")
+            rest = st[5:].lstrip(" \t")
             nm = ""
             for ch in rest:
                 if ch.isalnum() or ch == "_": nm += ch
                 else: break
-            aft = rest[len(nm):].lstrip(" 	")
+            aft = rest[len(nm):].lstrip(" \t")
             if nm and aft.startswith(("=", "[")):
                 line = ind + nm + " " + st[st.find("="):]
         out.append(line)
