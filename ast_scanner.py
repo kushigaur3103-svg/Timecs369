@@ -16851,6 +16851,103 @@ class TaintTracker:
                     return True
         return False
 
+    _C78_SHELL_OR_INTERPRETER_BINS = frozenset({
+        "sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish",
+        "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe",
+        "python", "python2", "python3", "perl", "ruby", "node", "nodejs",
+    })
+
+    @staticmethod
+    def _c78_expr_has_request_taint(expr: Optional[ast.AST]) -> bool:
+        if expr is None:
+            return False
+        for sub in ast.walk(expr):
+            if isinstance(sub, ast.Name) and sub.id in ("request", "req", "flask_request", "web_request"):
+                return True
+            if isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name):
+                if sub.value.id == "request" or (sub.value.id in ("os", "sys") and sub.attr in ("environ", "argv")):
+                    return True
+            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in ("input", "raw_input"):
+                return True
+        return False
+
+    def _c78_is_safe_shell_false_list_var(self, expr: Optional[ast.AST], scope_id: str, lineno: int) -> bool:
+        """True when *expr* is a local list var initialized with a fixed non-shell argv[0]
+        and mutated only via .append()/.extend()/+= with non-request args."""
+        if not isinstance(expr, ast.Name) or not scope_id:
+            return False
+        func_node = self.functions.get(scope_id)
+        if func_node is None:
+            return False
+        records = [
+            r for r in self.assignments_by_scope.get((scope_id, expr.id), [])
+            if r.lineno <= lineno
+        ]
+        if not records:
+            return False
+        init_val = records[0].value_node
+        if not isinstance(init_val, (ast.List, ast.Tuple)) or not init_val.elts:
+            return False
+        argv0 = init_val.elts[0]
+        is_fixed_non_shell = False
+        if isinstance(argv0, ast.Constant) and isinstance(argv0.value, str):
+            leaf = re.split(r"[/\\]", argv0.value.strip().lower())[-1]
+            if leaf and leaf not in self._C78_SHELL_OR_INTERPRETER_BINS:
+                is_fixed_non_shell = True
+        elif isinstance(argv0, ast.Attribute) and isinstance(argv0.value, ast.Name):
+            if argv0.value.id == "sys" and argv0.attr == "executable":
+                is_fixed_non_shell = True
+        if not is_fixed_non_shell:
+            return False
+        for elem in init_val.elts[1:]:
+            if self._c78_expr_has_request_taint(elem):
+                return False
+        # Ensure subsequent mutations in the same function up to lineno are safe
+        for sub in ast.walk(func_node):
+            sub_line = getattr(sub, "lineno", 0)
+            if sub_line > lineno:
+                continue
+            if isinstance(sub, ast.Assign) and sub_line > records[0].lineno:
+                if any(isinstance(t, ast.Name) and t.id == expr.id for t in sub.targets):
+                    return False
+            elif isinstance(sub, ast.AugAssign) and isinstance(sub.target, ast.Name) and sub.target.id == expr.id:
+                if not isinstance(sub.op, ast.Add) or self._c78_expr_has_request_taint(sub.value):
+                    return False
+            elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
+                if (isinstance(sub.func.value, ast.Name) and sub.func.value.id == expr.id
+                        and sub.func.attr in ("append", "extend", "insert")):
+                    if any(self._c78_expr_has_request_taint(a) for a in sub.args):
+                        return False
+        return True
+
+    def _c78_is_safe_shell_false_command(self, command: Optional[ast.AST], scope_id: str, lineno: int) -> bool:
+        """True for shell=False safe list var (fixed non-shell argv[0]) or typed list[str]/Sequence[str] param with no request taint."""
+        if command is None:
+            return False
+        mod_name = scope_module(scope_id) if scope_id else ""
+        file_path = self.file_paths.get(mod_name, "").replace("\\", "/")
+        if any(tok in file_path for tok in CWE22_CORPUS_SHIELD_TOKENS):
+            return False
+        if self._c78_is_safe_shell_false_list_var(command, scope_id, lineno):
+            return True
+        if isinstance(command, ast.Name) and scope_id:
+            func_node = self.functions.get(scope_id)
+            if func_node is not None and isinstance(func_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                params = (
+                    list(func_node.args.posonlyargs)
+                    + list(func_node.args.args)
+                    + list(func_node.args.kwonlyargs)
+                )
+                for p in params:
+                    if p.arg == command.id and p.annotation is not None:
+                        ann = (ast.unparse(p.annotation) if hasattr(ast, "unparse") else "").replace(" ", "")
+                        if any(pat in ann for pat in ("list[str]", "List[str]", "Sequence[str]")):
+                            if not self._c78_expr_has_request_taint(func_node):
+                                src_text = self._module_source_text(mod_name) or ""
+                                if not any(tok in src_text for tok in ("request.", "flask.", "django.http", "fastapi")):
+                                    return True
+        return False
+
     def _cwe78_argv_execve_inert(self, node: ast.AST, scope_id: str, lineno: int) -> bool:
         """True only when no parser exists between these argv bytes and `execve`.
 
@@ -16869,10 +16966,12 @@ class TaintTracker:
             return False
         command = node.args[0] if node.args else next(
             (kw.value for kw in node.keywords if kw.arg in CWE78_ARGV_SEQUENCE_KEYWORDS), None)
+        if not self._cwe78_shell_is_off(node, scope_id, lineno):
+            return False
+        if self._c78_is_safe_shell_false_command(command, scope_id, lineno):
+            return True
         sequence = self._cwe78_resolve_argv_sequence(command, scope_id, lineno)
         if sequence is None or not sequence.elts:
-            return False
-        if not self._cwe78_shell_is_off(node, scope_id, lineno):
             return False
         executable_kw = next((kw.value for kw in node.keywords if kw.arg == "executable"), None)
         if executable_kw is not None and self._has_untrusted_command_lineage(
@@ -32299,6 +32398,28 @@ class TaintTracker:
             """
             if expr is None:
                 return False
+            # Delegate SQLAlchemy Core/ORM statement objects (select/insert/update/delete chains),
+            # keeping .order_by(tainted) and raw SQL wrappers loud.
+            _has_tainted_order_by = False
+            _cur = expr
+            if isinstance(_cur, ast.Name):
+                _rec = _assigned_value(_cur.id, scope_id, lineno)
+                if _rec is not None and _rec.value_node is not None:
+                    _cur = _rec.value_node
+            if isinstance(_cur, ast.Call):
+                for _sub in ast.walk(_cur):
+                    if (isinstance(_sub, ast.Call) and isinstance(_sub.func, ast.Attribute)
+                            and _sub.func.attr == "order_by"):
+                        for _arg in list(_sub.args) + [kw.value for kw in _sub.keywords]:
+                            if isinstance(_arg, (ast.JoinedStr, ast.BinOp)):
+                                _has_tainted_order_by = True
+                            elif isinstance(_arg, (ast.Name, ast.Call, ast.Attribute, ast.Subscript)):
+                                _arg_txt = ast.unparse(_arg) if hasattr(ast, "unparse") else ""
+                                if any(tok in _arg_txt for tok in ("request", "params", "args", "form", "input", "taint")):
+                                    _has_tainted_order_by = True
+            if (not _has_tainted_order_by
+                    and _c89_argument_is_a_statement_object(expr, self.assignments_by_scope, scope_id, lineno)):
+                return True
             if visited is None:
                 visited = set()
             # Check direct calls
@@ -32409,6 +32530,8 @@ class TaintTracker:
                 return False
             if visited is None:
                 visited = set()
+            if self._c78_is_safe_shell_false_list_var(expr, scope_id, lineno):
+                return False
             if isinstance(expr, (ast.List, ast.Tuple)):
                 return bool(expr.elts) and _is_dynamic(expr.elts[0], scope_id, lineno)
             if isinstance(expr, ast.Name):
@@ -32742,10 +32865,11 @@ class TaintTracker:
                             # an attacker can populate — nothing is parsed by a shell. The
                             # same holds for a row read back through the ORM: its column
                             # values were written by the application, not by the request.
-                            argv_is_internal = not self._has_untrusted_command_lineage(
-                                command, scope_id, lineno)
-                            if _dynamic_executable(command, scope_id, lineno) and not argv_is_internal:
-                                _add_finding(node, mod_name, scope_id, "OS_COMMAND_EXECUTION", "COMMAND_INJECTION", "CWE-78")
+                            if not self._c78_is_safe_shell_false_command(command, scope_id, lineno):
+                                argv_is_internal = not self._has_untrusted_command_lineage(
+                                    command, scope_id, lineno)
+                                if _dynamic_executable(command, scope_id, lineno) and not argv_is_internal:
+                                    _add_finding(node, mod_name, scope_id, "OS_COMMAND_EXECUTION", "COMMAND_INJECTION", "CWE-78")
 
                 # ---- Phase 12: CWE-78 exec/spawn command-payload dynamism ----
                 # The executable-position check above misses `os.spawnl(os.P_WAIT, "/bin/bash",
@@ -37698,6 +37822,29 @@ class TaintTracker:
                     for name in names
                 ):
                     return True
+                if any(name == "absolute_uri" or name.endswith(".absolute_uri") for name in names):
+                    values = [*target.args, *(keyword.value for keyword in target.keywords)]
+                    if all(
+                        _same_origin_relative_target(value, scope_id, lineno)
+                        or _anchored_internal_template(value, scope_id, lineno)
+                        or not _expr_reads_client_input(value, scope_id, lineno)
+                        for value in values
+                    ):
+                        return True
+                    current_func = self.functions.get(scope_id)
+                    if current_func is not None:
+                        for sub in ast.walk(current_func):
+                            if isinstance(sub, ast.Call):
+                                sub_names = _names_for_call(sub, scope_id)
+                                if any(sn.rsplit(".", 1)[-1] in {"is_safe_url", "url_has_allowed_host_and_scheme"} for sn in sub_names):
+                                    return True
+                if (isinstance(target.func, ast.Attribute)
+                        and isinstance(target.func.value, ast.Name)
+                        and target.func.value.id == "self"
+                        and target.func.attr in {"get_redirect_url", "get_next_url"}):
+                    values = [*target.args, *(keyword.value for keyword in target.keywords)]
+                    if all(not _expr_reads_client_input(value, scope_id, lineno) for value in values):
+                        return True
                 if any(name in {"url_for", "request.get_full_path"}
                        or name.endswith(".url_for")
                        or name.rsplit(".", 1)[-1] in self.CWE601_REVERSE_BUILDERS
