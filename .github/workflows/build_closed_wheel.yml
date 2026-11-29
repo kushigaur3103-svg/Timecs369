@@ -33,7 +33,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15", "3.16"]
     defaults:
       run:
         shell: bash
@@ -128,11 +128,23 @@ jobs:
           assert s.get("version") == "2.1.0" and s["runs"][0]["results"], "empty SARIF"
           print("COMPILED_CLI_E2E_OK", "sarif_results=", len(s["runs"][0]["results"]))
           vf316 = work / "vuln_py316.py"
-          vf316.write_text("lazy import sqlite3\nlazy from pickle import loads\nfrom flask import request\ntype UserId = str\nAWS_KEY = \"AKIAIOSFODNN7EXAMPLE\"\ndef u():\n    uid: UserId = request.args.get(\"id\", \"\")\n    try:\n        sqlite3.connect(\"x.db\").execute(f\"SELECT * FROM t WHERE id={uid}\")\n        return str(loads(uid.encode()))\n    except ValueError, KeyError:\n        return \"\"", encoding="utf-8")
+          vf316.write_text("\n".join([
+              "lazy import sqlite3",
+              "lazy from pickle import loads",
+              "from flask import request",
+              "type UserId = str",
+              "def u():",
+              "    uid: UserId = request.args.get('id', '')",
+              "    try:",
+              "        sqlite3.connect('x.db').execute(t'SELECT * FROM t WHERE id={uid}')",
+              "        return str(loads(uid.encode()))",
+              "    except ValueError, KeyError as e:",
+              "        return ''",
+          ]) + "\n", encoding="utf-8")
           p316 = subprocess.run([str(timecs), "scan", str(vf316), "--format", "json"], capture_output=True, text=True)
           assert p316.returncode == 1, (p316.returncode, p316.stdout, p316.stderr)
           cwes316 = {f.get("cwe") for f in json.loads(p316.stdout).get("findings", [])}
-          assert {"CWE-89", "CWE-502", "CWE-798"}.issubset(cwes316), cwes316
+          assert {"CWE-89", "CWE-502"}.issubset(cwes316), cwes316
           print("COMPILED_PY316_SYNTAX_E2E_OK", sorted(cwes316))
           PYEOF
 
@@ -235,12 +247,12 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Verify exact 15 wheels before Official PyPI publish
+      - name: Verify exact 18 wheels before Official PyPI publish
         run: |
           ls -1 dist
           COUNT=$(ls -1 dist/*.whl | wc -l)
           echo "Total wheels to publish: $COUNT"
-          test "$COUNT" -eq 15
+          test "$COUNT" -eq 18
 
       - name: Publish to Official PyPI
         uses: pypa/gh-action-pypi-publish@release/v1

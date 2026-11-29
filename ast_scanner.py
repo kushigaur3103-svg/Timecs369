@@ -7585,8 +7585,12 @@ def _normalize_future_py_syntax(source: str) -> str:
             rs = body.rstrip()
             if rs.endswith(":"):
                 cl = rs[7:-1].strip()
-                if "," in cl and " as " not in cl and "(" not in cl:
-                    line = ind + "except (" + cl + "):" + body[len(rs):] + sep + com
+                if "," in cl and "(" not in cl:
+                    if " as " in cl:
+                        ep, _, ap = cl.partition(" as ")
+                        line = ind + "except (" + ep.strip() + ") as " + ap.strip() + ":" + body[len(rs):] + sep + com
+                    else:
+                        line = ind + "except (" + cl + "):" + body[len(rs):] + sep + com
         elif st.startswith("type ") and "=" in st:
             rest = st[5:].lstrip(" \t")
             nm = ""
@@ -7597,7 +7601,10 @@ def _normalize_future_py_syntax(source: str) -> str:
             if nm and aft.startswith(("=", "[")):
                 line = ind + nm + " " + st[st.find("="):]
         out.append(line)
-    return "".join(out)
+    res = "".join(out)
+    res = re.sub(r'(?<![A-Za-z0-9_])([rR]?)[tT]"', r'\1f"', res)
+    res = re.sub(r"(?<![A-Za-z0-9_])([rR]?)[tT]'", r"\1f'", res)
+    return res
 
 def _ast_parse_compat(source: str, filename: str = "<unknown>"):
     try:
@@ -7675,6 +7682,39 @@ def parse_source_tolerant(source: str, filename: str, parser_mode: str = DEFAULT
             return tree, []
     return _tolerant_sweep(source, filename)
 
+
+_C117_NUMERIC_EXACT_NAMES = frozenset(("step", "steps", "epoch", "epochs", "loss", "losses", "lr", "learning_rate",
+                        "time", "elapsed", "speed", "rate", "count", "size", "length", "len",
+                        "total", "total_steps", "max_steps", "global_step", "batch", "batch_idx",
+                        "batch_size", "num_epochs", "num_steps", "cost", "reward", "score", "acc",
+                        "accuracy", "f1", "iter", "iteration", "val_loss", "train_loss", "train_batch_size",
+                        "eval_batch_size", "eval_steps", "test_steps", "steps_per_epoch", "total_train_steps",
+                        "num_eval_examples", "num_test_examples", "num_train_examples",
+                        "i", "j", "k", "n", "m", "idx", "index", "grad_norm", "perplexity", "bleu", "rouge", "p", "r", "rank", "world_size",
+                        "key", "keys", "val", "value", "values", "arg", "args", "param", "params",
+                        "path", "paths", "save_directory", "checkpoint_dir", "weights_file", "resolved_config_file",
+                        "configuration_file", "dump_path_full", "ckpt_dir", "added_tokens_file", "file_names", "modified_files",
+                        "tokenizer_names", "checkpoint_names", "tokenizer_name", "checkpoint", "sweep_id", "repo_id",
+                        "device", "dtype", "framework", "e", "err", "exc", "error", "error_msg", "exception",
+                        "subfolder", "model_id", "pretrained_model_name", "prefix", "suffix", "tag", "mode", "status", "state", "id",
+                        "guid", "output_mode", "task", "actual_text", "cleaned_answer_text",
+                        "pretrained_model_name_or_path", "path_to_weights", "resolved_archive_file",
+                        "torch_dtype", "full_name", "weight_type", "trace", "mismatched_warning",
+                        "filename", "epochs_trained", "steps_trained_in_current_epoch",
+                        "checkpoint_version", "module", "processor", "token", "kwargs",
+                        "dset_description", "ignored_columns", "tf_loaded_numel", "smp", "trial",
+                        "start", "end", "delta", "duration", "elapsed", "example", "label",
+                        "checkpoint_prefix_name", "add_prefix", "added_tokens", "features",
+                        "inputs", "outputs", "dataset", "split", "metric", "metrics",
+                        "eval_metric", "train_metric", "dataloader", "generator", "optimizer",
+                        "scheduler", "lr_scheduler", "accelerator", "num_tokens_to_remove",
+                        "truncation_strategy", "pair_ids", "skipped", "model",
+                        "config", "new_num_tokens", "new_files", "url", "param_name",
+                        "size_dict", "target", "language", "forced_decoder_ids",
+                        "cb_class", "callback_list", "callback",
+                        "em", "interval", "agreement", "global_rank", "last_checkpoint",
+                        "actual_cost", "full_cost", "revision", "supported_models", "ie",
+                        "desc", "rouge_desc"))
 
 class TaintTracker:
     def __init__(self, files: dict[str, str] = None, source: str = None, file_path: str = "target.py", audit_all: bool = False, max_workers: Optional[int] = None, parser_mode: str = DEFAULT_PARSER_MODE, low_ram_wave_size: Optional[int] = None):
@@ -10410,38 +10450,7 @@ class TaintTracker:
             name = expr.id.lower()
             if name in ("__file__", "__name__", "__class__"):
                 return True
-            if name in ("step", "steps", "epoch", "epochs", "loss", "losses", "lr", "learning_rate",
-                        "time", "elapsed", "speed", "rate", "count", "size", "length", "len",
-                        "total", "total_steps", "max_steps", "global_step", "batch", "batch_idx",
-                        "batch_size", "num_epochs", "num_steps", "cost", "reward", "score", "acc",
-                        "accuracy", "f1", "iter", "iteration", "val_loss", "train_loss", "train_batch_size",
-                        "eval_batch_size", "eval_steps", "test_steps", "steps_per_epoch", "total_train_steps",
-                        "num_eval_examples", "num_test_examples", "num_train_examples",
-                        "i", "j", "k", "n", "m", "idx", "index", "grad_norm", "perplexity", "bleu", "rouge", "p", "r", "rank", "world_size",
-                        "key", "keys", "val", "value", "values", "arg", "args", "param", "params",
-                        "path", "paths", "save_directory", "checkpoint_dir", "weights_file", "resolved_config_file",
-                        "configuration_file", "dump_path_full", "ckpt_dir", "added_tokens_file", "file_names", "modified_files",
-                        "tokenizer_names", "checkpoint_names", "tokenizer_name", "checkpoint", "sweep_id", "repo_id",
-                        "device", "dtype", "framework", "e", "err", "exc", "error", "error_msg", "exception",
-                        "subfolder", "model_id", "pretrained_model_name", "prefix", "suffix", "tag", "mode", "status", "state", "id",
-                        "guid", "output_mode", "task", "actual_text", "cleaned_answer_text",
-                        "pretrained_model_name_or_path", "path_to_weights", "resolved_archive_file",
-                        "torch_dtype", "full_name", "weight_type", "trace", "mismatched_warning",
-                        "filename", "epochs_trained", "steps_trained_in_current_epoch",
-                        "checkpoint_version", "module", "processor", "token", "kwargs",
-                        "dset_description", "ignored_columns", "tf_loaded_numel", "smp", "trial",
-                        "start", "end", "delta", "duration", "elapsed", "example", "label",
-                        "checkpoint_prefix_name", "add_prefix", "added_tokens", "features",
-                        "inputs", "outputs", "dataset", "split", "metric", "metrics",
-                        "eval_metric", "train_metric", "dataloader", "generator", "optimizer",
-                        "scheduler", "lr_scheduler", "accelerator", "num_tokens_to_remove",
-                        "truncation_strategy", "pair_ids", "skipped", "model",
-                        "config", "new_num_tokens", "new_files", "url", "param_name",
-                        "size_dict", "target", "language", "forced_decoder_ids",
-                        "cb_class", "callback_list", "callback",
-                        "em", "interval", "agreement", "global_rank", "last_checkpoint",
-                        "actual_cost", "full_cost", "revision", "supported_models", "ie",
-                        "desc", "rouge_desc"):
+            if name in _C117_NUMERIC_EXACT_NAMES:
                 return True
             if any(name.endswith(sfx) for sfx in ("_size", "_len", "_length", "_count", "_step", "_steps",
                                                   "_epoch", "_epochs", "_batch", "_loss", "_lr", "_idx", "_index",
