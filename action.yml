@@ -50,7 +50,7 @@ runs:
         # `|| rc=$?` because Actions runs this with bash -e: a bare non-zero exit would
         # abort the step before the contract could be interpreted.
         rc=0
-        python cli.py "${args[@]}" || rc=$?
+        python "${{ github.action_path }}/cli.py" "${args[@]}" || rc=$?
         # The CLI follows Semgrep's exit contract (0 clean, 1 findings, 2 internal error).
         # Without --fail-on-critical the caller only wants the SARIF, so "findings exist"
         # must not read as a build failure; an internal error always does.

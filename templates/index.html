@@ -329,8 +329,11 @@
 
                     <!-- Code Snippet Box with One-Click Copy -->
                     <div class="mt-2.5 flex flex-col sm:flex-row sm:items-center justify-between bg-black/85 border border-white/10 rounded-lg p-2.5 sm:px-3 gap-2.5">
-                        <div class="font-mono text-[11px] sm:text-xs text-emerald-400 overflow-x-auto whitespace-pre leading-relaxed select-all" id="cliSnippetCode">pip install time-code-security  # or: pip install -e .
-tcs scan ./your-project --fix</div>
+                        <div class="font-mono text-[11px] sm:text-xs text-emerald-400 overflow-x-auto whitespace-pre leading-relaxed select-all" id="cliSnippetCode"># Zero-Install GitHub Action (.github/workflows/timecs.yml)
+- uses: kushigaur3103-svg/Timecs@v4.0.0
+  with:
+    path: "."
+    sarif-file: "timecs.sarif"</div>
                         <button type="button" id="copyCliSnippetBtn" onclick="copyCliSnippet()" class="self-start sm:self-center flex items-center gap-1.5 text-xs font-mono font-medium text-gray-300 hover:text-white bg-gray-800/80 hover:bg-gray-700/80 border border-white/10 hover:border-emerald-500/40 px-3 py-1.5 rounded-md transition-all cursor-pointer flex-shrink-0 active:scale-95 shadow-sm">
                             <svg id="copyCliSnippetIcon" class="w-3.5 h-3.5 text-cyan-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"></path>
@@ -340,6 +343,7 @@ tcs scan ./your-project --fix</div>
                     </div>
                 </div>
 
+                <div class="mb-3 flex flex-wrap items-center gap-2 text-xs"><span class="text-gray-400 font-semibold">1-Click Samples (No Login):</span><button type="button" onclick="loadDemoSample('sqli')" class="bg-red-950/50 hover:bg-red-900/60 text-red-300 border border-red-500/30 px-2.5 py-1 rounded-md cursor-pointer transition">SQLi (CWE-89)</button><button type="button" onclick="loadDemoSample('cmdi')" class="bg-amber-950/50 hover:bg-amber-900/60 text-amber-300 border border-amber-500/30 px-2.5 py-1 rounded-md cursor-pointer transition">Cmd Injection (CWE-78)</button><button type="button" onclick="loadDemoSample('pickle')" class="bg-purple-950/50 hover:bg-purple-900/60 text-purple-300 border border-purple-500/30 px-2.5 py-1 rounded-md cursor-pointer transition">Pickle RCE (CWE-502)</button></div><script>function loadDemoSample(k){const m={sqli:"import sqlite3\nfrom flask import request\n\ndef get_user():\n    uid = request.args.get('id')\n    conn = sqlite3.connect('app.db')\n    return conn.execute(f\"SELECT * FROM users WHERE id = {uid}\").fetchall()\n",cmdi:"import subprocess\nfrom flask import request\n\ndef ping_host():\n    host = request.form.get('host')\n    return subprocess.check_output(f\"ping -c 1 {host}\", shell=True)\n",pickle:"import pickle, base64\nfrom flask import request\n\ndef load_session():\n    raw = base64.b64decode(request.cookies.get('session', ''))\n    return pickle.loads(raw)\n"};const e=document.getElementById('codeInput');if(e&&m[k]){e.value=m[k];e.focus();}}</script>
                 <textarea id="codeInput" spellcheck="false" class="w-full h-[320px] bg-[#030712]/85 backdrop-blur-md text-emerald-400 font-mono text-sm leading-relaxed p-5 rounded-xl border border-white/10 focus:outline-none focus:border-cyan-500 focus:ring-1 focus:ring-cyan-500 transition-all resize-none shadow-inner" placeholder="// Paste your code here for vulnerability analysis..."></textarea>
                 
                 <!-- Vector C: Dependency Manifest Accordion (Optional) -->
