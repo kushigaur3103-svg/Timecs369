@@ -33,7 +33,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15", "3.16"]
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
     defaults:
       run:
         shell: bash
@@ -235,12 +235,12 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Verify exact 18 wheels before Official PyPI publish
+      - name: Verify exact 15 wheels before Official PyPI publish
         run: |
           ls -1 dist
           COUNT=$(ls -1 dist/*.whl | wc -l)
           echo "Total wheels to publish: $COUNT"
-          test "$COUNT" -eq 18
+          test "$COUNT" -eq 15
 
       - name: Publish to Official PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
