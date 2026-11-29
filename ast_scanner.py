@@ -7571,11 +7571,30 @@ def _normalise_parser_mode(parser_mode) -> str:
     return DEFAULT_PARSER_MODE
 
 
+def _normalize_future_py_syntax(source: str) -> str:
+    import re as _re
+    norm = _re.sub("(?m)^([ \t]*)lazy[ \t]+(import\b|from\b)", "\1\2", source)
+    norm = _re.sub("(?m)^([ \t]*except[ \t]+)(?!\()([^\n:#()]+,[ \t]*[^\n:#()]+?)([ \t]*:)", "\1(\2)\3", norm)
+    norm = _re.sub("(?m)^([ \t]*)type[ \t]+([A-Za-z_]\w*)(?:\[[^\]]*\])?[ \t]*=", "\1\2 =", norm)
+    return norm
+
+def _ast_parse_compat(source: str, filename: str = "<unknown>"):
+    try:
+        return getattr(ast, "parse")(source, filename=filename)
+    except SyntaxError as orig_exc:
+        norm = _normalize_future_py_syntax(source)
+        if norm != source:
+            try:
+                return getattr(ast, "parse")(norm, filename=filename)
+            except SyntaxError:
+                pass
+        raise orig_exc
+
 def _native_parse_once(source: str, filename: str):
     """`ast.parse`, or None on a syntax error. Any other error propagates, exactly as before:
     a NUL byte is a `ValueError` and no mode is allowed to turn that into a module."""
     try:
-        return ast.parse(source, filename=filename)
+        return _ast_parse_compat(source, filename=filename)
     except SyntaxError:
         return None
 
@@ -7597,7 +7616,7 @@ def _tolerant_sweep(source: str, filename: str):
     current = lines
     for _round in range(TOLERANT_PARSE_MAX_BLOCKS):
         try:
-            return ast.parse("".join(current), filename=filename), sorted(replaced)
+            return _ast_parse_compat("".join(current), filename=filename), sorted(replaced)
         except SyntaxError as exc:
             lineno = exc.lineno or 0
             span = next((s for s in spans if s[0] <= lineno <= s[1]), None)
@@ -7742,7 +7761,7 @@ class TaintTracker:
                         _parsed_by_packer += 1
                 if tree is None:
                     try:
-                        tree = ast.parse(code, filename=fpath)
+                        tree = _ast_parse_compat(code, filename=fpath)
                     except (SyntaxError, ValueError, UnicodeDecodeError) as exc:
                         # Same ledger, same truncation as the inline loop, so the retry gate below
                         # sees an identical reason string in every mode.
@@ -7775,7 +7794,7 @@ class TaintTracker:
                 mod_name = fpath.replace("\\\\", "/").replace(".py", "").replace("/", ".")
                 if mod_name.endswith(".__init__"): mod_name = mod_name[:-9]
                 try:
-                    tree = ast.parse(code, filename=fpath)
+                    tree = _ast_parse_compat(code, filename=fpath)
                     for p in ast.walk(tree):
                         for child in ast.iter_child_nodes(p):
                             child.parent = p
@@ -8032,7 +8051,7 @@ class TaintTracker:
         if self.parser_mode == "treesitter":
             tree = _treesitter_packer.clean_parse(source, fpath) if _treesitter_packer is not None else None
             if tree is None:
-                tree = ast.parse(source, filename=fpath)
+                tree = _ast_parse_compat(source, filename=fpath)
             for parent in ast.walk(tree):
                 for child in ast.iter_child_nodes(parent):
                     child.parent = parent
@@ -8047,7 +8066,7 @@ class TaintTracker:
                 return parse_source_tolerant(source, fpath, parser_mode=self.parser_mode)
             raise SyntaxError(result["error"])
         try:
-            tree = ast.parse(source, filename=fpath)
+            tree = _ast_parse_compat(source, filename=fpath)
         except SyntaxError:
             if not recover:
                 raise
@@ -8077,9 +8096,9 @@ class TaintTracker:
                     if self.parser_mode == "treesitter" and _treesitter_packer is not None:
                         tree = _treesitter_packer.clean_parse(source, fpath)
                         if tree is None:
-                            tree = ast.parse(source, filename=fpath)
+                            tree = _ast_parse_compat(source, filename=fpath)
                     else:
-                        tree = ast.parse(source, filename=fpath)
+                        tree = _ast_parse_compat(source, filename=fpath)
                     for parent in ast.walk(tree):
                         for child in ast.iter_child_nodes(parent):
                             child.parent = parent
