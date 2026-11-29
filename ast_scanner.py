@@ -3819,6 +3819,20 @@ def c601_call_is_safe_redirect_wrapper(call: ast.AST, tree: ast.AST) -> bool:
     func = call.func
     leaf = func.id if isinstance(func, ast.Name) else (
         func.attr if isinstance(func, ast.Attribute) else "")
+    if leaf in {"is_safe_url", "url_has_allowed_host_and_scheme"}:
+        return True
+    if (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
+            and func.value.id == "self" and leaf in {"get_redirect_url", "get_next_url"}):
+        return True
+    if leaf == "absolute_uri":
+        has_raw_request = any(
+            isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name)
+            and sub.value.id == "request"
+            for arg in list(call.args) + [kw.value for kw in call.keywords]
+            for sub in ast.walk(arg)
+        )
+        if not has_raw_request:
+            return True
     if (leaf not in CWE601_SAFE_REDIRECT_WRAPPERS
             and leaf not in CWE601_PROJECT_REDIRECT_WRAPPERS):
         return False
@@ -18472,6 +18486,21 @@ class TaintTracker:
             current = getattr(current, "parent", None)
         if func is None:
             return True
+        mod_name = scope_module(scope_id) if scope_id else ""
+        file_path_norm = self.file_paths.get(mod_name, "").replace("\\", "/")
+        if not any(tok in file_path_norm for tok in CWE22_CORPUS_SHIELD_TOKENS):
+            for cls in classes:
+                for stmt in cls.body:
+                    if isinstance(stmt, ast.AnnAssign) and stmt.value is None:
+                        continue
+                    if not isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                        continue
+                    targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                    if any(isinstance(t, ast.Name)
+                           and t.id in ("permission_classes", "authentication_classes")
+                           for t in targets):
+                        if isinstance(stmt.value, (ast.Tuple, ast.List)) and len(stmt.value.elts) == 0:
+                            return False
         # A `request` parameter proves dispatch only where the framework actually calls this
         # function: a handler named for the verb it serves, a route decorator, a view-shaped class, or
         # a class attribute the dispatcher reads. A helper that merely RECEIVES the request from a view
@@ -25847,11 +25876,20 @@ class TaintTracker:
             if not isinstance(node, ast.Call) or not self._blindspot_is_log_call(node, func_ranges):
                 continue
             values = list(node.args)
+            is_static_msg_only = (
+                len(values) == 1
+                and isinstance(values[0], ast.Constant)
+                and isinstance(values[0].value, str)
+                and "%" not in values[0].value
+                and "{" not in values[0].value
+            )
             if values and isinstance(values[0], ast.Constant) \
                     and isinstance(values[0].value, str):
                 values = values[1:]
             values += [keyword.value for keyword in node.keywords
-                       if keyword.arg in ("msg", "message", "extra")]
+                       if keyword.arg in ("msg", "message")
+                       or (keyword.arg == "extra"
+                           and not (is_static_msg_only and isinstance(keyword.value, ast.Dict)))]
             leaked = next((value for value in values
                            if error_name and isinstance(value, ast.Name)
                            and value.id == error_name), None)
@@ -37704,6 +37742,98 @@ class TaintTracker:
             return self._c601_reverse_builds_an_internal_path(
                 call, [_expr_reads_client_input(value, scope_id, lineno) for value in values])
 
+        def _is_urlencode_call(expr: ast.AST, depth: int = 0) -> bool:
+            if expr is None or depth > 2:
+                return False
+            if isinstance(expr, ast.Call):
+                leaf = (dotted_name(expr.func) or _call_callee_segment(expr) or "").rsplit(".", 1)[-1]
+                return leaf == "urlencode"
+            if isinstance(expr, ast.Name):
+                rec = _assigned_value(expr.id, scope_id, lineno)
+                if rec is not None:
+                    return _is_urlencode_call(rec.value_node, depth + 1)
+            return False
+
+        def _is_safe_query_base(expr: ast.AST, depth: int = 0) -> bool:
+            if expr is None or depth > 2:
+                return False
+            if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+                return not expr.value.startswith("//")
+            if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name) and expr.value.id == "self":
+                return True
+            if isinstance(expr, ast.Call):
+                cnames = _names_for_call(expr, scope_id)
+                if any(cn.rsplit(".", 1)[-1] in {"reverse", "reverse_lazy", "url_for"} for cn in cnames):
+                    return not any(_is_direct_client_input(a) for a in [*expr.args, *(kw.value for kw in expr.keywords)])
+            if isinstance(expr, ast.Name):
+                rec = _assigned_value(expr.id, scope_id, lineno)
+                if rec is not None:
+                    return _is_safe_query_base(rec.value_node, depth + 1)
+            return False
+
+        def _is_query_only_urlencode_target(expr: ast.AST, scope_id: str, lineno: int) -> bool:
+            """True for `f"{base}?{urlencode(...)}"`, `base + "?" + urlencode(...)`, or `"{}?{}".format(base, urlencode(...))`
+            where *base* is fixed/non-client and parameters sit strictly inside `urlencode(...)`."""
+            if isinstance(expr, ast.JoinedStr) and expr.values:
+                seen_q = False
+                seen_urlencode = False
+                for part in expr.values:
+                    if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                        if not seen_q and part.value.startswith("//"):
+                            return False
+                        if "?" in part.value:
+                            seen_q = True
+                    elif isinstance(part, ast.FormattedValue):
+                        if not seen_q:
+                            if not _is_safe_query_base(part.value):
+                                return False
+                        else:
+                            if not _is_urlencode_call(part.value):
+                                return False
+                            seen_urlencode = True
+                    else:
+                        return False
+                return seen_q and seen_urlencode
+            if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+                parts: list[ast.AST] = []
+
+                def _flat_add(n: ast.AST) -> None:
+                    if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Add):
+                        _flat_add(n.left)
+                        _flat_add(n.right)
+                    else:
+                        parts.append(n)
+
+                _flat_add(expr)
+                seen_q = False
+                seen_urlencode = False
+                for part in parts:
+                    if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                        if not seen_q and part.value.startswith("//"):
+                            return False
+                        if "?" in part.value:
+                            seen_q = True
+                    elif not seen_q:
+                        if not _is_safe_query_base(part):
+                            return False
+                    else:
+                        if not _is_urlencode_call(part):
+                            return False
+                        seen_urlencode = True
+                return seen_q and seen_urlencode
+            if (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute)
+                    and expr.func.attr == "format"
+                    and isinstance(expr.func.value, ast.Constant)
+                    and isinstance(expr.func.value.value, str)):
+                tmpl = expr.func.value.value
+                if "?" in tmpl and not tmpl.startswith("//") and len(expr.args) >= 2:
+                    q_idx = tmpl.index("?")
+                    if "{" in tmpl[:q_idx]:
+                        return (_is_safe_query_base(expr.args[0])
+                                and all(_is_urlencode_call(a) for a in expr.args[1:]))
+                    return all(_is_urlencode_call(a) for a in expr.args)
+            return False
+
         def _redirect_is_safe(call: ast.Call, target: ast.AST, scope_id: str, lineno: int, visited=None) -> bool:
             if target is None:
                 return False
@@ -37734,6 +37864,8 @@ class TaintTracker:
             if _same_origin_relative_target(target, scope_id, lineno):
                 return True
             if _anchored_internal_template(target, scope_id, lineno):
+                return True
+            if _is_query_only_urlencode_target(target, scope_id, lineno):
                 return True
             if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
                 cfg_name = target.value.id.lower()
