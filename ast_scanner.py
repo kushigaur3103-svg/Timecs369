@@ -7572,11 +7572,32 @@ def _normalise_parser_mode(parser_mode) -> str:
 
 
 def _normalize_future_py_syntax(source: str) -> str:
-    import re as _re
-    norm = _re.sub("(?m)^([ \t]*)lazy[ \t]+(import\b|from\b)", "\1\2", source)
-    norm = _re.sub("(?m)^([ \t]*except[ \t]+)(?!\()([^\n:#()]+,[ \t]*[^\n:#()]+?)([ \t]*:)", "\1(\2)\3", norm)
-    norm = _re.sub("(?m)^([ \t]*)type[ \t]+([A-Za-z_]\w*)(?:\[[^\]]*\])?[ \t]*=", "\1\2 =", norm)
-    return norm
+    out = []
+    for line in source.splitlines(keepends=True):
+        st = line.lstrip(" 	")
+        ind = line[:len(line) - len(st)]
+        if st.startswith(("lazy ", "lazy	")):
+            al = st[4:].lstrip(" 	")
+            if al.startswith(("import ", "import	", "from ", "from	")):
+                line = ind + al
+        elif st.startswith("except ") and not st.startswith(("except (", "except*")):
+            body, sep, com = st.partition("#")
+            rs = body.rstrip()
+            if rs.endswith(":"):
+                cl = rs[7:-1].strip()
+                if "," in cl and " as " not in cl and "(" not in cl:
+                    line = ind + "except (" + cl + "):" + body[len(rs):] + sep + com
+        elif st.startswith("type ") and "=" in st:
+            rest = st[5:].lstrip(" 	")
+            nm = ""
+            for ch in rest:
+                if ch.isalnum() or ch == "_": nm += ch
+                else: break
+            aft = rest[len(nm):].lstrip(" 	")
+            if nm and aft.startswith(("=", "[")):
+                line = ind + nm + " " + st[st.find("="):]
+        out.append(line)
+    return "".join(out)
 
 def _ast_parse_compat(source: str, filename: str = "<unknown>"):
     try:
