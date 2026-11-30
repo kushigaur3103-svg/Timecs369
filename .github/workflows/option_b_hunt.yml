@@ -19,28 +19,38 @@ jobs:
           URLS: ${{ inputs.repo_url }}
         run: |
           mkdir -p hunt_output
-          python -c "import json,os,pathlib,shutil,subprocess,collections; from cli import _attach_autofixes; raw_u=os.environ[\"URLS\"]; urls=[u.split(\"(\")[-1].rstrip(\")\") .strip() for u in raw_u.split(\",\") if u.strip()]; all_fs=[]; stats=[]
-          for idx,u in enumerate(urls,1):
-              name=u.rstrip(\"/\").removesuffix(\".git\").split(\"/\")[-1] or f\"repo_{idx}\"
-              td=f\"target_{idx}_{name}\"
-              shutil.rmtree(td,ignore_errors=True)
-              r=subprocess.run([\"git\",\"clone\",\"--depth\",\"1\",u,td],capture_output=True,text=True)
-              if r.returncode!=0: stats.append(f\"{name}: CLONE_FAILED\"); continue
-              shutil.rmtree(f\"{td}/.git\",ignore_errors=True)
-              p=subprocess.run([\"python\",\"-u\",\"cli.py\",\"scan\",td,\"--format\",\"json\"],capture_output=True,text=True)
-              txt=p.stdout
-              data=json.JSONDecoder().raw_decode(txt,txt.index(\"{\"))[0] if \"{\" in txt else {}
-              fs=data.get(\"findings\") or data.get(\"results\") or []
-              c={f[\"file\"]:pathlib.Path(f[\"file\"]).read_text(errors=\"ignore\") for f in fs if os.path.isfile(f.get(\"file\",\"\"))}
-              fs=_attach_autofixes(fs,c)
-              for f in fs: f[\"target_repo\"]=name
+          python - << "PY"
+          import json, os, pathlib, shutil, subprocess, collections
+          from cli import _attach_autofixes
+          raw_u = os.environ["URLS"]
+          urls = [u.split("(")[-1].rstrip(")").strip() for u in raw_u.split(",") if u.strip()]
+          all_fs, stats = [], []
+          for idx, u in enumerate(urls, 1):
+              name = u.rstrip("/").removesuffix(".git").split("/")[-1] or f"repo_{idx}"
+              td = f"target_{idx}_{name}"
+              shutil.rmtree(td, ignore_errors=True)
+              r = subprocess.run(["git", "clone", "--depth", "1", u, td], capture_output=True, text=True)
+              if r.returncode != 0:
+                  stats.append(f"{name}: CLONE_FAILED")
+                  continue
+              shutil.rmtree(f"{td}/.git", ignore_errors=True)
+              p = subprocess.run(["python", "-u", "cli.py", "scan", td, "--format", "json"], capture_output=True, text=True)
+              txt = p.stdout
+              data = json.JSONDecoder().raw_decode(txt, txt.index("{"))[0] if "{" in txt else {}
+              fs = data.get("findings") or data.get("results") or []
+              c = {f["file"]: pathlib.Path(f["file"]).read_text(errors="ignore") for f in fs if os.path.isfile(f.get("file", ""))}
+              fs = _attach_autofixes(fs, c)
+              for f in fs:
+                  f["target_repo"] = name
               all_fs.extend(fs)
-              top=collections.Counter(f.get(\"cwe\") for f in fs).most_common(5)
-              stats.append(f\"{name}: total={len(fs)} autofix={sum(1 for x in fs if x.get(\\\"autofix\\\"))} top={top}\")
-          pathlib.Path(\"hunt_output/autofix.json\").write_text(json.dumps(all_fs,indent=2))
-          rep=\"\\n\".join(stats)
-          pathlib.Path(\"hunt_output/batch_summary.txt\").write_text(rep)
-          print(rep)"
+              af_cnt = sum(1 for x in fs if x.get("autofix"))
+              top = collections.Counter(f.get("cwe") for f in fs).most_common(5)
+              stats.append(f"{name}: total={len(fs)} autofix={af_cnt} top={top}")
+          pathlib.Path("hunt_output/autofix.json").write_text(json.dumps(all_fs, indent=2))
+          rep = "\n".join(stats)
+          pathlib.Path("hunt_output/batch_summary.txt").write_text(rep)
+          print(rep)
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
