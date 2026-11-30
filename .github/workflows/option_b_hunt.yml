@@ -15,14 +15,14 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
-      - run: git clone --depth 1 "${{ inputs.repo_url }}" target_repo && rm -rf target_repo/.git
+      - run: URL=$(echo "${{ inputs.repo_url }}" | sed -E "s/.*\((https?:\/\/[^)]+)\).*/\1/" | tr -d "[:space:]"); git clone --depth 1 "$URL" target_repo && rm -rf target_repo/.git
       - env:
           RAW: hunt_output/raw.txt
           OUT: hunt_output/autofix.json
         run: |
           mkdir -p hunt_output
           python -u cli.py scan target_repo/ --format json --sarif hunt_output/hunt.sarif > hunt_output/raw.txt || true
-          python -c "import json,os,pathlib; from cli import _attach_autofixes; ls=[l for l in pathlib.Path(os.environ[\"RAW\"]).read_text().splitlines() if l.startswith(\"{\")]; fs=(json.loads(ls[-1]) if ls else {}).get(\"findings\",[]); c={f[\"file\"]:pathlib.Path(f[\"file\"]).read_text(errors=\"ignore\") for f in fs if os.path.isfile(f.get(\"file\",\"\"))}; fs=_attach_autofixes(fs,c); pathlib.Path(os.environ[\"OUT\"]).write_text(json.dumps(fs,indent=2)); print(\"TOTAL\",len(fs),\"AUTOFIX\",sum(1 for x in fs if x.get(\"autofix\")))"
+          python -c "import json,os,pathlib; from cli import _attach_autofixes; txt=pathlib.Path(os.environ[\"RAW\"]).read_text(errors=\"ignore\"); data=json.JSONDecoder().raw_decode(txt,txt.index(\"{\"))[0] if \"{\" in txt else {}; fs=data.get(\"findings\") or data.get(\"results\") or []; c={f[\"file\"]:pathlib.Path(f[\"file\"]).read_text(errors=\"ignore\") for f in fs if os.path.isfile(f.get(\"file\",\"\"))}; fs=_attach_autofixes(fs,c); pathlib.Path(os.environ[\"OUT\"]).write_text(json.dumps(fs,indent=2)); print(\"TOTAL\",len(fs),\"AUTOFIX\",sum(1 for x in fs if x.get(\"autofix\")))"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
