@@ -136,7 +136,7 @@ class _SecretPatternsDict(dict):
 SECRET_PATTERNS = _SecretPatternsDict({
     "AWS Access Key": re.compile(r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{14,16}\b"),
     "AWS Secret Key": re.compile(
-        r"(?i)(?:aws_secret_access_key|aws_secret|secret_key|secret_access_key)\s*[:=]\s*['\"]?([A-Za-z0-9/+=]{40})['\"]?"
+        r"(?i)(?:aws_secret_access_key|aws_[a-z0-9_]*secret[a-z0-9_]*|secret_key|secret_access_key)\s*[:=]\s*['\"]?([A-Za-z0-9/+=]{40})['\"]?"
     ),
     "GitHub Token": re.compile(
         r"\b(?:(?:ghp|gho|ghu|ghs|ghr)_[a-zA-Z0-9]{36}|github_pat_[a-zA-Z0-9_]{82,})\b"
@@ -651,6 +651,12 @@ _ENV_POINTER_NAME_RE = re.compile(
     r"(?i)_(?:env|environment|variable|var|key)_?name$|_env_var$|_env_key$|_var_name$"
     r"|_header_name$|_param_name$|_field_name$")
 _ENV_VAR_NAME_VALUE_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,}$")
+_AWS_SECRET_CONT_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/+=_-"
+)
+_EXPLICIT_PLACEHOLDER_RE = re.compile(
+    r"(?i)(?:^<.*>$|placeholder|change_me|insert_|your_|_here)"
+)
 
 
 def scan_text(text: str, filename: str = "<string>") -> List[SecretFinding]:
@@ -768,6 +774,34 @@ def scan_text(text: str, filename: str = "<string>") -> List[SecretFinding]:
                 )
             )
 
+        # 5c. AWS Secret Key (Precedence 5 - supports Python & config files)
+        for m in SECRET_PATTERNS["AWS Secret Key"].finditer(clean_line):
+            secret_val = m.group(1)
+            if m.end(1) < len(clean_line) and clean_line[m.end(1)] in _AWS_SECRET_CONT_CHARS:
+                continue
+            key_prefix = clean_line[m.start():m.start(1)].rstrip(" := \t'\"")
+            key_name = re.split(r"[:=\s'\"]+", key_prefix.strip(), maxsplit=1)[0]
+            if "aws" not in key_name.lower() or secret_val.startswith("/") or _ENV_POINTER_NAME_RE.search(key_name):
+                continue
+            if (
+                _EXPLICIT_PLACEHOLDER_RE.search(secret_val)
+                or _REDACTION_SENTINEL_RE.search(secret_val)
+                or _ENV_INDIRECTION_LITERAL_RE.search(secret_val)
+                or len(set(secret_val)) < 4
+                or shannon_entropy(secret_val) < 3.5
+            ):
+                continue
+            candidates.append(
+                _CandidateMatch(
+                    precedence=5,
+                    start=m.start(1),
+                    end=m.end(1),
+                    secret_type="aws_secret_key",
+                    detector="aws_secret_key",
+                    masked_value=mask_secret(secret_val),
+                )
+            )
+
         # 6. Database Connection String (Precedence 6)
         for m in _REGEX_DB_URI.finditer(clean_line):
             parsed = _parse_and_mask_db_uri(m.group(0))
@@ -872,8 +906,27 @@ def scan_text(text: str, filename: str = "<string>") -> List[SecretFinding]:
     # 7. AST Hardcoded Credential Variable Assignment Heuristic
     if not any(filename.endswith(ext) for ext in (".env", ".ini", ".conf", ".yaml", ".yml", ".json", ".toml", ".txt")):
         try:
-            parsed_tree = ast.parse(text, filename=filename)
-            cred_var_regex = re.compile(r"(?i)(.*password.*|.*secret.*|.*api_key.*|.*auth_token.*|.*token.*|.*bearer.*|.*credential.*|.*private_key.*|.*webhook.*)")
+            try:
+                parsed_tree = ast.parse(text, filename=filename)
+            except SyntaxError:
+                _norm = []
+                for _ln in text.splitlines():
+                    _st = _ln.lstrip()
+                    _ind = _ln[:len(_ln) - len(_st)]
+                    if _st.startswith(("lazy import ", "lazy from ")):
+                        _ln = _ind + _st[5:]
+                    elif _st.startswith("except ") and ":" in _st:
+                        _h, _, _tl = _st.partition(":")
+                        _cl = _h[7:].strip()
+                        if "," in _cl and "(" not in _cl:
+                            if " as " in _cl:
+                                _ep, _, _ap = _cl.partition(" as ")
+                                _ln = _ind + "except (" + _ep.strip() + ") as " + _ap.strip() + ":" + _tl
+                            else:
+                                _ln = _ind + "except (" + _cl + "):" + _tl
+                    _norm.append(_ln)
+                parsed_tree = ast.parse(chr(10).join(_norm), filename=filename)
+            cred_var_regex = re.compile(r"(?i)(.*password.*|.*secret.*|.*api_key.*|.*auth_token.*|.*token.*|.*bearer.*|.*credential.*|.*private_key.*|.*webhook.*|.*(?:aes|des|hmac|fernet|cipher|encrypt(?:ion)?|signing|master|static)_[a-z0-9_]*key.*)")
             dummy_regex = re.compile(r"(?i)(^<.*>$|test|dummy|example|fake|sample|placeholder|change_me|insert|your_|_here)")
             lines = text.splitlines()
 
@@ -892,17 +945,24 @@ def scan_text(text: str, filename: str = "<string>") -> List[SecretFinding]:
 
                 val_str = None
                 if isinstance(val_node, ast.Constant) and isinstance(val_node.value, str):
-                    val_str = val_node.value
+                    if len(set(val_node.value)) >= 4:
+                        val_str = val_node.value
+                elif isinstance(val_node, ast.Constant) and isinstance(val_node.value, (bytes, bytearray)):
+                    if len(val_node.value) >= 8 and len(set(val_node.value)) >= 4:
+                        val_str = val_node.value.decode("latin-1")
 
                 if val_str and len(val_str) >= 8:
-                    is_explicit_cred = any(bool(re.search(r"(?i)(aws_secret_access_key|aws_secret|secret_key|private_key|token|bearer|api_key)", vn)) for vn, _ in target_names)
+                    is_explicit_cred = any(bool(re.search(r"(?i)(aws_secret_access_key|aws_[a-z0-9_]*secret[a-z0-9_]*|secret_key|private_key|token|bearer|api_key|(?:aes|hmac|fernet|cipher|encrypt(?:ion)?|signing|master|static)_[a-z0-9_]*key)", vn)) for vn, _ in target_names)
                     is_dummy = bool(dummy_regex.search(val_str))
                     if is_dummy and is_explicit_cred and len(val_str) >= 20 and shannon_entropy(val_str) >= 3.0:
-                        is_dummy = False
+                        if not _EXPLICIT_PLACEHOLDER_RE.search(val_str):
+                            is_dummy = False
                     # Provenance, not entropy: an environment lookup and a redaction stand-in hold
                     # no key material however random their characters look, so the entropy override
                     # above must not resurrect them.
                     if _ENV_INDIRECTION_LITERAL_RE.search(val_str) or _REDACTION_SENTINEL_RE.search(val_str):
+                        is_dummy = True
+                    if val_str.startswith(("./", "../", "~/")) or re.match(r"^(?:[a-zA-Z]:[\\/]|/(?:var|etc|run|usr|opt|home|tmp|srv|app|mnt|media|root|Users|Volumes|System|Library|private)/)", val_str):
                         is_dummy = True
                     # A constant whose own name declares it stores an environment-variable *name*
                     # (`*_ENV_NAME`, `*_KEY_NAME`) holds a pointer, and the pointer is only a pointer

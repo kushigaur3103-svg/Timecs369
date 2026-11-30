@@ -418,6 +418,26 @@ def check_cross_file_benchmark() -> bool:
     return True
 
 
+def check_enterprise_regression() -> bool:
+    """5. Enterprise CWE, Dedup/ID Parity & Secret Scanner Regression Suite."""
+    print("\n[5/5] Running Enterprise CWE, Dedup & Secret Regression Suite...")
+    t0 = time.perf_counter()
+    import unittest
+
+    suite = unittest.defaultTestLoader.loadTestsFromName(
+        "tests.test_enterprise_cwe_dedup_and_secrets"
+    )
+    result = unittest.TextTestRunner(verbosity=1).run(suite)
+    if not result.wasSuccessful():
+        raise AssertionError(
+            f"Enterprise regression suite failed: {len(result.failures)} failures, "
+            f"{len(result.errors)} errors"
+        )
+    elapsed = time.perf_counter() - t0
+    print(f"  -> [PASS] Enterprise regression suite: {result.testsRun} test(s) passed in {elapsed:.2f}s")
+    return True
+
+
 def main() -> int:
     total_start = time.perf_counter()
     print("=" * 75)
@@ -429,10 +449,11 @@ def main() -> int:
         check_sarif_export()
         check_gui_components()
         check_cross_file_benchmark()
+        check_enterprise_regression()
 
         total_elapsed = time.perf_counter() - total_start
         print("\n" + "=" * 75)
-        print("  ALL VERIFICATION CHECKS PASSED (4/4 GREEN)")
+        print("  ALL VERIFICATION CHECKS PASSED (5/5 GREEN)")
         print(f"  Total Wall-Clock Time: {total_elapsed:.2f}s")
         print("  Exit Status: 0 (SUCCESS)")
         print("=" * 75 + "\n")

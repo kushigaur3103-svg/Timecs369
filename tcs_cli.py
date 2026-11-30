@@ -628,6 +628,74 @@ def execute_tcs_scan(
                 secret_sites.add(secret_site)
                 secret_findings_list.append(sec_dict)
 
+    # Same-site (file, line, cwe) dedup + CWE-family consolidation + sequential ID parity with app.py
+    _sev_rank = {"UNKNOWN": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
+    _best_site: Dict[Any, Any] = {}
+    _site_order: List[Any] = []
+    for _f in findings:
+        _site_key = (_f.get("file"), _f.get("line_number") or _f.get("line"), _f.get("cwe"))
+        _conf_val = _f.get("confidence", 1.0)
+        _conf_score = float(_conf_val) if isinstance(_conf_val, (int, float)) else 1.0
+        _score = (1 if _f.get("is_secret") else 0, _conf_score, _sev_rank.get(_f.get("severity", "LOW"), 0))
+        if _site_key not in _best_site:
+            _best_site[_site_key] = (_score, _f)
+            _site_order.append(_site_key)
+        elif _score > _best_site[_site_key][0]:
+            _best_site[_site_key] = (_score, _f)
+    findings = [_best_site[k][1] for k in _site_order]
+
+    _fams = {
+        "CRYPTO_HASH": ("CWE-327", "CWE-916", "CWE-759", "CWE-328"),
+        "INSECURE_COOKIE": ("CWE-614", "CWE-1004", "CWE-1275"),
+        "RESOURCE_EXHAUSTION": ("CWE-770", "CWE-400"),
+        "SSTI_XSS": ("CWE-1336", "CWE-79"),
+    }
+    _cwe_to_fam = {c: fm for fm, ms in _fams.items() for c in ms}
+    _fam_buckets: Dict[Any, List[Dict[str, Any]]] = {}
+    for _f in findings:
+        _fm = _cwe_to_fam.get(_f.get("cwe"))
+        if _fm:
+            _fam_buckets.setdefault((_fm, _f.get("file"), _f.get("line_number") or _f.get("line")), []).append(_f)
+
+    _fam_emitted = set()
+    _consolidated_findings: List[Dict[str, Any]] = []
+    for _f in findings:
+        _fm = _cwe_to_fam.get(_f.get("cwe"))
+        if not _fm:
+            _consolidated_findings.append(_f)
+            continue
+        _fk = (_fm, _f.get("file"), _f.get("line_number") or _f.get("line"))
+        if _fk in _fam_emitted:
+            continue
+        _fam_emitted.add(_fk)
+        _grp = _fam_buckets[_fk]
+        _prio = _fams[_fm]
+        _primary_cwe = next(c for c in _prio if any(m.get("cwe") == c for m in _grp))
+        _rep = dict(next(m for m in _grp if m.get("cwe") == _primary_cwe))
+        _rep["severity"] = max((m.get("severity", "LOW") for m in _grp), key=lambda v: _sev_rank.get(v, 0))
+        _existing_cons = list(_rep.get("consolidated_from") or [])
+        _added_cons = [
+            f"{m.get('cwe')}@{m.get('line_number') or m.get('line')}"
+            for m in _grp
+            if m.get("cwe") != _primary_cwe
+        ]
+        _merged_cons = list(dict.fromkeys(_existing_cons + _added_cons))
+        if _merged_cons:
+            _rep["consolidated_from"] = _merged_cons
+        _consolidated_findings.append(_rep)
+    findings = _consolidated_findings
+
+    _vi, _si = 1, 1
+    for _f in findings:
+        if _f.get("is_secret"):
+            _f["id"] = f"TimeCodeSecurity-SEC-{_si:03d}"
+            _f["vuln_id"] = _f["id"]
+            _si += 1
+        else:
+            _f["id"] = f"TimeCodeSecurity-VULN-{_vi:03d}"
+            _vi += 1
+    secret_findings_list = [_f for _f in findings if _f.get("is_secret")]
+
     suppression_enabled = True if config is None else config.suppression.enabled
     if suppression_enabled:
         findings = resolve_suppressions(findings, normalized_files)

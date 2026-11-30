@@ -28498,26 +28498,26 @@ class TaintTracker:
                     return False
 
                 # 5. Node-local predicates.
-                _ent_tc = {}
+                _ent_tc = {}; _ent_sv = {}
                 _ent_san = {"escape", "bleach", "sanitize", "int", "float", "bool", "len"}
                 def _ent_fn_t(fn_n, sc):
                     if fn_n is None: return set()
                     fid = id(fn_n)
                     if fid in _ent_tc: return _ent_tc[fid]
-                    tv = set(route_params.get(function_scopes.get(fid, ""), set()))
+                    tv = set(route_params.get(function_scopes.get(fid, ""), set())); sv = set()
                     for _ in range(3):
                         for st in ast.walk(fn_n):
                             if isinstance(st, (ast.Assign, ast.AnnAssign)) and st.value is not None:
-                                if isinstance(st.value, ast.Call) and ((dotted_name(st.value.func) or "").rsplit(".", 1)[-1] in _ent_san): continue
+                                if isinstance(st.value, ast.Call) and ((dotted_name(st.value.func) or "").rsplit(".", 1)[-1] in _ent_san): sv.update(x.id for tg in (st.targets if isinstance(st, ast.Assign) else [st.target]) for x in ast.walk(tg) if isinstance(x, ast.Name)); tv.difference_update(sv); continue
                                 if _expr_is_tainted(st.value, sc) or any(isinstance(x, ast.Name) and x.id in tv for x in ast.walk(st.value)):
                                     for tg in (st.targets if isinstance(st, ast.Assign) else [st.target]):
                                         for x in ast.walk(tg):
-                                            if isinstance(x, ast.Name): tv.add(x.id)
+                                            if isinstance(x, ast.Name): tv.add(x.id); sv.discard(x.id)
                             elif isinstance(st, ast.For):
                                 if _expr_is_tainted(st.iter, sc) or any(isinstance(x, ast.Name) and x.id in tv for x in ast.walk(st.iter)):
                                     for x in ast.walk(st.target):
-                                        if isinstance(x, ast.Name): tv.add(x.id)
-                    _ent_tc[fid] = tv
+                                        if isinstance(x, ast.Name): tv.add(x.id); sv.discard(x.id)
+                    _ent_tc[fid] = tv; _ent_sv[fid] = sv
                     return tv
                 for node in reachable:
                     if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Subscript):
@@ -28536,7 +28536,7 @@ class TaintTracker:
                             st_h = "".join(pt.value for pt in e0.values if isinstance(pt, ast.Constant) and isinstance(pt.value, str))
                             if re.search("<[a-zA-Z!/][^>]*>", st_h):
                                 _sc = _scope_for(node, mod_name); _tv = _ent_fn_t(_enclosing_function(node), _sc)
-                                if any(isinstance(pt, ast.FormattedValue) and not (isinstance(pt.value, ast.Call) and (dotted_name(pt.value.func) or "").rsplit(".", 1)[-1] in _ent_san) and (_expr_is_tainted(pt.value, _sc) or any(isinstance(x, ast.Name) and x.id in _tv for x in ast.walk(pt.value))) for pt in e0.values):
+                                if any(isinstance(pt, ast.FormattedValue) and not (isinstance(pt.value, ast.Call) and (dotted_name(pt.value.func) or "").rsplit(".", 1)[-1] in _ent_san) and not (isinstance(pt.value, ast.Name) and pt.value.id in _ent_sv.get(id(_enclosing_function(node)), ())) and (_expr_is_tainted(pt.value, _sc) or any(isinstance(x, ast.Name) and x.id in _tv for x in ast.walk(pt.value))) for pt in e0.values):
                                     _add(e0, "REFLECTED_XSS_RESPONSE", "XSS", "CWE-79")
                     # CWE-918: Tainted URL host construction
                     # SUPPRESSION: Merely constructing a URL string or dictionary key does not constitute SSRF.
