@@ -2492,7 +2492,9 @@ SUBPROCESS_SHELL_FUNCS = frozenset({
 # HomeKit/Somfy pairing code a component logs at setup (`_LOGGER.info("Homekit pin %s", pin)`) is the
 # same code an attacker needs to pair, and `CONF_PIN` normalises to it.
 SENSITIVE_VALUE_NAME_RE = re.compile(
-    r"(?i)\b(password|passwd|secret|token|api_key|auth_token|credit_card|private_key|pin)\b")
+    r"(?i)\b(password|passwd|secret|api_key|apikey|access_token|refresh_token|"
+    r"auth_token|private_key|client_secret|authorization|bearer|jwt|session_key|"
+    r"cookie|credit_card)\b")
 
 # A name that only *talks about* a credential - a boolean flag, a form column label, a schema
 # key - holds no secret value, so it is not a log leak.
@@ -3968,8 +3970,9 @@ CLUSTER3_TWIML_ESCAPERS = {"escape"}
 CLUSTER3_LOGGER_ROOTS = {"logger", "logging", "log"}
 CLUSTER3_LOGGER_METHODS = {"info", "debug", "warn", "warning", "error", "exception", "critical"}
 CLUSTER3_SENSITIVE_LOG_NAME_RE = re.compile(
-    r"(?i)^(password|passwd|secret|secret_key|token|access_token|api_?key|auth_header|"
-    r"authorization|credentials?|salt)$")
+    r"(?i)^(password|passwd|secret|secret_key|access_token|refresh_token|auth_token|"
+    r"api_?key|private_key|client_secret|auth_header|authorization|bearer|jwt|"
+    r"session_key|cookie|credentials?|salt)$")
 CLUSTER3_BOTO_CONSTRUCTOR_SEGS = {"client", "resource", "Session"}
 CLUSTER3_AWS_KEY_ID_KW = "aws_access_key_id"
 CLUSTER3_AWS_SECRET_KWS = {"aws_secret_access_key", "aws_session_token"}
@@ -18452,7 +18455,7 @@ class TaintTracker:
         return any(name.endswith(CWE862_AUTHZ_COMPONENT_SUFFIXES) for name in names if name)
 
     def _c862_class_disables_permissions(self, cls: ast.ClassDef) -> bool:
-        """The subclass's own `permission_classes` overrides the base with nothing to enforce.
+        """The subclass's own `permission_classes` or `requires_auth = False` overrides the base.
 
         An annotation with no value (`permission_classes: tuple`) declares nothing and is not an
         override, so it is skipped -- only an assignment can opt out of the inherited check.
@@ -18463,11 +18466,46 @@ class TaintTracker:
             if not isinstance(stmt, (ast.Assign, ast.AnnAssign)):
                 continue
             targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            if any(isinstance(target, ast.Name) and target.id == "requires_auth"
+                   for target in targets):
+                if isinstance(stmt.value, ast.Constant) and stmt.value.value is False:
+                    return True
+                continue
             if not any(isinstance(target, ast.Name) and target.id == "permission_classes"
                        for target in targets):
                 continue
             if not self._permission_value_declares_a_check(stmt.value):
                 return True
+        return False
+
+    def _c862_class_requires_auth_guard(self, cls: ast.ClassDef, mod_name: str) -> bool:
+        """True for HomeAssistantView subclasses or classes setting `requires_auth = True`."""
+        if self._c862_class_disables_permissions(cls):
+            return False
+        classes = self._module_class_table(mod_name)
+        visited: set[int] = set()
+        stack = [cls]
+        while stack:
+            klass = stack.pop()
+            if id(klass) in visited:
+                continue
+            visited.add(id(klass))
+            for stmt in klass.body:
+                if isinstance(stmt, ast.AnnAssign) and stmt.value is None:
+                    continue
+                if not isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                    continue
+                targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                if any(isinstance(t, ast.Name) and t.id == "requires_auth" for t in targets):
+                    if isinstance(stmt.value, ast.Constant) and stmt.value.value is True:
+                        return True
+            for base in klass.bases:
+                leaf = (dotted_name(base) or "").rsplit(".", 1)[-1]
+                if leaf == "HomeAssistantView":
+                    return True
+                parent = classes.get(leaf)
+                if parent is not None and not self._c862_class_disables_permissions(parent):
+                    stack.append(parent)
         return False
 
     def _c862_definition_reaches_http(self, func: ast.FunctionDef) -> bool:
@@ -18693,6 +18731,8 @@ class TaintTracker:
             # whole proof. The explicit opt-out still outranks it.
             if (self._c862_class_extends_a_framework_endpoint(cls)
                     and not self._c862_class_disables_permissions(cls)):
+                return True
+            if self._c862_class_requires_auth_guard(cls, mod_name):
                 return True
         # DRF routes an `@action` method through the ViewSet/APIView that owns it, and that class's
         # (or the project settings') permission_classes answer for every action it dispatches.
@@ -23818,7 +23858,7 @@ class TaintTracker:
                         self.sink_records.append(SinkRecord(node=call_node, security_node=ssl_sink, lineno=lineno, scope_id=caller_scope))
 
     def _add_blindspot_sink(self, node, filename, cwe, operation, category, message, source_id,
-                            reuse_existing=False):
+                            reuse_existing=False, edge_kind=None, edge_confidence=None):
         """Append a structural sink plus the synthetic source id that makes it reportable.
 
         A sink on its own is invisible to the report: only an edge makes `_findings_for` emit it.
@@ -23835,21 +23875,30 @@ class TaintTracker:
                 return
             existing.metadata["p4_source_id"] = source_id
             existing.metadata["message"] = message
+            if edge_kind is not None:
+                existing.metadata["p4_edge_kind"] = edge_kind
+            if edge_confidence is not None:
+                existing.metadata["p4_confidence"] = float(edge_confidence)
             return
+        metadata = {
+            "sink_type": category,
+            "category": category,
+            "cwe": cwe,
+            "operation": operation,
+            "message": message,
+            "p4_source_id": source_id,
+        }
+        if edge_kind is not None:
+            metadata["p4_edge_kind"] = edge_kind
+        if edge_confidence is not None:
+            metadata["p4_confidence"] = float(edge_confidence)
         sink_node = SecurityNode(
             id=self.next_sink_id(),
             node_type=NodeType.SINK,
             symbol=operation,
             operation=operation,
             location=location(node, filename),
-            metadata={
-                "sink_type": category,
-                "category": category,
-                "cwe": cwe,
-                "operation": operation,
-                "message": message,
-                "p4_source_id": source_id,
-            },
+            metadata=metadata,
         )
         self.sinks.append(sink_node)
         self.sink_records.append(SinkRecord(
@@ -23901,7 +23950,19 @@ class TaintTracker:
                 continue
             # The identifier test first: it already covers `log.info("%s", password)` and its
             # report line is the call, which is what shipped findings pin to.
-            sensitive = [name for arg in node.args for name in self._blindspot_sensitive_names(arg)]
+            table = self._memo_assignment_map(tree)
+            raw_sensitive = [
+                name for arg in node.args for name in self._blindspot_sensitive_names(arg)
+            ]
+            sensitive = []
+            for sname in raw_sensitive:
+                assigned_val = self._blindspot_latest_assignment(table, sname, node.lineno)
+                if assigned_val is not None and (
+                    self._c532_value_redacted(assigned_val)
+                    or id(assigned_val) in self._c532_redacted_subtrees(assigned_val)
+                ):
+                    continue
+                sensitive.append(sname)
             if sensitive and self._c532_names_are_added_tokens(sensitive, node, tree):
                 sensitive = []
             # Structured logger calls logging opaque `.id` attributes (e.g. `form.id`) with no
@@ -23964,8 +24025,11 @@ class TaintTracker:
 
     def _c532_live_compound_token_nodes(self, expr, table, use_lineno):
         """`id_token`-family names *expr* reads, minus placeholders and minus ML bookkeeping."""
+        redacted = self._c532_redacted_subtrees(expr)
         live = []
         for sub in ast.walk(expr):
+            if id(sub) in redacted:
+                continue
             if isinstance(sub, ast.Name):
                 name = sub.id
             elif isinstance(sub, ast.Attribute):
@@ -24043,15 +24107,28 @@ class TaintTracker:
 
     @staticmethod
     def _c532_redacted_subtrees(arg):
-        """Node ids the argument hides behind a call that says it redacts or masks."""
+        """Node ids hidden behind redaction calls or boolean/length/None-existence checks."""
         covered = set()
         for sub in ast.walk(arg):
-            if not isinstance(sub, ast.Call):
-                continue
-            leaf = (sub.func.attr if isinstance(sub.func, ast.Attribute)
-                    else (sub.func.id if isinstance(sub.func, ast.Name) else ""))
-            if leaf and CWE532_REDACTION_CALL_RE.search(leaf):
+            if isinstance(sub, ast.Call):
+                leaf = (sub.func.attr if isinstance(sub.func, ast.Attribute)
+                        else (sub.func.id if isinstance(sub.func, ast.Name) else ""))
+                if leaf and (
+                    CWE532_REDACTION_CALL_RE.search(leaf)
+                    or leaf in ("bool", "len", "isinstance", "type", "issubclass")
+                ):
+                    covered.update(id(node) for node in ast.walk(sub))
+            elif isinstance(sub, ast.UnaryOp) and isinstance(sub.op, ast.Not):
                 covered.update(id(node) for node in ast.walk(sub))
+            elif isinstance(sub, ast.Compare) and sub.ops and all(
+                isinstance(op, (ast.Is, ast.IsNot, ast.Eq, ast.NotEq)) for op in sub.ops
+            ) and any(
+                isinstance(comp, ast.Constant) and comp.value in (None, True, False, "")
+                for comp in sub.comparators
+            ):
+                covered.update(id(node) for node in ast.walk(sub))
+            elif isinstance(sub, ast.IfExp):
+                covered.update(id(node) for node in ast.walk(sub.test))
         return covered
 
     def _blindspot_sensitive_names(self, arg):
@@ -24108,7 +24185,11 @@ class TaintTracker:
         writes = {}
         scopes = set()
         for key, value, lineno, scope_id in self._c532_container_writes(name, module, use_lineno):
-            if not self._c532_key_is_credential(key) or self._c532_value_redacted(value):
+            if (
+                not self._c532_key_is_credential(key)
+                or self._c532_value_redacted(value)
+                or id(value) in self._c532_redacted_subtrees(value)
+            ):
                 continue
             writes[key] = max(writes.get(key, 0), lineno)
             scopes.add(scope_id)
@@ -25629,10 +25710,18 @@ class TaintTracker:
                 continue
             if self._blindspot_line_suppressed(source_lines, node):
                 continue
+            is_debug = isinstance(node.func, ast.Attribute) and node.func.attr == "debug"
+            has_proven_http = any(
+                self._c117_client_controlled(candidate, table, node.lineno, endpoints, crud=None)
+                and not self._c117_neutralized(candidate, table, node.lineno)
+                for candidate in candidates
+            )
             self._add_blindspot_sink(
                 node, filename, "CWE-117", "LOG_INJECTION", "LOG_INJECTION",
                 "CWE-117: Unsanitized user input written to log file",
-                "LOG_INJECTION", reuse_existing=True)
+                "LOG_INJECTION", reuse_existing=True,
+                edge_kind=None if (has_proven_http and not is_debug) else "POTENTIAL_DATA_FLOW",
+                edge_confidence=None if (has_proven_http and not is_debug) else 0.35)
 
     # Root cause A, measured on apache/airflow 2.7.3: a public CRUD / model method gets its
     # identifiers straight from an API caller, and logs them unsanitized -
@@ -25971,10 +26060,17 @@ class TaintTracker:
                 continue
             if self._blindspot_line_suppressed(source_lines, node):
                 continue
+            is_debug = isinstance(node.func, ast.Attribute) and node.func.attr == "debug"
+            has_http_taint = (
+                self._c117_request_read(leaked)
+                or self._blindspot_reads_client_input(leaked, table, node.lineno)
+            )
             self._add_blindspot_sink(
                 leaked, filename, "CWE-117", "LOG_INJECTION", "LOG_INJECTION",
                 "CWE-117: Unsanitized user input written to log file",
-                "LOG_INJECTION", reuse_existing=True)
+                "LOG_INJECTION", reuse_existing=True,
+                edge_kind=None if (has_http_taint and not is_debug) else "POTENTIAL_DATA_FLOW",
+                edge_confidence=None if (has_http_taint and not is_debug) else 0.35)
 
     @staticmethod
     def _c117_parsed_payload_reads(body):
@@ -26602,6 +26698,9 @@ class TaintTracker:
                                                  self._node_enclosing_scope(node), node.lineno)
                    for part in candidates):
                 continue
+            if all(self._c89_is_safe_internal_ddl_or_metadata(part, tree, node.lineno, table)
+                   for part in candidates):
+                continue
             if self._blindspot_line_suppressed(source_lines, node):
                 continue
             self._add_blindspot_sink(
@@ -26660,6 +26759,67 @@ class TaintTracker:
                 return True
         return False
 
+    _C89_INTERNAL_DDL_RE = re.compile(
+        r"^\s*(?:ALTER\s+|CREATE\s+|DROP\s+|PRAGMA\s+|VACUUM(?:\s|;|$)|ANALYZE(?:\s|;|$))",
+        re.IGNORECASE,
+    )
+    _C89_INTERNAL_META_RE = re.compile(
+        r"\b(?:sqlite_master|information_schema)\b",
+        re.IGNORECASE,
+    )
+
+    @staticmethod
+    def _c89_statement_template_text(statement) -> str:
+        """Extract static SQL prefix/fragments from an interpolated statement AST."""
+        if isinstance(statement, ast.Call) and TaintTracker._c89_is_sqlalchemy_text(statement.func):
+            statement = statement.args[0] if statement.args else next(
+                (kw.value for kw in statement.keywords if kw.arg in ("sql", "text", "statement")),
+                statement,
+            )
+        if isinstance(statement, ast.JoinedStr):
+            return "".join(
+                item.value for item in statement.values
+                if isinstance(item, ast.Constant) and isinstance(item.value, str)
+            )
+        if isinstance(statement, ast.BinOp) and isinstance(statement.op, ast.Mod):
+            if isinstance(statement.left, ast.Constant) and isinstance(statement.left.value, str):
+                return statement.left.value
+        if isinstance(statement, ast.Call) and isinstance(statement.func, ast.Attribute) \
+                and statement.func.attr == "format":
+            return " ".join(
+                item.value for item in ast.walk(statement.func.value)
+                if isinstance(item, ast.Constant) and isinstance(item.value, str)
+            )
+        return ""
+
+    def _c89_is_safe_internal_ddl_or_metadata(self, statement, tree, lineno: int,
+                                              table=None, endpoints=None) -> bool:
+        """True when statement is internal DDL/metadata SQL with no untrusted taint."""
+        if statement is None or tree is None:
+            return False
+        tpl_text = self._c89_statement_template_text(statement)
+        if not tpl_text or not (
+            self._C89_INTERNAL_DDL_RE.match(tpl_text)
+            or self._C89_INTERNAL_META_RE.search(tpl_text)
+        ):
+            return False
+        if table is None:
+            table = self._memo_assignment_map(tree)
+        if endpoints is None:
+            endpoints = [
+                (func.lineno, func.end_lineno or func.lineno, params)
+                for func, params in self._c117_endpoint_scopes(tree, self._module_nodes(tree))
+            ]
+        has_untrusted = self._c117_client_controlled(
+            statement, table, lineno, endpoints, crud=None
+        ) or any(
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Name)
+            and sub.func.id in ("input", "raw_input")
+            for sub in ast.walk(statement)
+        )
+        return not has_untrusted
+
     # ── 12b. CWE-89: raw SQL assembled by interpolation inside sqlalchemy text() ──────
     def _collect_cwe89_sqlalchemy_text_interpolation(self, tree, filename, source_lines):
         """`text(f"CREATE TABLE {name} (...)")` gives the driver a statement with no hole left.
@@ -26672,6 +26832,8 @@ class TaintTracker:
         silent because the interpolated values are identifiers (a DataFrame's column names, a model's
         table name) that never carried a source. This rule reads the construction, never the source.
         """
+        table = self._memo_assignment_map(tree)
+        endpoints = None
         for node in self._module_calls(tree):
             if not isinstance(node, ast.Call) or not self._c89_is_sqlalchemy_text(node.func):
                 continue
@@ -26684,6 +26846,15 @@ class TaintTracker:
             # was written by the author, not by a client.
             if _c89_statement_is_literal_only(statement, self.assignments_by_scope,
                                               self._node_enclosing_scope(node), node.lineno):
+                continue
+            if endpoints is None:
+                endpoints = [
+                    (func.lineno, func.end_lineno or func.lineno, params)
+                    for func, params in self._c117_endpoint_scopes(tree, self._module_nodes(tree))
+                ]
+            if self._c89_is_safe_internal_ddl_or_metadata(
+                statement, tree, node.lineno, table=table, endpoints=endpoints
+            ):
                 continue
             if self._blindspot_line_suppressed(source_lines, node):
                 continue
@@ -29404,12 +29575,17 @@ class TaintTracker:
                              (len(raw_chain) == 2 and raw_chain[0] in CLUSTER3_LOGGER_ROOTS)):
                         leaked = False
                         for arg in node.args[1:]:
+                            redacted = self._c532_redacted_subtrees(arg)
+                            if id(arg) in redacted:
+                                continue
                             if isinstance(arg, ast.Name) and \
                                     CLUSTER3_SENSITIVE_LOG_NAME_RE.match(arg.id):
                                 leaked = True
                                 break
                             if isinstance(arg, (ast.JoinedStr, ast.BinOp)):
                                 for sub in ast.walk(arg):
+                                    if id(sub) in redacted:
+                                        continue
                                     if isinstance(sub, ast.Name) and \
                                             CLUSTER3_SENSITIVE_LOG_NAME_RE.match(sub.id):
                                         leaked = True
@@ -34790,6 +34966,8 @@ class TaintTracker:
             if self._c89_statement_is_internal_maintenance(resolved, res_scope, res_lineno,
                                                             scope_id, mod_name):
                 return False
+            if self._c89_is_safe_internal_ddl_or_metadata(resolved, self.modules.get(mod_name), res_lineno):
+                return False
             if self._c89_construction_is_boolean_only(resolved, res_scope, res_lineno):
                 return False
             return True
@@ -35344,6 +35522,80 @@ class TaintTracker:
                 return _template_candidates(arg.func.value, scope_id, lineno)
             return []
 
+        _WEB_HTML_FRAMEWORK_PREFIXES = (
+            "flask", "django", "fastapi", "starlette", "aiohttp", "tornado",
+            "bottle", "werkzeug", "jinja2", "markupsafe", "mako", "chameleon",
+        )
+        _WEB_HTML_RESPONSE_SEGS = frozenset({
+            "httpresponse", "httpresponsebadrequest", "httpresponseservererror",
+            "httpresponseforbidden", "httpresponsenotfound", "htmlresponse",
+            "make_response", "response", "render", "render_to_response",
+            "render_template", "render_template_string", "markup", "mark_safe",
+            "safestring", "format_html", "templateresponse",
+        })
+
+        def _mod_has_web_html_context(tree_obj) -> bool:
+            cached = tree_obj.__dict__.get("_c79_web_html_ctx")
+            if cached is not None:
+                return cached
+            found = False
+            for sub in self._module_nodes(tree_obj):
+                if isinstance(sub, ast.Import):
+                    if any(
+                        (alias.name or "").split(".")[0].lower() in _WEB_HTML_FRAMEWORK_PREFIXES
+                        for alias in sub.names
+                    ):
+                        found = True
+                        break
+                elif isinstance(sub, ast.ImportFrom) and sub.module:
+                    if sub.module.split(".")[0].lower() in _WEB_HTML_FRAMEWORK_PREFIXES:
+                        found = True
+                        break
+                elif isinstance(sub, ast.Call):
+                    cseg = _seg(sub.func).lower()
+                    if cseg.startswith("httpresponse") or cseg in _WEB_HTML_RESPONSE_SEGS:
+                        found = True
+                        break
+            tree_obj.__dict__["_c79_web_html_ctx"] = found
+            return found
+
+        def _expr_has_http_input(expr, scope_id, lineno, visited=None) -> bool:
+            if expr is None:
+                return False
+            if visited is None:
+                visited = set()
+            for sub in ast.walk(expr):
+                if isinstance(sub, ast.Attribute) and _recv_text(sub.value).split(".")[0] in requestish_roots:
+                    return True
+                if isinstance(sub, ast.Call) and _seg(sub.func) in getter_methods and isinstance(sub.func, ast.Attribute):
+                    if _recv_text(sub.func.value).split(".")[0] in requestish_roots:
+                        return True
+                if isinstance(sub, ast.Name) and sub.id not in visited:
+                    if sub.id in requestish_roots:
+                        return True
+                    rec = _assigned(sub.id, scope_id, lineno)
+                    if rec is not None and _expr_has_http_input(rec.value_node, rec.scope_id, rec.lineno, visited | {sub.id}):
+                        return True
+            return False
+
+        def _call_allows_dynamic_html_arg(call_node: ast.Call, expr: ast.AST,
+                                          scope_id: str, lineno: int, tree_obj) -> bool:
+            cseg = _seg(call_node.func).lower()
+            if cseg == "response":
+                ct_kw = next(
+                    (kw.value for kw in call_node.keywords if kw.arg in ("content_type", "mimetype")),
+                    None,
+                )
+                if isinstance(ct_kw, ast.Constant) and isinstance(ct_kw.value, str):
+                    if "html" not in ct_kw.value.lower():
+                        return False
+                return True
+            if cseg.startswith("httpresponse") or cseg in _WEB_HTML_RESPONSE_SEGS:
+                return True
+            if _mod_has_web_html_context(tree_obj):
+                return True
+            return _expr_has_http_input(expr, scope_id, lineno)
+
         for mod_name, tree in self.modules.items():
             # No rule in this loop is reached without either a browser-parseable tag in a string
             # constant -- `text_has_markup_shape` returns False for text with no "<" -- or one of the
@@ -35441,14 +35693,16 @@ class TaintTracker:
                                 and arg.func.attr == "format"):
                             if _dynamic_html(arg, scope_id, lineno):
                                 if (author_template or never_rendered
-                                        or (in_raise and _tag_free_payload(arg))):
+                                        or (in_raise and _tag_free_payload(arg))
+                                        or not _call_allows_dynamic_html_arg(node, arg, scope_id, lineno, tree)):
                                     continue
                                 _emit79(arg, mod_name, scope_id, "DYNAMIC_HTML_ARGUMENT")
                     for kw in node.keywords:
                         if kw.arg is not None and isinstance(kw.value, (ast.JoinedStr, ast.BinOp)):
                             if _dynamic_html(kw.value, scope_id, lineno):
                                 if (author_template or never_rendered
-                                        or (in_raise and _tag_free_payload(kw.value))):
+                                        or (in_raise and _tag_free_payload(kw.value))
+                                        or not _call_allows_dynamic_html_arg(node, kw.value, scope_id, lineno, tree)):
                                     continue
                                 _emit79(kw.value, mod_name, scope_id, "DYNAMIC_HTML_ARGUMENT")
 
@@ -36797,6 +37051,9 @@ class TaintTracker:
                 query = _query_argument(node)
                 node_lineno = getattr(node, "lineno", 1)
                 if query is not None and _is_query_dynamic(query, scope_id, node_lineno, mod_name=mod_name):
+                    if is_wrapper and self._c89_is_sqlalchemy_text(node.func) \
+                            and self._c89_is_safe_internal_ddl_or_metadata(query, tree, node_lineno):
+                        continue
                     # Apply safe builder guard
                     if not _uses_safe_builder_p6(query, scope_id, node_lineno):
                         _add_finding(node, mod_name, scope_id)
@@ -40026,8 +40283,8 @@ class TaintTracker:
                 self.edges.append(DataFlowEdge(
                     source_id=p4_source_id,
                     target_id=sink.id,
-                    kind="CONFIRMED_DATA_FLOW",
-                    confidence=1.0,
+                    kind=sink.metadata.get("p4_edge_kind") or "CONFIRMED_DATA_FLOW",
+                    confidence=float(sink.metadata.get("p4_confidence", 1.0)),
                     transform=op or f"{cwe.lower()}_phase4_violation",
                 ))
                 continue
@@ -40185,8 +40442,18 @@ class TaintTracker:
                         self.sinks.remove(sink)
                     continue
                 if taint.state == TaintState.TAINTED:
-                    kind = "CONFIRMED_DATA_FLOW" if taint.confidence >= 1.0 else "POTENTIAL_DATA_FLOW"
-                    self.edges.append(DataFlowEdge(source_id=taint.source_id or "UNKNOWN", target_id=sink.id, kind=kind, confidence=taint.confidence, transform=full_path_str, proof_graph=pg))
+                    is_debug_c117 = (
+                        is_cwe117
+                        and isinstance(record.node, ast.Call)
+                        and isinstance(record.node.func, ast.Attribute)
+                        and record.node.func.attr == "debug"
+                    )
+                    if is_debug_c117:
+                        kind, conf = "POTENTIAL_DATA_FLOW", 0.35
+                    else:
+                        kind = "CONFIRMED_DATA_FLOW" if taint.confidence >= 1.0 else "POTENTIAL_DATA_FLOW"
+                        conf = taint.confidence
+                    self.edges.append(DataFlowEdge(source_id=taint.source_id or "UNKNOWN", target_id=sink.id, kind=kind, confidence=conf, transform=full_path_str, proof_graph=pg))
                 elif taint.state == TaintState.UNKNOWN:
                     self.edges.append(DataFlowEdge(source_id=taint.source_id or "UNKNOWN", target_id=sink.id, kind="POTENTIAL_DATA_FLOW", confidence=0.50, transform=full_path_str, proof_graph=pg))
 

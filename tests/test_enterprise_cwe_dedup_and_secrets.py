@@ -295,5 +295,162 @@ class TestSecretScannerPythonAndConfigParity(unittest.TestCase):
             self.assertEqual(scan_text(text, fname), [], (fname, text))
 
 
+class TestHomeAssistantFalsePositiveReductions(unittest.TestCase):
+    """Verify the 5 surgical HA FP fixes suppress FPs while preserving all TPs."""
+
+    @staticmethod
+    def _analyze_edges(code: str, filename: str = "ha_mod.py"):
+        tracker = TaintTracker(files={filename: code}, audit_all=True)
+        _, sinks, edges = tracker.analyze()
+        sinks_by_id = {s.id: s for s in sinks}
+        out = []
+        for edge in edges:
+            sink = sinks_by_id.get(edge.target_id)
+            if sink:
+                out.append((sink.metadata.get("cwe"), edge.kind, edge.confidence, sink.symbol))
+        return out
+
+    def test_cwe117_http_taint_high_vs_debug_or_non_http_downgraded(self):
+        from cli import _apply_clean_default, _findings_for
+
+        http_info = (
+            "import logging\n"
+            "from flask import Flask, request\n"
+            "app = Flask(__name__)\n"
+            "@app.get('/u')\n"
+            "def show():\n"
+            "    user = request.args.get('u')\n"
+            "    logging.info('User login: %s', user)\n"
+        )
+        internal_debug = (
+            "import logging\n"
+            "from flask import Flask, request\n"
+            "app = Flask(__name__)\n"
+            "@app.post('/webhook')\n"
+            "def webhook():\n"
+            "    payload = request.args.get('ev')\n"
+            "    logging.debug('Webhook debug: %s', payload)\n"
+        )
+        crud_no_http = (
+            "import logging\n"
+            "def sync_entity(dag_id):\n"
+            "    logging.info('Syncing %s', dag_id)\n"
+        )
+        # Positive: proven HTTP taint on info() stays CONFIRMED / HIGH and survives clean-default
+        pos_tracker = TaintTracker(files={"routes.py": http_info}, audit_all=True)
+        _, _, pos_edges = pos_tracker.analyze()
+        pos_findings = _findings_for(pos_tracker, pos_edges)
+        kept_pos, _ = _apply_clean_default(pos_findings)
+        self.assertTrue(any(f["cwe"] == "CWE-117" and f["confidence"] == "HIGH" for f in kept_pos))
+
+        # Negative (clean-default holds back debug / non-HTTP pattern-only logs)
+        for fname, snippet in (("routes.py", internal_debug), ("api/sync.py", crud_no_http)):
+            t = TaintTracker(files={fname: snippet}, audit_all=True)
+            _, _, edges = t.analyze()
+            c117_edges = [e for e in edges if e.kind == "CONFIRMED_DATA_FLOW"]
+            self.assertEqual(c117_edges, [], fname)
+            kept, _ = _apply_clean_default(_findings_for(t, edges))
+            self.assertEqual([f for f in kept if f["cwe"] == "CWE-117"], [], fname)
+
+    def test_cwe532_high_risk_secrets_only_and_exclude_bool_len_masked_pin(self):
+        tp_code = (
+            "import logging\n"
+            "logger = logging.getLogger(__name__)\n"
+            "def auth_fail(password, access_token):\n"
+            "    logger.warning('bad password=%s', password)\n"
+            "    logger.info('tok=%s', access_token)\n"
+        )
+        fp_code = (
+            "import logging\n"
+            "logger = logging.getLogger(__name__)\n"
+            "def hw_status(pin, token, access_token, secret, api_key):\n"
+            "    masked_pw = '***'\n"
+            "    logger.info('GPIO pin=%s token=%s', pin, token)\n"
+            "    logger.info('has=%s len=%d', bool(access_token), len(secret))\n"
+            "    logger.debug('redacted=%s mask=%s', async_redact_data(api_key), masked_pw)\n"
+            "    logger.info('set=%s none=%s', secret is not None, 'y' if secret else 'n')\n"
+        )
+        self.assertIn("CWE-532", _cwes_in_tracker(tp_code, "cwe532_tp.py"))
+        self.assertNotIn("CWE-532", _cwes_in_tracker(fp_code, "cwe532_fp.py"))
+
+    def test_cwe89_sqlalchemy_text_ddl_metadata_suppressed_dml_or_tainted_kept(self):
+        tp_select = (
+            "from sqlalchemy import text\n"
+            "def q(session, uid):\n"
+            "    return session.execute(text(f'SELECT * FROM users WHERE id = {uid}'))\n"
+        )
+        tp_tainted_ddl = (
+            "from flask import request\n"
+            "from sqlalchemy import text\n"
+            "def drop_t(session):\n"
+            "    tbl = request.args.get('tbl')\n"
+            "    return session.execute(text(f'DROP TABLE {tbl}'))\n"
+        )
+        fp_ddl_migrations = (
+            "from sqlalchemy import text\n"
+            "def migrate(conn, table_name, col_type):\n"
+            "    conn.execute(text(f'ALTER TABLE {table_name} ADD COLUMN x {col_type}'))\n"
+            "    conn.execute(text(f'CREATE TABLE {table_name} (id INT)'))\n"
+            "    conn.execute(text(f'DROP TABLE IF EXISTS {table_name}'))\n"
+            "    conn.execute(text(f'PRAGMA table_info({table_name})'))\n"
+            "    conn.execute(text(f\"SELECT name FROM sqlite_master WHERE name='{table_name}'\"))\n"
+        )
+        self.assertIn("CWE-89", _cwes_in_tracker(tp_select, "sqli_tp1.py"))
+        self.assertIn("CWE-89", _cwes_in_tracker(tp_tainted_ddl, "sqli_tp2.py"))
+        self.assertNotIn("CWE-89", _cwes_in_tracker(fp_ddl_migrations, "ha_migrate.py"))
+
+    def test_cwe862_home_assistant_view_and_requires_auth(self):
+        tp_plain_django = (
+            "from django.views import View\n"
+            "class OrderView(View):\n"
+            "    def get(self, request, pk):\n"
+            "        return Order.objects.get(pk=pk)\n"
+        )
+        tp_ha_opt_out = (
+            "class PublicHAView(HomeAssistantView):\n"
+            "    requires_auth = False\n"
+            "    def get(self, request, item_id):\n"
+            "        return Item.objects.get(pk=item_id)\n"
+        )
+        fp_ha_default_auth = (
+            "class ConfigEntryView(HomeAssistantView):\n"
+            "    def get(self, request, item_id):\n"
+            "        return Item.objects.get(pk=item_id)\n"
+        )
+        fp_explicit_requires_auth = (
+            "from django.views import View\n"
+            "class GuardedView(View):\n"
+            "    requires_auth = True\n"
+            "    def get(self, request, item_id):\n"
+            "        return Item.objects.get(pk=item_id)\n"
+        )
+        self.assertIn("CWE-862", _cwes_in_tracker(tp_plain_django, "views_tp1.py"))
+        self.assertIn("CWE-862", _cwes_in_tracker(tp_ha_opt_out, "views_tp2.py"))
+        self.assertNotIn("CWE-862", _cwes_in_tracker(fp_ha_default_auth, "views_fp1.py"))
+        self.assertNotIn("CWE-862", _cwes_in_tracker(fp_explicit_requires_auth, "views_fp2.py"))
+
+    def test_cwe79_dynamic_html_argument_requires_web_context_or_http_taint(self):
+        tp_django = (
+            "from django.http import HttpResponse\n"
+            "def greet(request, user_name):\n"
+            "    return HttpResponse(f'<div>{user_name}</div>')\n"
+        )
+        tp_flask_http = (
+            "from flask import request\n"
+            "def send_card():\n"
+            "    msg = request.args.get('msg')\n"
+            "    return emit_html(f'<b>{msg}</b>')\n"
+        )
+        fp_hardware_messaging = (
+            "def notify_devices(knx_client, webex, maxcube, state, room_id):\n"
+            "    knx_client.send_telegram(f'<value>{state}</value>')\n"
+            "    webex.messages.create(roomId=room_id, markdown=f'<b>{state}</b>')\n"
+            "    maxcube.update_room(f'<span>{state}</span>')\n"
+        )
+        self.assertIn("CWE-79", _cwes_in_tracker(tp_django, "xss_tp1.py"))
+        self.assertIn("CWE-79", _cwes_in_tracker(tp_flask_http, "xss_tp2.py"))
+        self.assertNotIn("CWE-79", _cwes_in_tracker(fp_hardware_messaging, "knx_webex_fp.py"))
+
+
 if __name__ == "__main__":
     unittest.main()
