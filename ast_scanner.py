@@ -7582,15 +7582,15 @@ def _normalize_future_py_syntax(source: str) -> str:
                 line = ind + al
         elif st.startswith("except ") and not st.startswith(("except (", "except*")):
             body, sep, com = st.partition("#")
-            rs = body.rstrip()
-            if rs.endswith(":"):
-                cl = rs[7:-1].strip()
+            if ":" in body:
+                hdr, _, tail = body.partition(":")
+                cl = hdr[7:].strip()
                 if "," in cl and "(" not in cl:
                     if " as " in cl:
                         ep, _, ap = cl.partition(" as ")
-                        line = ind + "except (" + ep.strip() + ") as " + ap.strip() + ":" + body[len(rs):] + sep + com
+                        line = ind + "except (" + ep.strip() + ") as " + ap.strip() + ":" + tail + sep + com
                     else:
-                        line = ind + "except (" + cl + "):" + body[len(rs):] + sep + com
+                        line = ind + "except (" + cl + "):" + tail + sep + com
         elif st.startswith("type ") and "=" in st:
             rest = st[5:].lstrip(" \t")
             nm = ""
@@ -21306,6 +21306,26 @@ class TaintTracker:
                 return TaintValue(state=TaintState.CLEAN, confidence=1.0, last_operation="subscript")
             return val_taint
 
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+            or_t = [self.resolve_expression(v, sink, scope_id, current_lineno, visited.copy(), call_context) for v in node.values]
+            or_bad = [t for t in or_t if t.state == TaintState.TAINTED]
+            if or_bad:
+                bt = max(or_bad, key=lambda t: t.confidence)
+                cp = [x for t in or_bad for x in (t.path or [])] + [f"{file_name}:bool_or"]
+                cn, sn, ce, se = [], set(), [], set()
+                for t in or_bad:
+                    for pn in t.proof_nodes:
+                        if pn.node_id not in sn:
+                            sn.add(pn.node_id); cn.append(pn)
+                    for pe in t.proof_edges:
+                        ek = (pe.from_node_id, pe.to_node_id, pe.edge_type)
+                        if ek not in se:
+                            se.add(ek); ce.append(pe)
+                return TaintValue(state=TaintState.TAINTED, source_id=bt.source_id, confidence=bt.confidence, path=cp, last_operation="bool_or", proof_nodes=cn, proof_edges=ce)
+            if all(t.state == TaintState.CLEAN for t in or_t):
+                return TaintValue(state=TaintState.CLEAN, confidence=1.0, last_operation="bool_or")
+            fu = next(t for t in or_t if t.state != TaintState.CLEAN)
+            return TaintValue(state=TaintState.UNKNOWN, source_id=fu.source_id, confidence=0.50, path=[x for t in or_t for x in (t.path or [])] + ["bool_or"], last_operation="bool_or")
         if isinstance(node, ast.IfExp):
             true_taint = self.resolve_expression(node.body, sink, scope_id, current_lineno, visited.copy(), call_context)
             false_taint = self.resolve_expression(node.orelse, sink, scope_id, current_lineno, visited.copy(), call_context)
@@ -28478,7 +28498,46 @@ class TaintTracker:
                     return False
 
                 # 5. Node-local predicates.
+                _ent_tc = {}
+                _ent_san = {"escape", "bleach", "sanitize", "int", "float", "bool", "len"}
+                def _ent_fn_t(fn_n, sc):
+                    if fn_n is None: return set()
+                    fid = id(fn_n)
+                    if fid in _ent_tc: return _ent_tc[fid]
+                    tv = set(route_params.get(function_scopes.get(fid, ""), set()))
+                    for _ in range(3):
+                        for st in ast.walk(fn_n):
+                            if isinstance(st, (ast.Assign, ast.AnnAssign)) and st.value is not None:
+                                if isinstance(st.value, ast.Call) and ((dotted_name(st.value.func) or "").rsplit(".", 1)[-1] in _ent_san): continue
+                                if _expr_is_tainted(st.value, sc) or any(isinstance(x, ast.Name) and x.id in tv for x in ast.walk(st.value)):
+                                    for tg in (st.targets if isinstance(st, ast.Assign) else [st.target]):
+                                        for x in ast.walk(tg):
+                                            if isinstance(x, ast.Name): tv.add(x.id)
+                            elif isinstance(st, ast.For):
+                                if _expr_is_tainted(st.iter, sc) or any(isinstance(x, ast.Name) and x.id in tv for x in ast.walk(st.iter)):
+                                    for x in ast.walk(st.target):
+                                        if isinstance(x, ast.Name): tv.add(x.id)
+                    _ent_tc[fid] = tv
+                    return tv
                 for node in reachable:
+                    if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Subscript):
+                        sl = node.targets[0].slice
+                        if isinstance(sl, ast.Constant) and isinstance(sl.value, str) and sl.value.lower() == "access-control-allow-origin" and isinstance(node.value, ast.Constant) and node.value.value == "*":
+                            ef = _enclosing_function(node)
+                            if ef is not None and any(isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Subscript) and isinstance(st.targets[0].slice, ast.Constant) and isinstance(st.targets[0].slice.value, str) and st.targets[0].slice.value.lower() == "access-control-allow-credentials" and isinstance(st.value, ast.Constant) and (st.value.value is True or (isinstance(st.value.value, str) and st.value.value.lower() == "true")) for st in ast.walk(ef)):
+                                _add(node.value, "PERMISSIVE_CORS_POLICY", "INSECURE_CONFIGURATION", "CWE-942")
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "setattr" and len(node.args) >= 3 and not isinstance(node.args[1], ast.Constant):
+                        _sc = _scope_for(node, mod_name); _tv = _ent_fn_t(_enclosing_function(node), _sc)
+                        if _expr_is_tainted(node.args[1], _sc) or _expr_is_tainted(node.args[2], _sc) or any(isinstance(x, ast.Name) and x.id in _tv for x in list(ast.walk(node.args[1])) + list(ast.walk(node.args[2]))):
+                            _add(node, "UNSAFE_SETATTR", "MASS_ASSIGNMENT", "CWE-915")
+                    if isinstance(node, ast.Return) and isinstance(node.value, ast.Tuple) and len(node.value.elts) >= 2:
+                        e0, e1 = node.value.elts[0], node.value.elts[1]
+                        if isinstance(e1, ast.Constant) and isinstance(e1.value, int) and 100 <= e1.value <= 599 and isinstance(e0, ast.JoinedStr):
+                            st_h = "".join(pt.value for pt in e0.values if isinstance(pt, ast.Constant) and isinstance(pt.value, str))
+                            if re.search("<[a-zA-Z!/][^>]*>", st_h):
+                                _sc = _scope_for(node, mod_name); _tv = _ent_fn_t(_enclosing_function(node), _sc)
+                                if any(isinstance(pt, ast.FormattedValue) and not (isinstance(pt.value, ast.Call) and (dotted_name(pt.value.func) or "").rsplit(".", 1)[-1] in _ent_san) and (_expr_is_tainted(pt.value, _sc) or any(isinstance(x, ast.Name) and x.id in _tv for x in ast.walk(pt.value))) for pt in e0.values):
+                                    _add(e0, "REFLECTED_XSS_RESPONSE", "XSS", "CWE-79")
                     # CWE-918: Tainted URL host construction
                     # SUPPRESSION: Merely constructing a URL string or dictionary key does not constitute SSRF.
                     # Suppress unless the URL flows into an actual network transmission sink (requests.get/post, urllib.request, etc.).

@@ -892,17 +892,18 @@ def _imported_roots(tracker):
 
 
 def _merge_findings(*finding_groups):
-    """Merge auditor findings with AST findings in a deterministic order."""
-    seen = set()
-    unique = []
+    sr = {"LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
+    best, order = {}, []
     for group in finding_groups:
         for item in group:
-            identity = (item["file"], item["line"], item["cwe"], item.get("category"))
-            if identity in seen:
-                continue
-            seen.add(identity)
-            unique.append(item)
-    return sorted(unique, key=lambda entry: (entry["file"], entry["line"], entry["cwe"]))
+            k = (item["file"], item["line"], item["cwe"])
+            sc = (1 if str(item.get("confidence", "HIGH")).upper().startswith(("CONF", "HIGH")) else 0, sr.get(str(item.get("severity", "LOW")).upper(), 0), len(str(item.get("message", ""))))
+            if k not in best:
+                best[k] = (sc, item)
+                order.append(k)
+            elif sc > best[k][0]:
+                best[k] = (sc, item)
+    return sorted([best[k][1] for k in order], key=lambda entry: (entry["file"], entry["line"], entry["cwe"]))
 
 
 # Several CWEs describe one *attribute* of the same defect: a single weak-digest call can

@@ -2275,7 +2275,55 @@ def execute_tcs_ast_scan(
             print(f"[!] Secret scanner warning on {fpath}: {sec_err}")
 
     safe_patterns = detect_safe_patterns(normalized_files)
-    
+    _sr = {"UNKNOWN": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
+    _best_site, _site_ord = {}, []
+    for _f in findings:
+        _sk = (_f.get("file"), _f.get("line_number") or _f.get("line"), _f.get("cwe"))
+        _cv = _f.get("confidence_score") if isinstance(_f.get("confidence_score"), (int, float)) else (_f.get("confidence") if isinstance(_f.get("confidence"), (int, float)) else 1.0)
+        _sc = (1 if _f.get("is_secret") else 0, float(_cv), _sr.get(_f.get("severity", "LOW"), 0))
+        if _sk not in _best_site:
+            _best_site[_sk] = (_sc, _f)
+            _site_ord.append(_sk)
+        elif _sc > _best_site[_sk][0]:
+            _best_site[_sk] = (_sc, _f)
+    findings = [_best_site[k][1] for k in _site_ord]
+    _fams = {"CRYPTO_HASH": ("CWE-327", "CWE-916", "CWE-759", "CWE-328"), "INSECURE_COOKIE": ("CWE-614", "CWE-1004", "CWE-1275"), "RESOURCE_EXHAUSTION": ("CWE-770", "CWE-400"), "SSTI_XSS": ("CWE-1336", "CWE-79")}
+    _c2f = {c: fm for fm, ms in _fams.items() for c in ms}
+    _bk, _em, _cf = {}, set(), []
+    for _f in findings:
+        _fm = _c2f.get(_f.get("cwe"))
+        if _fm:
+            _bk.setdefault((_fm, _f.get("file"), _f.get("line_number") or _f.get("line")), []).append(_f)
+    for _f in findings:
+        _fm = _c2f.get(_f.get("cwe"))
+        if not _fm:
+            _cf.append(_f)
+            continue
+        _k = (_fm, _f.get("file"), _f.get("line_number") or _f.get("line"))
+        if _k in _em:
+            continue
+        _em.add(_k)
+        _grp = _bk[_k]
+        _pr = _fams[_fm]
+        _p_cwe = next(c for c in _pr if any(m.get("cwe") == c for m in _grp))
+        _rep = dict(next(m for m in _grp if m.get("cwe") == _p_cwe))
+        _rep["severity"] = max((m.get("severity", "LOW") for m in _grp), key=lambda v: _sr.get(v, 0))
+        _others = [str(m.get("cwe")) + "@" + str(m.get("line_number") or m.get("line")) for m in _grp if m.get("cwe") != _p_cwe]
+        if _others:
+            _rep["consolidated_from"] = _others
+        _cf.append(_rep)
+    findings = _cf
+    _vi, _si = 1, 1
+    for _f in findings:
+        if _f.get("is_secret"):
+            _f["id"] = f"TimeCodeSecurity-SEC-{_si:03d}"
+            _f["vuln_id"] = _f["id"]
+            _si += 1
+        else:
+            _f["id"] = f"TimeCodeSecurity-VULN-{_vi:03d}"
+            _vi += 1
+    secret_findings = [_f for _f in findings if _f.get("is_secret")]
+
     total_files = len(normalized_files)
     lines_scanned = sum(len(c.splitlines()) for c in normalized_files.values())
     total_vulnerabilities = len(findings)
