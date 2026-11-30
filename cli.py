@@ -967,26 +967,70 @@ def _consolidate_family(family, group):
     }
 
 
+def _norm_dedup_path(path_text):
+    norm = str(path_text or "").replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _merge_exact_site(group):
+    best = max(
+        group,
+        key=lambda m: (
+            SEVERITY_RANK.get(m.get("severity", "LOW"), 0),
+            CONFIDENCE_ORDER.get(m.get("confidence", "MEDIUM"), 0),
+            1 if m.get("flow_trace") else 0,
+        ),
+    )
+    merged = dict(best)
+    merged["file"] = _norm_dedup_path(merged.get("file", ""))
+    merged["severity"] = max((m.get("severity", "LOW") for m in group), key=lambda v: SEVERITY_RANK.get(v, 0))
+    merged["confidence"] = max((m.get("confidence", "MEDIUM") for m in group), key=lambda v: CONFIDENCE_ORDER.get(v, 0))
+    for member in group:
+        if not merged.get("flow_trace") and member.get("flow_trace"):
+            merged["flow_trace"] = member["flow_trace"]
+        if not merged.get("xml_input") and member.get("xml_input"):
+            merged["xml_input"] = member["xml_input"]
+        rel = member.get("related_cwes")
+        if rel:
+            cur = list(merged.get("related_cwes") or [])
+            for r in rel:
+                if r not in cur:
+                    cur.append(r)
+            merged["related_cwes"] = cur
+    return merged
+
+
 def consolidate_findings(findings):
-    """Collapse same-site CWE families into one finding, preserving scan order."""
+    """Collapse same-site CWE families and exact same-site duplicates across all engines."""
     buckets = {}
     for finding in findings:
+        norm_file = _norm_dedup_path(finding.get("file", ""))
         family = FAMILY_OF_CWE.get(finding["cwe"])
-        if family:
-            buckets.setdefault((family, finding["file"], finding["line"]), []).append(finding)
+        key = (("FAMILY", family, norm_file, finding["line"]) if family else ("EXACT", finding["cwe"], norm_file, finding["line"]))
+        buckets.setdefault(key, []).append(finding)
 
     emitted = set()
     consolidated = []
     for finding in findings:
+        norm_file = _norm_dedup_path(finding.get("file", ""))
         family = FAMILY_OF_CWE.get(finding["cwe"])
-        if not family:
-            consolidated.append(finding)
-            continue
-        key = (family, finding["file"], finding["line"])
+        key = (("FAMILY", family, norm_file, finding["line"]) if family else ("EXACT", finding["cwe"], norm_file, finding["line"]))
         if key in emitted:
             continue
         emitted.add(key)
-        consolidated.append(_consolidate_family(family, buckets[key]))
+        if family:
+            item = _consolidate_family(family, buckets[key])
+            item["file"] = norm_file
+            for member in buckets[key]:
+                if not item.get("flow_trace") and member.get("flow_trace"):
+                    item["flow_trace"] = member["flow_trace"]
+                if not item.get("xml_input") and member.get("xml_input"):
+                    item["xml_input"] = member["xml_input"]
+            consolidated.append(item)
+        else:
+            consolidated.append(_merge_exact_site(buckets[key]))
     return sorted(consolidated, key=lambda item: (item["file"], item["line"], item["cwe"]))
 
 
@@ -2483,6 +2527,7 @@ def _scan(args):
         # extension whose access violation takes the whole process down.
         if getattr(args, "include_js", False) and _JS_TS_SCANNER_AVAILABLE and js_ts_available():
             findings = _merge_findings(findings, _js_ts_findings(args.path))
+        findings = consolidate_findings(findings)
 
         # Root `.tcs.yaml`: path exclusions and per-rule path overrides from the working
         # directory. Applied after every producer so cross-file and JS rows obey it too.

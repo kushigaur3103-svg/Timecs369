@@ -80,9 +80,12 @@ def _result_identity(result: Dict[str, Any]):
     locations = result.get("locations") or []
     first = locations[0] if locations and isinstance(locations[0], dict) else {}
     physical = first.get("physicalLocation") or {}
+    uri = ((physical.get("artifactLocation") or {}).get("uri") or "").replace("\\", "/")
+    while uri.startswith("./"):
+        uri = uri[2:]
     return (
         result.get("ruleId"),
-        (physical.get("artifactLocation") or {}).get("uri") or "",
+        uri,
         (physical.get("region") or {}).get("startLine") or 0,
     )
 
@@ -135,14 +138,16 @@ def bound_sarif_document(
         if not isinstance(run, dict):
             continue
         results = run.get("results") or []
-        seen = set()
-        deduped = []
+        best_by_id = {}
+        order = []
         for result in results:
             identity = _result_identity(result)
-            if identity in seen:
-                continue
-            seen.add(identity)
-            deduped.append(result)
+            if identity not in best_by_id:
+                best_by_id[identity] = result
+                order.append(identity)
+            elif _result_priority(result) < _result_priority(best_by_id[identity]):
+                best_by_id[identity] = result
+        deduped = [best_by_id[ident] for ident in order]
         duplicates = len(results) - len(deduped)
 
         overflow = 0

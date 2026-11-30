@@ -235,6 +235,30 @@ class TestDedupConsolidationAndIdsParity(unittest.TestCase):
         self.assertEqual(len(sarif["runs"][0]["results"]), len(cli_findings))
 
 
+    def test_universal_arena_dedup_across_cwe_paths_and_sarif(self):
+        from sarif_adapter import bound_sarif_document
+        raw = [
+            {"file": "./src/app.py", "line": 20, "cwe": "CWE-89", "severity": "HIGH", "confidence": "MEDIUM", "category": "SQLI", "message": "CWE-89: ast"},
+            {"file": "src\\app.py", "line": 20, "cwe": "CWE-89", "severity": "CRITICAL", "confidence": "HIGH", "category": "SQLI", "message": "CWE-89: cross", "flow_trace": ["a -> b"]},
+            {"file": "src/app.py", "line": 20, "cwe": "CWE-89", "severity": "HIGH", "confidence": "HIGH", "category": "SQLI", "message": "CWE-89: dup"},
+            {"file": "src/app.py", "line": 17, "cwe": "CWE-489", "severity": "HIGH", "confidence": "HIGH", "category": "DEBUG", "message": "CWE-489: debug"},
+            {"file": "src/app.py", "line": 17, "cwe": "CWE-668", "severity": "HIGH", "confidence": "HIGH", "category": "BIND", "message": "CWE-668: bind"},
+        ]
+        out = consolidate_findings(raw)
+        self.assertEqual(len(out), 3)
+        sqli = [f for f in out if f["cwe"] == "CWE-89"][0]
+        self.assertEqual(sqli["file"], "src/app.py")
+        self.assertEqual(sqli["severity"], "CRITICAL")
+        self.assertEqual(sqli["flow_trace"], ["a -> b"])
+        sarif_in = {"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "TCS", "rules": []}}, "results": [
+            {"ruleId": "CWE-89", "level": "warning", "locations": [{"physicalLocation": {"artifactLocation": {"uri": "./src/app.py"}, "region": {"startLine": 20}}}]},
+            {"ruleId": "CWE-89", "level": "error", "locations": [{"physicalLocation": {"artifactLocation": {"uri": "src/app.py"}, "region": {"startLine": 20}}}]},
+        ]}]}
+        sarif_out = bound_sarif_document(sarif_in)
+        self.assertEqual(len(sarif_out["runs"][0]["results"]), 1)
+        self.assertEqual(sarif_out["runs"][0]["results"][0]["level"], "error")
+
+
 class TestSecretScannerPythonAndConfigParity(unittest.TestCase):
     """Verify Python + config file secret detection and 0-FP guards."""
 

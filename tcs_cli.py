@@ -633,7 +633,12 @@ def execute_tcs_scan(
     _best_site: Dict[Any, Any] = {}
     _site_order: List[Any] = []
     for _f in findings:
-        _site_key = (_f.get("file"), _f.get("line_number") or _f.get("line"), _f.get("cwe"))
+        _nf = str(_f.get("file") or "").replace("\\", "/")
+        while _nf.startswith("./"):
+            _nf = _nf[2:]
+        if _f.get("file") is not None:
+            _f["file"] = _nf
+        _site_key = (_nf, _f.get("line_number") or _f.get("line"), _f.get("cwe"))
         _conf_val = _f.get("confidence", 1.0)
         _conf_score = float(_conf_val) if isinstance(_conf_val, (int, float)) else 1.0
         _score = (1 if _f.get("is_secret") else 0, _conf_score, _sev_rank.get(_f.get("severity", "LOW"), 0))
