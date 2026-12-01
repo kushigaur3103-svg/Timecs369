@@ -660,7 +660,7 @@ _EXPLICIT_PLACEHOLDER_RE = re.compile(
 _NON_CREDENTIAL_VAR_SUFFIX_RE = re.compile(
     r"(?i)(?:_missing|_error|_errors|_err|_msg|_message|_messages|_help|_label|_labels|"
     r"_title|_description|_prompt|_refused|_expired|_denied|_warning|_notice|_hint|"
-    r"_permission|_resource|_action)$"
+    r"_permission|_resource|_action|_reason|_reasons|_note|_notes|_info|_summary)$"
 )
 _PERMISSION_RESOURCE_ACTION_NAME_RE = re.compile(
     r"(?i)(?:^(?:RESOURCE|ACTION|PERMISSION|PRIVILEGE|CAPABILITY)_|"
@@ -675,10 +675,33 @@ _REAL_PROVIDER_TOKEN_RE = re.compile(
 _ENGLISH_PROSE_ERROR_WORD_RE = re.compile(
     r"(?i)\b(?:missing|invalid|required|expired|failed|error|denied|unauthorized|"
     r"forbidden|unavailable|not found|provided|please|unable|cannot|must|response|"
-    r"request|timeout|empty|mismatch|refused)\b"
+    r"request|timeout|empty|mismatch|refused|installed)\b"
 )
 _ENGLISH_WORD_TOKEN_RE = re.compile(r"^[`'\"(]?[A-Za-z][A-Za-z'_-]*[`'\").,:;!?]*$")
 _MIXED_SECRET_WORD_RE = re.compile(r"(?i)[a-z]+\d+[a-z]*|\d+[a-z]+")
+_BENIGN_TECH_PROSE_TOKENS = frozenset({
+    "python3", "python2", "pip3", "utf8", "utf-8", "sha1", "sha256", "sha512",
+    "md5", "oauth2", "http2", "http3", "base64", "base32", "tls1", "win32",
+    "win64", "x86", "x64", "arm64", "v1", "v2", "v3",
+})
+_CLI_FLAG_TOKEN_RE = re.compile(r"^--?[A-Za-z][A-Za-z0-9_-]*$")
+
+
+def _has_non_benign_mixed_secret_word(text: str) -> bool:
+    for tok in text.split():
+        cleaned = tok.strip("`'\"()[]{}.,:;!?")
+        if not cleaned or cleaned.lower() in _BENIGN_TECH_PROSE_TOKENS:
+            continue
+        if _MIXED_SECRET_WORD_RE.search(cleaned):
+            return True
+    return False
+
+
+def _is_english_or_tech_prose_token(tok: str) -> bool:
+    cleaned = tok.strip("`'\"()[]{}.,:;!?")
+    if cleaned.lower() in _BENIGN_TECH_PROSE_TOKENS or _CLI_FLAG_TOKEN_RE.match(cleaned):
+        return True
+    return bool(_ENGLISH_WORD_TOKEN_RE.match(tok))
 
 
 def scan_text(text: str, filename: str = "<string>") -> List[SecretFinding]:
@@ -1006,14 +1029,14 @@ def scan_text(text: str, filename: str = "<string>") -> List[SecretFinding]:
                         is_dummy = True
                     elif (
                         " " in val_str.strip()
-                        and not _MIXED_SECRET_WORD_RE.search(val_str)
+                        and not _has_non_benign_mixed_secret_word(val_str)
                         and not re.search(r"(?i)(?:sk-|sk_live|sk_test|pk_live|pk_test|akia|gh[pousr]_|xox[baprs]-|eyJ|-----begin)", val_str)
                         and (
                             (any(_NON_CREDENTIAL_VAR_SUFFIX_RE.search(vn) for vn, _ in target_names) and len(val_str.split()) >= 2)
                             or (
                                 len(val_str.split()) >= 3
                                 and _ENGLISH_PROSE_ERROR_WORD_RE.search(val_str)
-                                and all(_ENGLISH_WORD_TOKEN_RE.match(w) for w in val_str.split())
+                                and all(_is_english_or_tech_prose_token(w) for w in val_str.split())
                             )
                         )
                     ):

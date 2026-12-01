@@ -205,9 +205,18 @@ class FunctionSummarizer:
         # evaluated against the finished alias_map by the post-loop check.
         returns: list[ast.Return] = []
         sanitized: Set[str] = set()
+        local_imports: dict[str, tuple[str, str]] = {}
 
         for stmt in node.body:
             for sub in ast.walk(stmt):
+                if isinstance(sub, ast.Import):
+                    for alias in sub.names:
+                        local_key = (alias.asname or alias.name).split(".", 1)[0]
+                        local_imports[local_key] = (alias.name, alias.name.rsplit(".", 1)[-1])
+                elif isinstance(sub, ast.ImportFrom) and sub.module:
+                    for alias in sub.names:
+                        local_key = alias.asname or alias.name
+                        local_imports[local_key] = (sub.module, alias.name)
                 # 1. Track assignments: local_var = param
                 if isinstance(sub, ast.Assign):
                     callee = (
@@ -247,7 +256,7 @@ class FunctionSummarizer:
                     cwe = KNOWN_SINKS.get(call_name)
                     if cwe == "CWE-502" and call_name in JSON_LEAF_SINKS:
                         # Same leaf, different guarantee: a JSON parser builds values, not objects.
-                        if self._parses_json_only(sub.func, mod_name):
+                        if self._parses_json_only(sub.func, mod_name, local_imports):
                             continue
                     if cwe:
                         for position, arg in enumerate(sub.args):
@@ -282,9 +291,14 @@ class FunctionSummarizer:
 
         return summary
 
-    def _parses_json_only(self, func: ast.AST, mod_name: str) -> bool:
+    def _parses_json_only(
+        self,
+        func: ast.AST,
+        mod_name: str,
+        local_imports: Optional[dict[str, tuple[str, str]]] = None,
+    ) -> bool:
         """True when this `loads`/`load` callee is a JSON parser or schema validator,
-        whichever name it was imported under.
+        whichever name it was imported under (module-level OR function-local import).
 
         The leaf name cannot answer that on its own -- `pickle.loads` and `orjson.loads` are spelled
         identically from here -- so the receiver is resolved through the file's own import bindings,
@@ -305,6 +319,29 @@ class FunctionSummarizer:
                 recv_name = cname
             if recv_name and recv_name.lower().endswith(_SAFE_SCHEMA_RECEIVER_SUFFIXES):
                 return True
+
+        def _is_json_pair(src_mod: str, imp_name: str) -> bool:
+            return (
+                src_mod in JSON_PARSER_MODULES
+                or imp_name in JSON_PARSER_MODULES
+                or src_mod.rsplit(".", 1)[-1] in JSON_PARSER_MODULES
+            )
+
+        if local_imports:
+            if isinstance(func, ast.Attribute):
+                local = func.value.id if isinstance(func.value, ast.Name) else ""
+                if local and local in local_imports:
+                    src_mod, imp_name = local_imports[local]
+                    if _is_json_pair(src_mod, imp_name):
+                        return True
+            elif isinstance(func, ast.Name) and func.id in local_imports:
+                src_mod, imp_name = local_imports[func.id]
+                if imp_name in JSON_LEAF_SINKS and (
+                    src_mod in JSON_PARSER_MODULES
+                    or src_mod.rsplit(".", 1)[-1] in JSON_PARSER_MODULES
+                ):
+                    return True
+
         module_index = self.indexer.modules.get(mod_name)
         bindings = getattr(module_index, "imports", None)
         if not bindings:
@@ -313,11 +350,7 @@ class FunctionSummarizer:
             receiver = func.value
             local = receiver.id if isinstance(receiver, ast.Name) else ""
             binding = bindings.get(local)
-            if binding is not None and (
-                binding.source_module in JSON_PARSER_MODULES
-                or binding.imported_name in JSON_PARSER_MODULES
-                or binding.source_module.rsplit(".", 1)[-1] in JSON_PARSER_MODULES
-            ):
+            if binding is not None and _is_json_pair(binding.source_module, binding.imported_name):
                 return True
             return False
         if isinstance(func, ast.Name):

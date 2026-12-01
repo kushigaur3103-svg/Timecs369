@@ -1109,5 +1109,183 @@ class TestRealWorld14AuditFPReductions(unittest.TestCase):
         self.assertIn("CWE-22", _cwes_in_tracker(tp_traversal, "cwe22_traversal_tp.py"))
 
 
+class TestRound28AuditFPReductions(unittest.TestCase):
+    """Verify the 8 Round-2 FP fixes alongside strict 0-FN true positive pairs."""
+
+    def test_01_cwe918_cwe939_urllib_request_and_cli_base_url(self):
+        fp_req = (
+            "import urllib.request\n"
+            "def call_it(url: str):\n"
+            "    request = urllib.request.Request('https://api.example.com/v1/health', method='GET')\n"
+            "    return urllib.request.urlopen(request)\n"
+        )
+        fp_cli = (
+            "import click, httpx\n"
+            "@click.command()\n"
+            "def ping(base_url: str):\n"
+            "    return httpx.get(f\"{base_url.rstrip('/')}/v1/ping/\")\n"
+        )
+        tp_ssrf = (
+            "import requests\n"
+            "from flask import request\n"
+            "def proxy():\n"
+            "    return requests.get(request.args.get('url'))\n"
+        )
+        self.assertNotIn("CWE-918", _cwes_in_tracker(fp_req, "client.py"))
+        self.assertNotIn("CWE-939", _cwes_in_tracker(fp_req, "client.py"))
+        self.assertNotIn("CWE-918", _cwes_in_tracker(fp_cli, "cli/ping.py"))
+        self.assertNotIn("CWE-939", _cwes_in_tracker(fp_cli, "cli/ping.py"))
+        self.assertIn("CWE-918", _cwes_in_tracker(tp_ssrf, "web_proxy.py"))
+
+    def test_02_cwe89_sqlalchemy_orm_builders_and_helpers(self):
+        fp_union = (
+            "from sqlalchemy import select, union_all\n"
+            "def fetch(session, User, uid: int):\n"
+            "    stmt = select(User).options(None).where(User.id == uid)\n"
+            "    return session.execute(union_all(stmt))\n"
+        )
+        fp_helper = (
+            "from sqlmodel import select\n"
+            "def _build_query(uid: int):\n"
+            "    return select(User).where(User.id == uid)\n"
+            "def fetch(session, uid: int):\n"
+            "    return session.execute(_build_query(uid))\n"
+        )
+        tp_text = (
+            "from sqlalchemy import text\n"
+            "def fetch(session, user_id):\n"
+            "    return session.execute(text(f'SELECT * FROM users WHERE id = {user_id}'))\n"
+        )
+        tp_cursor = (
+            "def fetch(cursor, user_query):\n"
+            "    return cursor.execute(user_query)\n"
+        )
+        self.assertNotIn("CWE-89", _cwes_in_tracker(fp_union, "repo_u.py"))
+        self.assertNotIn("CWE-89", _cwes_in_tracker(fp_helper, "repo_h.py"))
+        self.assertIn("CWE-89", _cwes_in_tracker(tp_text, "repo_tp1.py"))
+        self.assertIn("CWE-89", _cwes_in_tracker(tp_cursor, "repo_tp2.py"))
+
+    def test_03_cwe79_mark_safe_escaped_helpers(self):
+        fp_escaped = (
+            "from django.utils.safestring import mark_safe\n"
+            "from django.utils.html import escape\n"
+            "def render_errors(form, items):\n"
+            "    a = mark_safe(form.as_ul())\n"
+            "    b = mark_safe('\\n'.join(escape(i) for i in items))\n"
+            "    return a + b\n"
+        )
+        tp_raw = (
+            "from django.utils.safestring import mark_safe\n"
+            "def render_raw(user_input):\n"
+            "    return mark_safe(user_input)\n"
+        )
+        self.assertNotIn("CWE-79", _cwes_in_tracker(fp_escaped, "forms_fp.py"))
+        self.assertIn("CWE-79", _cwes_in_tracker(tp_raw, "forms_tp.py"))
+
+    def test_04_cwe79_response_non_html_enum_mime(self):
+        fp_enum = (
+            "from fastapi import Response\n"
+            "class Mimetype:\n"
+            "    TEXT = 'text/plain'\n"
+            "def export(data: str):\n"
+            "    return Response(content=data, media_type=Mimetype.TEXT)\n"
+        )
+        tp_html = (
+            "from fastapi import Response\n"
+            "def export(user_input: str):\n"
+            "    return Response(user_input, media_type='text/html')\n"
+        )
+        self.assertNotIn("CWE-79", _cwes_in_tracker(fp_enum, "resp_enum.py"))
+        self.assertIn("CWE-79", _cwes_in_tracker(tp_html, "resp_html.py"))
+
+    def test_05_cwe502_local_json_import(self):
+        fp_local = (
+            "def parse_cfg(raw: str):\n"
+            "    from mypkg import json\n"
+            "    return json.loads(raw)\n"
+        )
+        self.assertNotIn("CWE-502", _cwes_in_tracker(fp_local, "local_json.py"))
+
+    def test_06_cwe78_closure_argv_self_reexec_and_executable_kw(self):
+        fp_closure = (
+            "import subprocess\n"
+            "def launch(port: int):\n"
+            "    run_args = ['gunicorn', '--bind', '0.0.0.0:8000']\n"
+            "    run_args.append('--workers')\n"
+            "    def _worker():\n"
+            "        return subprocess.run(run_args)\n"
+            "    return _worker\n"
+        )
+        fp_reexec = (
+            "import subprocess, sys\n"
+            "def restart():\n"
+            "    subprocess.Popen([sys.executable] + sys.argv)\n"
+            "    subprocess.Popen([sys.executable, *sys.argv])\n"
+        )
+        tp_exec_kw = (
+            "import subprocess\n"
+            "def f(user_bin):\n"
+            "    subprocess.run(['ls'], executable=user_bin)\n"
+        )
+        tp_closure_sh = (
+            "import subprocess\n"
+            "def outer(user_cmd):\n"
+            "    cmd = ['sh', '-c']\n"
+            "    def inner():\n"
+            "        cmd.append(user_cmd)\n"
+            "        subprocess.run(cmd)\n"
+            "    return inner\n"
+        )
+        tp_argv1 = (
+            "import subprocess, sys\n"
+            "def f():\n"
+            "    subprocess.Popen([sys.executable, sys.argv[1]])\n"
+        )
+        self.assertNotIn("CWE-78", _cwes_in_tracker(fp_closure, "c78_closure.py"))
+        self.assertNotIn("CWE-78", _cwes_in_tracker(fp_reexec, "c78_reexec.py"))
+        self.assertIn("CWE-78", _cwes_in_tracker(tp_exec_kw, "c78_exec_kw.py"))
+        self.assertIn("CWE-78", _cwes_in_tracker(tp_closure_sh, "c78_closure_sh.py"))
+        self.assertIn("CWE-78", _cwes_in_tracker(tp_argv1, "c78_argv1.py"))
+
+    def test_07_cwe798_reason_and_benign_tech_prose(self):
+        import secret_scanner
+        fp_code = 'UPGRADE_REASON = "python3 -m pip install -U yt-dlp because current version is unsupported"\n'
+        self.assertEqual(secret_scanner.scan_text(fp_code, "opts.py"), [])
+
+    def test_08_cwe117_cwe22_cli_non_web_and_strict_tps(self):
+        fp_log = (
+            "import logging, optparse\n"
+            "logger = logging.getLogger(__name__)\n"
+            "def run(opts):\n"
+            "    logger.info('Syncing %s in %s', opts.target, opts.mode)\n"
+            "    logger.warning(f'Dry run={opts.dry_run}')\n"
+        )
+        fp_open = (
+            "import click\n"
+            "@click.command()\n"
+            "@click.argument('out_path')\n"
+            "def main(out_path: str):\n"
+            "    with open(out_path, 'w') as f:\n"
+            "        f.write('ok')\n"
+        )
+        tp_token = (
+            "import logging\n"
+            "log = logging.getLogger(__name__)\n"
+            "def f(request_token):\n"
+            "    log.debug(f'Fetch request token: {request_token!r}')\n"
+        )
+        tp_impersonate = (
+            "import logging\n"
+            "from flask import request\n"
+            "logger = logging.getLogger(__name__)\n"
+            "def view(impersonate_header):\n"
+            "    logger.info(f'Admin impersonation: {impersonate_header} {request.url}')\n"
+        )
+        self.assertNotIn("CWE-117", _cwes_in_tracker(fp_log, "commands/sync.py"))
+        self.assertNotIn("CWE-22", _cwes_in_tracker(fp_open, "cli/export.py"))
+        self.assertIn("CWE-532", _cwes_in_tracker(tp_token, "auth.py"))
+        self.assertIn("CWE-117", _cwes_in_tracker(tp_impersonate, "web.py"))
+
+
 if __name__ == "__main__":
     unittest.main()
