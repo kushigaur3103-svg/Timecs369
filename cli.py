@@ -150,7 +150,11 @@ CLEAN_DEFAULT_MIN_CONFIDENCE = "HIGH"
 # a CLI discovery choice only. `scripts` is pruned by default and re-included via `--include-tests`.
 EXTRA_NON_PRODUCTION_DIRS = frozenset({"cookbook", "docs", "doc", "demos", "demo",
                                        "benchmarks", "tutorials", "migrations", "scripts",
-                                       "api-docs", "api_docs", "swagger", "openapi"})
+                                       "api-docs", "api_docs", "swagger", "openapi",
+                                       "docs_src", "hacking", "dev", "devscripts",
+                                       "contributing-docs", ".github", "conformance"})
+_NON_PROD_ENV_FILENAMES = frozenset({".env.test", ".env.example", ".env.sample", ".env.template", ".env.dist"})
+_NON_PROD_ENV_SUFFIXES = (".test", ".example", ".sample", ".template", ".dist")
 # Third-party vendored / auto-generated trees, opt back in with --include-vendor.
 VENDOR_DIRS = frozenset({"vendor", "_vendor", "third_party"})
 # Non-production filenames skipped inside an otherwise-production tree, and the auto-generated protobuf
@@ -778,6 +782,10 @@ def _collect_auxiliary_files(scan_path, exclude_patterns=None, config_excludes=N
     buckets = {}
     skipped = 0
     for path in paths:
+        if skip_non_production:
+            bname = path.name.lower()
+            if bname in _NON_PROD_ENV_FILENAMES or (bname.startswith(".env.") and bname.endswith(_NON_PROD_ENV_SUFFIXES)):
+                continue
         relative = str(path).replace("\\", "/")
         if is_template_path(relative):
             buckets[path] = (templates, "html")
@@ -1436,8 +1444,9 @@ def non_production_scope_note() -> str:
     files = _SCOPE_STATS["skipped_files"] + names
     return (f"Note: Held back {files} python file(s) in {dirs} non-production "
             f"director{'y' if dirs == 1 else 'ies'} (tests/, testutils/, fixtures/, "
-            f"examples/, samples/, debug/, docs/, api-docs/, swagger/, openapi/, "
-            f"demos/, benchmarks/, migrations/, scripts/, cookbook/, tutorials/) and "
+            f"examples/, samples/, debug/, docs/, docs_src/, api-docs/, swagger/, openapi/, "
+            f"demos/, benchmarks/, migrations/, scripts/, cookbook/, tutorials/, hacking/, "
+            f"dev/, devscripts/, contributing-docs/, .github/, conformance/) and "
             f"test_*/demo_*/conftest filenames; pass --include-tests to scan them.")
 
 

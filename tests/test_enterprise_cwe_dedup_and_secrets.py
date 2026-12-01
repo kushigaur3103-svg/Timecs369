@@ -798,5 +798,316 @@ class TestRealWorld6RemainingFPReductions(unittest.TestCase):
         self.assertFalse(cli_findings[2].get("suppressed"))
 
 
+class TestRealWorld14AuditFPReductions(unittest.TestCase):
+    """0-FP & 0-FN invariants for the 14-cluster real-world audit reductions."""
+
+    def test_1_cwe79_httpresponse_requires_web_framework_import(self):
+        fp_non_web = (
+            "def f(_response, _data):\n"
+            "    return HttpResponse(response=_response, data=_data)\n"
+        )
+        fp_html_helper = (
+            "def render_doc(payload):\n"
+            "    return html_response(payload)\n"
+        )
+        tp_django = (
+            "from django.http import HttpResponse\n"
+            "def view(request):\n"
+            "    return HttpResponse(request.GET.get('q'))\n"
+        )
+        self.assertNotIn("CWE-79", _cwes_in_tracker(fp_non_web, "non_web_resp.py"))
+        self.assertNotIn("CWE-79", _cwes_in_tracker(fp_html_helper, "non_web_html.py"))
+        self.assertIn("CWE-79", _cwes_in_tracker(tp_django, "django_view.py"))
+
+    def test_2_cli_extra_non_production_dirs_and_scope_note(self):
+        from cli import (
+            EXTRA_NON_PRODUCTION_DIRS,
+            _discovery_prune_set,
+            non_production_scope_note,
+            _SCOPE_STATS,
+        )
+
+        expected = {"docs_src", "hacking", "dev", "devscripts", "contributing-docs", ".github", "conformance"}
+        self.assertTrue(expected <= EXTRA_NON_PRODUCTION_DIRS)
+        prune = _discovery_prune_set(skip_non_production=True, skip_vendor=False)
+        self.assertTrue(expected <= prune)
+        prev_dirs = _SCOPE_STATS["skipped_dirs"]
+        try:
+            _SCOPE_STATS["skipped_dirs"] = 2
+            note = non_production_scope_note()
+            for d in ("docs_src/", "hacking/", "dev/", "devscripts/", "contributing-docs/", ".github/", "conformance/"):
+                self.assertIn(d, note)
+        finally:
+            _SCOPE_STATS["skipped_dirs"] = prev_dirs
+
+    def test_3_cwe798_env_files_dummy_prefixes_prose_and_resource_constants(self):
+        import tempfile
+        from cli import _collect_auxiliary_files
+        from scanners.secret_scanner import is_refused
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for fname in (".env.test", ".env.example", ".env.sample", ".env.template", ".env.dist"):
+                (root / fname).write_text("API_KEY=sk_live_1234567890abcdef1234567890\n", encoding="utf-8")
+            (root / ".env").write_text("API_KEY=real_prod_value_here_123456\n", encoding="utf-8")
+            _, _, _, sec_default, _ = _collect_auxiliary_files(root, skip_non_production=True)
+            _, _, _, sec_all, _ = _collect_auxiliary_files(root, skip_non_production=False)
+            self.assertEqual(len(sec_default), 1)
+            self.assertIn(".env.test", " ".join(sec_all.keys()))
+            self.assertIn(".env.dist", " ".join(sec_all.keys()))
+
+        self.assertTrue(is_refused("fake-api-key-1234567890", named=True))
+        self.assertTrue(is_refused("mock_secret_value_abcdef", named=True))
+        self.assertFalse(is_refused("fake-sk_live_abcdefghijklmnopqrstuvwx", named=True))
+
+        fp_py = (
+            'OPENAI_API_KEY = "fake-api-key-1234567890"\n'
+            '_OAUTH_TOKEN_REFUSED = "Token refused. Run `claude setup-token`."\n'
+            'RESOURCE_SECRET_KEY = "MySecretResource"\n'
+        )
+        self.assertEqual([], scan_text(fp_py, "fp_secrets.py"))
+        fp_ast_py = (
+            'OPENAI_API_KEY = "fake-api-key-value"\n'
+            '_OAUTH_TOKEN_REFUSED = "Token refused. Run `claude setup-token`."\n'
+            'RESOURCE_SECRET_KEY = "MySecretResource"\n'
+        )
+        self.assertNotIn("CWE-798", _cwes_in_tracker(fp_ast_py, "fp_secrets_ast.py"))
+
+        tp_py = 'OPENAI_API_KEY = "fake-sk_live_abcdefghijklmnopqrstuvwx"\n'
+        self.assertTrue(len(scan_text(tp_py, "tp_secret.py")) >= 1)
+
+    def test_4_cwe89_trusted_self_attrs_vs_tainted_sql(self):
+        fp_self = (
+            "class Store:\n"
+            "    def __init__(self, db_schema='public', table='sessions'):\n"
+            "        self.db_schema = db_schema\n"
+            "        self.session_table_name = table\n"
+            "    def count(self, session):\n"
+            "        q = f'SELECT COUNT(*) FROM `{self.db_schema}`.`{self.session_table_name}`'\n"
+            "        return session.execute(q)\n"
+        )
+        tp_param = (
+            "class Store:\n"
+            "    def count(self, session, tbl):\n"
+            "        return session.execute(f'SELECT COUNT(*) FROM `{tbl}`')\n"
+        )
+        tp_tainted_self = (
+            "from flask import request\n"
+            "class Store:\n"
+            "    def count(self, session):\n"
+            "        self.tbl = request.args.get('tbl')\n"
+            "        return session.execute(f'SELECT COUNT(*) FROM `{self.tbl}`')\n"
+        )
+        self.assertNotIn("CWE-89", _cwes_in_tracker(fp_self, "cwe89_self_fp.py"))
+        self.assertIn("CWE-89", _cwes_in_tracker(tp_param, "cwe89_param_tp.py"))
+        self.assertIn("CWE-89", _cwes_in_tracker(tp_tainted_self, "cwe89_self_tp.py"))
+
+    def test_5_cwe918_self_templates_and_cwe939_urllib(self):
+        fp_ssrf_self = (
+            "import httpx\n"
+            "class OAuth:\n"
+            "    domain = 'https://auth.example.com'\n"
+            "    def get_authorization_server_path(self):\n"
+            "        return '/as'\n"
+            "    async def fetch_token(self, client):\n"
+            "        return await client.post(f'{self.domain}/oauth2{self.get_authorization_server_path()}/v1/token')\n"
+        )
+        tp_ssrf_taint = (
+            "import httpx\n"
+            "from flask import request\n"
+            "class OAuth:\n"
+            "    def fetch_token(self):\n"
+            "        host = request.args.get('host')\n"
+            "        return httpx.post(f'https://{host}/v1/token')\n"
+        )
+        fp_urllib = (
+            "import urllib.request\n"
+            "def fetch(url):\n"
+            "    return urllib.request.urlopen(url)\n"
+        )
+        tp_urllib = (
+            "import urllib.request\n"
+            "from flask import request\n"
+            "def fetch():\n"
+            "    return urllib.request.urlopen(request.args.get('url'))\n"
+        )
+        self.assertNotIn("CWE-918", _cwes_in_tracker(fp_ssrf_self, "ssrf_self_fp.py"))
+        self.assertIn("CWE-918", _cwes_in_tracker(tp_ssrf_taint, "ssrf_self_tp.py"))
+        self.assertEqual(set(), _cwes_in_tracker(fp_urllib, "urllib_fp.py") & {"CWE-939", "CWE-918"})
+        self.assertIn("CWE-939", _cwes_in_tracker(tp_urllib, "urllib_tp.py"))
+
+    def test_6_cwe209_requires_web_framework_or_route_context(self):
+        fp_non_web = (
+            "def parse(raw):\n"
+            "    try:\n"
+            "        return int(raw)\n"
+            "    except Exception as e:\n"
+            "        return {'error': str(e)}\n"
+        )
+        tp_web = (
+            "from flask import Flask\n"
+            "app = Flask(__name__)\n"
+            "@app.get('/fail')\n"
+            "def fail():\n"
+            "    try:\n"
+            "        return 1 / 0\n"
+            "    except Exception as e:\n"
+            "        return str(e)\n"
+        )
+        self.assertNotIn("CWE-209", _cwes_in_tracker(fp_non_web, "cwe209_fp.py"))
+        self.assertIn("CWE-209", _cwes_in_tracker(tp_web, "cwe209_tp.py"))
+
+    def test_7_cwe502_json_wrappers_and_schema_load(self):
+        import tempfile
+        from symbol_indexer import GlobalSymbolIndex
+        from function_summarizer import FunctionSummarizer
+
+        fp_json_wrap = (
+            "from superset.utils import json\n"
+            "def decode(raw):\n"
+            "    return json.loads(raw)\n"
+        )
+        fp_schema = (
+            "def load_user(payload, user_schema):\n"
+            "    return user_schema.load(payload)\n"
+        )
+        tp_pickle = (
+            "import pickle\n"
+            "def decode_pickle(raw):\n"
+            "    return pickle.loads(raw)\n"
+        )
+        self.assertNotIn("CWE-502", _cwes_in_tracker(fp_json_wrap, "json_wrap_fp.py"))
+        self.assertNotIn("CWE-502", _cwes_in_tracker(fp_schema, "schema_fp.py"))
+        self.assertIn("CWE-502", _cwes_in_tracker(tp_pickle, "pickle_tp.py"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_file = Path(tmp) / "payload_mod.py"
+            mod_file.write_text(fp_json_wrap + "\n" + fp_schema + "\n" + tp_pickle, encoding="utf-8")
+            idx = GlobalSymbolIndex(tmp)
+            idx.build()
+            fs = FunctionSummarizer(idx)
+            summaries = fs.build_all_summaries()
+            decode_sum = summaries[("payload_mod", "decode")]
+            load_user_sum = summaries[("payload_mod", "load_user")]
+            pickle_sum = summaries[("payload_mod", "decode_pickle")]
+            self.assertEqual([], [e for e in decode_sum.param_sinks if e.sink_cwe == "CWE-502"])
+            self.assertEqual([], [e for e in load_user_sum.param_sinks if e.sink_cwe == "CWE-502"])
+            self.assertTrue(any(e.sink_cwe == "CWE-502" for e in pickle_sum.param_sinks))
+
+    def test_8_cwe532_non_secret_credential_metadata_attrs(self):
+        fp_meta = (
+            "import logging\n"
+            "logger = logging.getLogger(__name__)\n"
+            "def log_meta(credentials):\n"
+            "    logger.info('scopes=%s', credentials.scopes)\n"
+            "    logger.info(f'provider={credentials.provider} type={credentials.token_type} exp={credentials.expires_at}')\n"
+        )
+        tp_secret = (
+            "import logging\n"
+            "logger = logging.getLogger(__name__)\n"
+            "def log_secret(credentials, password):\n"
+            "    logger.info('pw=%s cs=%s', password, credentials.client_secret)\n"
+        )
+        self.assertNotIn("CWE-532", _cwes_in_tracker(fp_meta, "cwe532_meta_fp.py"))
+        self.assertIn("CWE-532", _cwes_in_tracker(tp_secret, "cwe532_secret_tp.py"))
+
+    def test_9_cwe287_isinstance_and_role_authority_comparisons(self):
+        fp_role = (
+            "def check(user, authority):\n"
+            "    assert isinstance(user, str)\n"
+            "    if authority == 'operator':\n"
+            "        return True\n"
+            "    return False\n"
+        )
+        tp_pw = (
+            "def login(password):\n"
+            "    if password == 'super_secret_pw':\n"
+            "        return True\n"
+            "    return False\n"
+        )
+        self.assertNotIn("CWE-287", _cwes_in_tracker(fp_role, "cwe287_fp.py"))
+        self.assertIn("CWE-287", _cwes_in_tracker(tp_pw, "cwe287_tp.py"))
+
+    def test_10_cwe78_shell_false_clean_list_vs_shell_true_and_tainted(self):
+        fp_list = (
+            "import subprocess\n"
+            "def run(node, frontend_dir):\n"
+            "    return subprocess.run([node, '-e', 'console.log(1)'], cwd=frontend_dir)\n"
+        )
+        tp_shell = (
+            "import subprocess\n"
+            "def run(cmd):\n"
+            "    return subprocess.run(cmd, shell=True)\n"
+        )
+        tp_taint_list = (
+            "import subprocess\n"
+            "from flask import request\n"
+            "def run():\n"
+            "    return subprocess.run(['sh', '-c', request.args.get('c')])\n"
+        )
+        self.assertNotIn("CWE-78", _cwes_in_tracker(fp_list, "cwe78_list_fp.py"))
+        self.assertIn("CWE-78", _cwes_in_tracker(tp_shell, "cwe78_shell_tp.py"))
+        self.assertIn("CWE-78", _cwes_in_tracker(tp_taint_list, "cwe78_taint_tp.py"))
+
+    def test_11_cwe1333_disjoint_negated_char_class_delimiter(self):
+        from ast_scanner import _is_redos_vulnerable_pattern
+
+        self.assertFalse(_is_redos_vulnerable_pattern(r"(://[^/]+/)(?:[^/]+/)*(?:mp4|mp3):"))
+        self.assertFalse(_is_redos_vulnerable_pattern(r"(?:[^,]+,)+"))
+        self.assertTrue(_is_redos_vulnerable_pattern(r"(a+)+$"))
+
+    def test_12_cwe601_delegating_redirect_wrapper_and_oauth_auth_url(self):
+        fp_wrapper = (
+            "def redirect(location, code=302):\n"
+            "    return ctx.app.redirect(location, code=code)\n"
+        )
+        fp_oauth = (
+            "from django.http import HttpResponseRedirect\n"
+            "def start_oauth(client):\n"
+            "    rv = client.create_authorization_url('https://idp.example.com/auth')\n"
+            "    return HttpResponseRedirect(rv['url'])\n"
+        )
+        tp_redirect = (
+            "from flask import request, redirect\n"
+            "def go():\n"
+            "    return redirect(request.args.get('next'))\n"
+        )
+        self.assertNotIn("CWE-601", _cwes_in_tracker(fp_wrapper, "cwe601_wrapper_fp.py"))
+        self.assertNotIn("CWE-601", _cwes_in_tracker(fp_oauth, "cwe601_oauth_fp.py"))
+        self.assertIn("CWE-601", _cwes_in_tracker(tp_redirect, "cwe601_tp.py"))
+
+    def test_13_cwe79_markdown_placeholder_vs_real_html(self):
+        fp_md = (
+            "def bot_invite(client_id):\n"
+            "    return f'## Add this bot to <your-server> id={client_id}'\n"
+        )
+        tp_html = (
+            "def greeting(name):\n"
+            "    return f'<h1>Hello {name}</h1>'\n"
+        )
+        self.assertNotIn("CWE-79", _cwes_in_tracker(fp_md, "cwe79_md_fp.py"))
+        self.assertIn("CWE-79", _cwes_in_tracker(tp_html, "cwe79_html_tp.py"))
+
+    def test_14_cwe22_cache_dir_fixed_literal_tail(self):
+        fp_cache = (
+            "import os\n"
+            "from pathlib import Path\n"
+            "def save():\n"
+            "    cache = Path(os.environ.get('CACHE_DIR', '/tmp'))\n"
+            "    tarball = cache / 'sub' / 'archive.tar.gz'\n"
+            "    with open(tarball, 'wb') as f:\n"
+            "        f.write(b'data')\n"
+        )
+        tp_traversal = (
+            "from flask import request\n"
+            "def read():\n"
+            "    fn = request.args.get('file')\n"
+            "    with open(f'/var/data/{fn}', 'r') as f:\n"
+            "        return f.read()\n"
+        )
+        self.assertNotIn("CWE-22", _cwes_in_tracker(fp_cache, "cwe22_cache_fp.py"))
+        self.assertIn("CWE-22", _cwes_in_tracker(tp_traversal, "cwe22_traversal_tp.py"))
+
+
 if __name__ == "__main__":
     unittest.main()

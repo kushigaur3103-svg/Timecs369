@@ -79,7 +79,14 @@ ASSIGNMENT = re.compile(
     r"""(?P<value>"[^"]*"|'[^']*'|[^\s,;#}\]]+)""")
 
 PLACEHOLDER_WORDS = ("example", "changeme", "placeholder", "dummy", "test", "sample",
-                     "your_", "xxxx", "123456", "password", "secret")
+                     "your_", "xxxx", "123456", "password", "secret", "fake", "mock")
+_DUMMY_SECRET_PREFIXES = (
+    "fake-", "fake_", "dummy-", "dummy_", "mock-", "mock_", "sample-", "sample_",
+    "example-", "example_", "test-", "test_", "your-", "your_", "placeholder-", "replace-",
+)
+_REAL_PROVIDER_TOKEN_RE = re.compile(
+    r"(?:sk_live_|AKIA|ghp_|github_pat_|gho_|xox[baprs]-|-----BEGIN)"
+)
 # Four tokens that say what a value is *for* instead of carrying one. Kept apart from
 # PLACEHOLDER_WORDS so this reader's newer refusal can be measured without moving the older one.
 NON_SECRET_PLACEHOLDER_TOKENS = ("temporary_key", "replace_me", "not_found", "not_a_real_key")
@@ -284,8 +291,11 @@ def is_refused(value: str, named: bool = False) -> bool:
     if lowered.startswith(("os.environ/", "os.environ[", "os.getenv(", "os.getenv/",
                            "env:", "vault:")):
         return True
-    if any(word in lowered for word in PLACEHOLDER_WORDS):
+    if lowered.startswith(_DUMMY_SECRET_PREFIXES) and not _REAL_PROVIDER_TOKEN_RE.search(text):
         return True
+    if any(word in lowered for word in PLACEHOLDER_WORDS):
+        if not _REAL_PROVIDER_TOKEN_RE.search(text):
+            return True
     if any(token in lowered for token in NON_SECRET_PLACEHOLDER_TOKENS):
         return True
     if not named and len(text) == 40 and COMMIT_SHA.fullmatch(text):

@@ -283,13 +283,28 @@ class FunctionSummarizer:
         return summary
 
     def _parses_json_only(self, func: ast.AST, mod_name: str) -> bool:
-        """True when this `loads`/`load` callee is a JSON parser, whichever name it was imported under.
+        """True when this `loads`/`load` callee is a JSON parser or schema validator,
+        whichever name it was imported under.
 
         The leaf name cannot answer that on its own -- `pickle.loads` and `orjson.loads` are spelled
         identically from here -- so the receiver is resolved through the file's own import bindings,
-        which covers `import orjson as oj`. Anything unresolvable stays a sink: the rule refuses only
-        what it can name.
+        which covers `import orjson as oj` and `from superset.utils import json`, as well as
+        Marshmallow/schema validator receivers (`*_schema.load()`). Anything unresolvable stays a
+        sink: the rule refuses only what it can name.
         """
+        _SAFE_SCHEMA_RECEIVER_SUFFIXES = ("schema", "validator", "serializer")
+        if isinstance(func, ast.Attribute) and func.attr == "load":
+            receiver = func.value
+            recv_name = ""
+            if isinstance(receiver, ast.Name):
+                recv_name = receiver.id
+            elif isinstance(receiver, ast.Attribute):
+                recv_name = receiver.attr
+            elif isinstance(receiver, ast.Call):
+                cname = self._callee_name(receiver.func) or ""
+                recv_name = cname
+            if recv_name and recv_name.lower().endswith(_SAFE_SCHEMA_RECEIVER_SUFFIXES):
+                return True
         module_index = self.indexer.modules.get(mod_name)
         bindings = getattr(module_index, "imports", None)
         if not bindings:
@@ -298,11 +313,18 @@ class FunctionSummarizer:
             receiver = func.value
             local = receiver.id if isinstance(receiver, ast.Name) else ""
             binding = bindings.get(local)
-            return binding is not None and binding.source_module in JSON_PARSER_MODULES
+            if binding is not None and (
+                binding.source_module in JSON_PARSER_MODULES
+                or binding.imported_name in JSON_PARSER_MODULES
+                or binding.source_module.rsplit(".", 1)[-1] in JSON_PARSER_MODULES
+            ):
+                return True
+            return False
         if isinstance(func, ast.Name):
             binding = bindings.get(func.id)
             return (binding is not None
-                    and binding.source_module in JSON_PARSER_MODULES
+                    and (binding.source_module in JSON_PARSER_MODULES
+                         or binding.source_module.rsplit(".", 1)[-1] in JSON_PARSER_MODULES)
                     and binding.imported_name in JSON_LEAF_SINKS)
         return False
 

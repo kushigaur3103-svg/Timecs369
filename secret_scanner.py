@@ -659,14 +659,25 @@ _EXPLICIT_PLACEHOLDER_RE = re.compile(
 )
 _NON_CREDENTIAL_VAR_SUFFIX_RE = re.compile(
     r"(?i)(?:_missing|_error|_errors|_err|_msg|_message|_messages|_help|_label|_labels|"
-    r"_title|_description|_prompt)$"
+    r"_title|_description|_prompt|_refused|_expired|_denied|_warning|_notice|_hint|"
+    r"_permission|_resource|_action)$"
+)
+_PERMISSION_RESOURCE_ACTION_NAME_RE = re.compile(
+    r"(?i)(?:^(?:RESOURCE|ACTION|PERMISSION|PRIVILEGE|CAPABILITY)_|"
+    r"_(?:PERMISSION|PERMISSIONS|RESOURCE|RESOURCES|ACTION|ACTIONS)$)"
+)
+_DUMMY_VALUE_PREFIX_RE = re.compile(
+    r"(?i)^(?:fake|dummy|mock|sample|example|test|your|placeholder|replace)[-_]"
+)
+_REAL_PROVIDER_TOKEN_RE = re.compile(
+    r"(?:sk_live_|AKIA|ghp_|github_pat_|gho_|xox[baprs]-|-----BEGIN)"
 )
 _ENGLISH_PROSE_ERROR_WORD_RE = re.compile(
     r"(?i)\b(?:missing|invalid|required|expired|failed|error|denied|unauthorized|"
     r"forbidden|unavailable|not found|provided|please|unable|cannot|must|response|"
-    r"request|timeout|empty|mismatch)\b"
+    r"request|timeout|empty|mismatch|refused)\b"
 )
-_ENGLISH_WORD_TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z'_-]*[.,:;!?]?$")
+_ENGLISH_WORD_TOKEN_RE = re.compile(r"^[`'\"(]?[A-Za-z][A-Za-z'_-]*[`'\").,:;!?]*$")
 _MIXED_SECRET_WORD_RE = re.compile(r"(?i)[a-z]+\d+[a-z]*|\d+[a-z]+")
 
 
@@ -965,9 +976,13 @@ def scan_text(text: str, filename: str = "<string>") -> List[SecretFinding]:
                 if val_str and len(val_str) >= 8:
                     is_explicit_cred = any(bool(re.search(r"(?i)(aws_secret_access_key|aws_[a-z0-9_]*secret[a-z0-9_]*|secret_key|private_key|token|bearer|api_key|(?:aes|hmac|fernet|cipher|encrypt(?:ion)?|signing|master|static)_[a-z0-9_]*key)", vn)) for vn, _ in target_names)
                     is_dummy = bool(dummy_regex.search(val_str))
+                    has_dummy_prefix = bool(_DUMMY_VALUE_PREFIX_RE.match(val_str.strip()))
+                    has_real_provider_token = bool(_REAL_PROVIDER_TOKEN_RE.search(val_str))
                     if is_dummy and is_explicit_cred and len(val_str) >= 20 and shannon_entropy(val_str) >= 3.0:
-                        if not _EXPLICIT_PLACEHOLDER_RE.search(val_str):
+                        if not _EXPLICIT_PLACEHOLDER_RE.search(val_str) and not (has_dummy_prefix and not has_real_provider_token):
                             is_dummy = False
+                    if has_dummy_prefix and not has_real_provider_token:
+                        is_dummy = True
                     # Provenance, not entropy: an environment lookup and a redaction stand-in hold
                     # no key material however random their characters look, so the entropy override
                     # above must not resurrect them.
@@ -980,6 +995,14 @@ def scan_text(text: str, filename: str = "<string>") -> List[SecretFinding]:
                     # when the value is an identifier that could be pasted into `os.environ[...]`.
                     elif (any(_ENV_POINTER_NAME_RE.search(vn) for vn, _ in target_names)
                           and _ENV_VAR_NAME_VALUE_RE.match(val_str)):
+                        is_dummy = True
+                    elif (
+                        any(_PERMISSION_RESOURCE_ACTION_NAME_RE.search(vn) for vn, _ in target_names)
+                        and not has_real_provider_token
+                        and not _MIXED_SECRET_WORD_RE.search(val_str)
+                        and not re.search(r"(?i)(?:sk-|sk_test|pk_live|pk_test|eyJ)", val_str)
+                        and re.fullmatch(r"[A-Za-z][A-Za-z_.:/\s-]*", val_str.strip())
+                    ):
                         is_dummy = True
                     elif (
                         " " in val_str.strip()
