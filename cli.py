@@ -149,7 +149,8 @@ CLEAN_DEFAULT_MIN_CONFIDENCE = "HIGH"
 # engine's cross-file vocabulary mirror stays exact (zulip gate c1 pins cli == symbol_indexer); this is
 # a CLI discovery choice only. `scripts` is pruned by default and re-included via `--include-tests`.
 EXTRA_NON_PRODUCTION_DIRS = frozenset({"cookbook", "docs", "doc", "demos", "demo",
-                                       "benchmarks", "tutorials", "migrations", "scripts",
+                                       "example_dags", "examples", "example", "fixtures",
+                                       "benchmarks", "benchmark", "tutorials", "migrations", "scripts",
                                        "api-docs", "api_docs", "swagger", "openapi",
                                        "docs_src", "hacking", "dev", "devscripts",
                                        "contributing-docs", ".github", "conformance"})
@@ -1444,8 +1445,8 @@ def non_production_scope_note() -> str:
     files = _SCOPE_STATS["skipped_files"] + names
     return (f"Note: Held back {files} python file(s) in {dirs} non-production "
             f"director{'y' if dirs == 1 else 'ies'} (tests/, testutils/, fixtures/, "
-            f"examples/, samples/, debug/, docs/, docs_src/, api-docs/, swagger/, openapi/, "
-            f"demos/, benchmarks/, migrations/, scripts/, cookbook/, tutorials/, hacking/, "
+            f"example_dags/, examples/, example/, samples/, debug/, docs/, docs_src/, api-docs/, swagger/, openapi/, "
+            f"demos/, demo/, benchmarks/, benchmark/, migrations/, scripts/, cookbook/, tutorials/, hacking/, "
             f"dev/, devscripts/, contributing-docs/, .github/, conformance/) and "
             f"test_*/demo_*/conftest filenames; pass --include-tests to scan them.")
 

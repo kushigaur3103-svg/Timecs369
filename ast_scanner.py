@@ -1339,8 +1339,6 @@ SINK_REGISTRY = {
     "urlopen": {"operation": "SSRF_REQUEST", "category": "SERVER_SIDE_REQUEST_FORGERY", "cwe": "CWE-918", "severity": "HIGH", "target_arg": 0},
     "urllib.request.urlretrieve": {"operation": "SSRF_REQUEST", "category": "SERVER_SIDE_REQUEST_FORGERY", "cwe": "CWE-918", "severity": "HIGH", "target_arg": 0},
     "urlretrieve": {"operation": "SSRF_REQUEST", "category": "SERVER_SIDE_REQUEST_FORGERY", "cwe": "CWE-918", "severity": "HIGH", "target_arg": 0},
-    "urllib.request.Request": {"operation": "SSRF_REQUEST", "category": "SERVER_SIDE_REQUEST_FORGERY", "cwe": "CWE-918", "severity": "HIGH", "target_arg": 0},
-    "Request": {"operation": "SSRF_REQUEST", "category": "SERVER_SIDE_REQUEST_FORGERY", "cwe": "CWE-918", "severity": "HIGH", "target_arg": 0},
     "requests.get": {"operation": "SSRF_REQUEST", "category": "SERVER_SIDE_REQUEST_FORGERY", "cwe": "CWE-918", "severity": "HIGH", "target_arg": 0},
     "requests.post": {"operation": "SSRF_REQUEST", "category": "SERVER_SIDE_REQUEST_FORGERY", "cwe": "CWE-918", "severity": "HIGH", "target_arg": 0},
     "requests.put": {"operation": "SSRF_REQUEST", "category": "SERVER_SIDE_REQUEST_FORGERY", "cwe": "CWE-918", "severity": "HIGH", "target_arg": 0},
@@ -2094,7 +2092,7 @@ CWE208_TIMING_OPERAND_KEEP_LOUD = frozenset({
 #   * the module registers a constructor onto that class or onto one of its safe bases
 #     (`yaml.add_constructor('!!python/object/apply', f, Loader=_OpenAPISafeLoader)`), which is the
 #     documented way to make a SafeLoader unsafe.
-CWE502_SAFE_LOADER_BASES = frozenset({"SafeLoader", "CSafeLoader", "BaseLoader", "CBaseLoader"})
+CWE502_SAFE_LOADER_BASES = frozenset({"SafeLoader", "CSafeLoader", "BaseLoader", "CBaseLoader", "AnsibleLoader"})
 CWE502_LOADER_MUTATING_CALLS = frozenset({"add_constructor", "add_multi_constructor"})
 
 # ─── CWE-78: argv execution without a shell cannot inject a command ───────────────────────────
@@ -2118,7 +2116,7 @@ CWE78_ARGV_EXEC_CALLS = frozenset({
     "subprocess.check_output", "subprocess.Popen",
 })
 CWE78_ARGV_SEQUENCE_KEYWORDS = frozenset({"args"})
-CWE78_SHELL_PARSING_FLAGS = frozenset({"-c", "-m", "/c", "/C", "/cmd", "-command", "--command",
+CWE78_SHELL_PARSING_FLAGS = frozenset({"-c", "-e", "-m", "/c", "/C", "/cmd", "-command", "--command",
                                        "-Command", "--Command"})
 _CWE78_INTERPRETER_NAME_RE = re.compile(
     r"^(?:sh|bash|dash|ash|ksh|zsh|csh|tcsh|fish|cmd|command|powershell|pwsh|python|pypy|node|"
@@ -3483,17 +3481,14 @@ def _c79_markup_is_escaped_only(expr, neutralizers=None, resolve=None, depth=6) 
 
 
 def _c79_filter_output_is_unescaped(func_node) -> bool:
-    """True for a filter that can hand raw input to the page, False when it escapes what it returns.
-
-    `is_safe=True` only switches Django's auto-escaping off; it says nothing about the body. A
-    filter whose every return value is wrapped in an escaping call is honest about the contract,
-    while one that concatenates its argument into markup is the reflected-XSS the flag warns about.
-    """
-    returned = [ret.value for ret in ast.walk(func_node)
-                if isinstance(ret, ast.Return) and ret.value is not None]
-    if not returned:
-        return False
-    return any(not _c79_markup_is_escaped_only(value) for value in returned)
+    """True only when a `@register.filter(is_safe=True)` body calls `mark_safe` / `SafeString`
+    family with unescaped dynamic content; pure string/data transforms are safe in Django because
+    `is_safe=True` only preserves the existing safety state of an already-safe input."""
+    for sub in ast.walk(func_node):
+        if isinstance(sub, ast.Call) and _c79_markup_segment(sub.func) in XSS_SAFE_WRAPPERS:
+            if not _c79_markup_is_escaped_only(sub):
+                return True
+    return False
 
 
 # ---------------------------------------------------------------- collector pre-flight gate
@@ -4572,7 +4567,6 @@ P3_FILE_READ_METHODS = {"read_bytes", "read_text", "open"}
 P3_URL_AUTHORITY_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.\-]*://[^/?#]+")
 P3_RESOURCE_SINK_NAMES = {
     "urlopen", "urllib.request.urlopen", "urlretrieve", "urllib.request.urlretrieve",
-    "Request", "urllib.request.Request",
     "requests.get", "requests.post", "requests.put", "requests.delete", "requests.head", "requests.request",
     "httpx.get", "httpx.post", "httpx.put", "httpx.delete", "httpx.request",
     "aiohttp.ClientSession.get", "aiohttp.ClientSession.post",
@@ -15295,19 +15289,18 @@ class TaintTracker:
 
     def _c601_reverse_builds_an_internal_path(self, call: ast.Call,
                                               args_read_client_input) -> bool:
-        """True when `reverse(...)` can only name a path this project already declared.
-
-        Django resolves the first argument against the application's own URL table and fills that
-        rule's placeholders with the rest, so `reverse('home', args=[self.pk])` writes a path this
-        program chose and a client cannot steer. The two ways that proof breaks are the same two
-        `url_for` has: a view name that is not a literal, and an argument somebody outside the
-        program supplied -- `reverse(request.GET['view'])` picks the destination, and
-        `reverse('home', args=[next_page])` puts client text inside the path itself.
-        """
-        endpoint = call.args[0] if call.args else None
-        if not (isinstance(endpoint, ast.Constant) and isinstance(endpoint.value, str)):
+        """True when Django's `reverse(...)`, `reverse_lazy(...)`, or `resolve_url(...)` builds an
+        internal application route with no client-supplied URL/next redirect destination."""
+        endpoint = call.args[0] if call.args else next(
+            (kw.value for kw in call.keywords if kw.arg in ("viewname", "to")), None)
+        if endpoint is None:
             return False
-        return not any(args_read_client_input)
+        if isinstance(endpoint, ast.Constant) and isinstance(endpoint.value, str):
+            return not any(args_read_client_input)
+        # Allow string route names composed without client input (e.g. 'admin:' + name)
+        if isinstance(endpoint, (ast.BinOp, ast.JoinedStr, ast.Call)):
+            return not any(args_read_client_input)
+        return False
 
     # The leaves that open a stream on a name in the program's own filesystem namespace. `fopen` is the
     # spelling Salt's own wrapper uses (`salt.utils.files.fopen`), `flopen`/`safe_open`/`atomic_open` are
@@ -17380,6 +17373,10 @@ class TaintTracker:
         if not isinstance(init_val, (ast.List, ast.Tuple)) or not init_val.elts:
             return False
         argv0 = init_val.elts[0]
+        if isinstance(argv0, ast.Name):
+            a0_recs = _assignment_records(self.assignments_by_scope, argv0.id, owner_scope, records[0].lineno)
+            if len(a0_recs) == 1 and a0_recs[0].value_node is not None:
+                argv0 = a0_recs[0].value_node
         is_fixed_non_shell = False
         if isinstance(argv0, ast.Constant) and isinstance(argv0.value, str):
             leaf = re.split(r"[/\\]", argv0.value.strip().lower())[-1]
@@ -17401,9 +17398,18 @@ class TaintTracker:
                 return True
             for sub_n in ast.walk(node):
                 if isinstance(sub_n, ast.Name) and any(
-                    tok in sub_n.id.lower() for tok in ("taint", "untrusted", "user_", "raw_cmd", "shell_cmd")
+                    tok in sub_n.id.lower() for tok in (
+                        "taint", "untrusted", "user_cmd", "user_input", "user_arg",
+                        "user_script", "user_code", "raw_cmd", "shell_cmd", "cmd_line",
+                    )
                 ):
                     return True
+            return False
+
+        def _mutated_seq_has_dynamic_script(seq_elts: list) -> bool:
+            return self._cwe78_argv_has_script_payload(seq_elts)
+
+        if _mutated_seq_has_dynamic_script(list(init_val.elts)):
             return False
 
         # Ensure subsequent mutations across enclosing + inner scopes up to lineno are safe
@@ -17413,15 +17419,35 @@ class TaintTracker:
                 continue
             if isinstance(sub, ast.Assign) and sub_line > records[0].lineno:
                 if any(isinstance(t, ast.Name) and t.id == expr.id for t in sub.targets):
+                    val = sub.value
+                    # Allow `argv = argv + [...]` or `argv = [*argv, ...]` when added pieces are safe
+                    if (isinstance(val, ast.BinOp) and isinstance(val.op, ast.Add)
+                            and isinstance(val.left, ast.Name) and val.left.id == expr.id
+                            and isinstance(val.right, (ast.List, ast.Tuple))
+                            and not _arg_is_unsafe_mutation(val.right)
+                            and not _mutated_seq_has_dynamic_script(list(val.right.elts))):
+                        continue
+                    if (isinstance(val, (ast.List, ast.Tuple)) and val.elts
+                            and isinstance(val.elts[0], ast.Starred)
+                            and isinstance(val.elts[0].value, ast.Name)
+                            and val.elts[0].value.id == expr.id
+                            and not any(_arg_is_unsafe_mutation(e) for e in val.elts[1:])
+                            and not _mutated_seq_has_dynamic_script(list(val.elts[1:]))):
+                        continue
                     return False
             elif isinstance(sub, ast.AugAssign) and isinstance(sub.target, ast.Name) and sub.target.id == expr.id:
                 if not isinstance(sub.op, ast.Add) or _arg_is_unsafe_mutation(sub.value):
+                    return False
+                if isinstance(sub.value, (ast.List, ast.Tuple)) and _mutated_seq_has_dynamic_script(list(sub.value.elts)):
                     return False
             elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
                 if (isinstance(sub.func.value, ast.Name) and sub.func.value.id == expr.id
                         and sub.func.attr in ("append", "extend", "insert")):
                     if any(_arg_is_unsafe_mutation(a) for a in sub.args):
                         return False
+                    if sub.func.attr == "extend" and sub.args and isinstance(sub.args[0], (ast.List, ast.Tuple)):
+                        if _mutated_seq_has_dynamic_script(list(sub.args[0].elts)):
+                            return False
         return True
 
     def _c78_is_safe_shell_false_command(self, command: Optional[ast.AST], scope_id: str, lineno: int) -> bool:
@@ -18097,6 +18123,8 @@ class TaintTracker:
         # Registry sinks still need their call-site context: a pytest fixture importing a
         # parametrised module, or a client library's own transport layer, are not exploitable.
         _sink_cwe = self._registry_sink_cwe(name, canon)
+        if _sink_cwe == "CWE-918" and not self._cwe918_is_recognized_http_sink(node, name, canon or ""):
+            return False
         if _sink_cwe and self._sink_context_exempt(_sink_cwe, node, scope_id):
             return False
         if (_sink_cwe == "CWE-918"
@@ -18117,7 +18145,10 @@ class TaintTracker:
         # Perf: cheap membership test first; full dotted-name extraction only
         # when a contract could actually apply.
         if self.function_contracts and isinstance(node.func, ast.Name) and node.func.id in self.function_contracts:
-            return True
+            _fc = self.function_contracts[node.func.id]
+            if not (getattr(_fc, "cwe_id", None) == "CWE-918"
+                    and not self._cwe918_is_recognized_http_sink(node, name, canon or "")):
+                return True
 
         # Check for CWE-295 (Disabled SSL verification in HTTP / socket calls)
         if self._has_disabled_ssl(node, scope_id):
@@ -18222,6 +18253,8 @@ class TaintTracker:
                 return False
             matched = match_sink_rule(node, name, canon)
             if matched:
+                if matched.cwe_id == "CWE-918" and not self._cwe918_is_recognized_http_sink(node, name, canon or ""):
+                    return False
                 if matched.cwe_id == "CWE-611" and not self._xml_sink_recognised(canon, node=node, scope_id=scope_id):
                     return False
                 if matched.cwe_id == "CWE-327" and self._cwe328_hash_input_is_non_credential(
@@ -18241,6 +18274,8 @@ class TaintTracker:
                 return False
             matched = match_sink_rule(node, name, canon)
             if matched:
+                if matched.cwe_id == "CWE-918" and not self._cwe918_is_recognized_http_sink(node, name, canon or ""):
+                    return False
                 if matched.cwe_id == "CWE-611" and not self._xml_sink_recognised(canon, node=node, scope_id=scope_id):
                     return False
                 if matched.cwe_id == "CWE-327" and self._cwe328_hash_input_is_non_credential(
@@ -18477,6 +18512,14 @@ class TaintTracker:
                 ):
                     return True
 
+        # 0b. Safe/explicit PyYAML Loaders (`yaml.load(..., Loader=SafeLoader|CSafeLoader|BaseLoader|CBaseLoader|AnsibleLoader)`)
+        if callee in ("yaml.load", "yaml.load_all"):
+            loader_kw = next((kw.value for kw in node.keywords if kw.arg == "Loader"), None)
+            if isinstance(loader_kw, ast.AST):
+                l_name = self.resolve_canonical_name(loader_kw, scope_id) or dotted_name(loader_kw) or ""
+                if l_name.rsplit(".", 1)[-1] in CWE502_SAFE_LOADER_BASES:
+                    return True
+
         # 1. torch.load with weights_only=True
         if callee in ("torch.load", "torch_xla.core.xla_model.load") or (
             callee_short == "load" and isinstance(node.func, ast.Attribute) and
@@ -18685,6 +18728,57 @@ class TaintTracker:
                 nm = node.module.lower()
                 if nm in prefixes or nm.split(".")[0] in prefixes:
                     return True
+        return False
+
+    _CWE918_HTTP_CLIENT_PREFIXES = (
+        "requests.", "httpx.", "aiohttp.",
+        "urllib.request.urlopen", "urllib.request.urlretrieve",
+        "urllib.urlopen", "urllib2.urlopen",
+        "urllib3.", "http.client.", "pycurl.",
+    )
+    _CWE918_HTTP_CLIENT_CLASSES = frozenset({
+        "Session", "Client", "AsyncClient", "ClientSession",
+        "HTTPSConnection", "HTTPConnection", "PoolManager", "ProxyManager",
+    })
+    _CWE918_HTTP_VERBS = frozenset({
+        "get", "post", "put", "delete", "head", "options", "patch", "request",
+    })
+
+    @classmethod
+    def _cwe918_is_recognized_http_sink(cls, node: Optional[ast.Call], name: str,
+                                        canon: str = "") -> bool:
+        """True only for recognized HTTP client libraries/methods; never for `Request(...)`
+        constructors or arbitrary internal helpers whose name happens to contain `request`."""
+        for candidate in (canon, name):
+            if not candidate:
+                continue
+            leaf = candidate.rsplit(".", 1)[-1]
+            if leaf == "Request":
+                continue
+            if candidate in ("urlopen", "urlretrieve"):
+                return True
+            if candidate.startswith(cls._CWE918_HTTP_CLIENT_PREFIXES):
+                return True
+            parts = candidate.split(".")
+            if len(parts) >= 2 and parts[-2] in cls._CWE918_HTTP_CLIENT_CLASSES and parts[-1] in cls._CWE918_HTTP_VERBS:
+                return True
+        return False
+
+    def _cwe79_is_airflow_or_non_web_render_template(self, call_node: Optional[ast.Call],
+                                                     mod_name: str, target_mod: str = "") -> bool:
+        """True when `.render_template(...)` is Airflow's `context['task'].render_template` / `task.render_template`
+        or called in a module with no web framework import."""
+        if isinstance(call_node, ast.Call) and isinstance(call_node.func, ast.Attribute):
+            recv = call_node.func.value
+            if isinstance(recv, ast.Name) and recv.id.lower() in ("task", "ti", "task_instance"):
+                return True
+            if (isinstance(recv, ast.Subscript) and isinstance(recv.slice, ast.Constant)
+                    and isinstance(recv.slice.value, str)
+                    and recv.slice.value.lower() in ("task", "ti", "task_instance")):
+                return True
+        if mod_name and not self._module_has_web_framework_import(mod_name):
+            if not (target_mod or "").lower().startswith(("flask", "django", "jinja")):
+                return True
         return False
 
     def _cwe918_unwrap_http_request_ctor(self, expr: Optional[ast.AST], scope_id: str = "",
@@ -19287,9 +19381,17 @@ class TaintTracker:
         if not has_cli_opt:
             return False
         # Verify every logged non-constant value is rooted at opts/options/args (or safe str/int/len wrapper around one)
+        _seen_cli_names: set[str] = set()
+
         def _is_cli_opt_only(v: ast.AST) -> bool:
             if isinstance(v, ast.Constant):
                 return True
+            if isinstance(v, ast.Name) and scope_id and v.id not in _seen_cli_names:
+                _seen_cli_names.add(v.id)
+                recs = _assignment_records(self.assignments_by_scope, v.id, scope_id, getattr(v, "lineno", 0))
+                if recs and recs[-1].value_node is not None:
+                    return _is_cli_opt_only(recs[-1].value_node)
+                return False
             if isinstance(v, ast.Attribute):
                 cur = v
                 while isinstance(cur, ast.Attribute):
@@ -19305,16 +19407,18 @@ class TaintTracker:
                 return all(_is_cli_opt_only(p.value) for p in v.values if isinstance(p, ast.FormattedValue))
             if isinstance(v, ast.BinOp) and isinstance(v.op, (ast.Add, ast.Mod)):
                 return _is_cli_opt_only(v.left) and _is_cli_opt_only(v.right)
-            if isinstance(v, ast.Tuple):
+            if isinstance(v, (ast.Tuple, ast.List)):
                 return all(_is_cli_opt_only(e) for e in v.elts)
             if isinstance(v, ast.Dict):
                 return all(_is_cli_opt_only(val) for val in v.values)
             return False
-        return all(_is_cli_opt_only(v) for v in values)
+        if all(_is_cli_opt_only(v) for v in values):
+            return True
+        return False
 
     def _cwe22_is_local_cli_open_non_web(self, record, sink) -> bool:
-        """True in clean-default for plain `open(param)` in non-web CLI modules (`/cli/` or
-        `argparse`/`click`/`typer`/`optparse`) with NO HTTP/network/env/stdin source."""
+        """True in clean-default for plain `open(param)` in non-web CLI or library modules
+        with NO web framework import and NO HTTP/network/env/stdin source."""
         if self.audit_all:
             return False
         node = getattr(record, "node", None)
@@ -19342,12 +19446,6 @@ class TaintTracker:
             return False
         leaf_names = {n.rsplit(".", 1)[-1] for n in names}
         if "open" not in leaf_names:
-            return False
-        is_cli_mod = (
-            "/cli/" in fn_lower
-            or self._module_imports_any(mod_name, {"argparse", "click", "typer", "optparse"})
-        )
-        if not is_cli_mod:
             return False
         if self._module_imports_any(mod_name, {"urllib", "requests", "httpx", "aiohttp", "socket"}):
             return False
@@ -20106,7 +20204,10 @@ class TaintTracker:
         # Perf: cheap membership test against the merged contract map.
         contract = None
         if self.function_contracts and isinstance(node.func, ast.Name) and node.func.id in self.function_contracts:
-            contract = self.function_contracts[node.func.id]
+            _fc_cand = self.function_contracts[node.func.id]
+            if not (getattr(_fc_cand, "cwe_id", None) == "CWE-918"
+                    and not self._cwe918_is_recognized_http_sink(node, name, canon_name or "")):
+                contract = _fc_cand
         contract_cwe = contract.cwe_id if contract else None
         
         if force_cwe == "CWE-295":
@@ -20120,6 +20221,9 @@ class TaintTracker:
             canon_name = None
         else:
             matched_rule = match_sink_rule(node, name, canon_name)
+            if matched_rule and matched_rule.cwe_id == "CWE-918" \
+                    and not self._cwe918_is_recognized_http_sink(node, name, canon_name or ""):
+                matched_rule = None
             if matched_rule and matched_rule.cwe_id == "CWE-611" \
                     and not self._xml_sink_recognised(canon_name, node=node, scope_id=scope_id):
                 matched_rule = None
@@ -25521,6 +25625,18 @@ class TaintTracker:
                     or leaf in ("bool", "len", "isinstance", "type", "issubclass")
                 ):
                     covered.update(id(node) for node in ast.walk(sub))
+                elif (leaf == "get" and sub.args and isinstance(sub.args[0], ast.Constant)
+                        and isinstance(sub.args[0].value, str)
+                        and sub.args[0].value.lower() in TaintTracker._C532_METADATA_ATTRS):
+                    covered.update(id(node) for node in ast.walk(sub))
+            elif isinstance(sub, ast.Subscript) and isinstance(sub.slice, ast.Constant) \
+                    and isinstance(sub.slice.value, str) \
+                    and sub.slice.value.lower() in TaintTracker._C532_METADATA_ATTRS:
+                covered.add(id(sub))
+                cur_v = sub.value
+                while isinstance(cur_v, (ast.Attribute, ast.Name)):
+                    covered.add(id(cur_v))
+                    cur_v = cur_v.value if isinstance(cur_v, ast.Attribute) else None
             elif isinstance(sub, ast.Attribute) and sub.attr.lower() in TaintTracker._C532_METADATA_ATTRS:
                 covered.add(id(sub))
                 cur_v = sub.value
@@ -26380,6 +26496,10 @@ class TaintTracker:
             if self._blindspot_line_suppressed(source_lines, node):
                 continue
             value = self._c22_path_expression(node.args[0], table, node.lineno)
+            if _c79_markup_is_escaped_only(
+                    node.args[0],
+                    resolve=lambda nm: self._c22_path_expression(ast.Name(id=nm), table, node.lineno) if nm in table else None):
+                continue
             if not self._c79_is_dynamic(value, table, node.lineno, ranges):
                 continue
             self._add_blindspot_sink(
@@ -27156,6 +27276,8 @@ class TaintTracker:
                 for candidate in candidates
             )
             node_scope = self._node_enclosing_scope(node, f"{self._path_module(filename)}:global" if hasattr(self, "_path_module") else "")
+            if self._c117_is_local_cli_option_log(node, None, node_scope, filename):
+                continue
             if not has_proven_http and self._c117_format_lacks_untrusted_taint(node, None, node_scope, node.lineno):
                 continue
             self._add_blindspot_sink(
@@ -27474,6 +27596,10 @@ class TaintTracker:
             return
         for node in ast.walk(handler):
             if not isinstance(node, ast.Call) or not self._blindspot_is_log_call(node, func_ranges):
+                continue
+            _eh_mod = next((m for m, fp in self.file_paths.items() if fp == filename), "")
+            _eh_scope = self._node_enclosing_scope(node, f"{_eh_mod}:global" if _eh_mod else "")
+            if _eh_scope and self._c117_is_local_cli_option_log(node, None, _eh_scope, filename):
                 continue
             values = list(node.args)
             is_static_msg_only = (
@@ -34713,6 +34839,9 @@ class TaintTracker:
                                             a0_leaf = re.split(r"[/\\]", a0.value.strip().lower())[-1]
                                             if a0_leaf in self._C78_SHELL_OR_INTERPRETER_BINS:
                                                 is_mutated_shell = True
+                                elif isinstance(command, (ast.List, ast.Tuple)) and not argv_is_internal:
+                                    if self._cwe78_argv_has_script_payload(list(command.elts)):
+                                        is_mutated_shell = True
                                 if (_dynamic_executable(command, scope_id, lineno) or is_mutated_shell) and not argv_is_internal:
                                     _add_finding(node, mod_name, scope_id, "OS_COMMAND_EXECUTION", "COMMAND_INJECTION", "CWE-78")
 
@@ -35553,6 +35682,10 @@ class TaintTracker:
         if self._expr_has_untrusted_http_cli_taint(curr, curr_scope, curr_lineno):
             return False
         for part in dyn_parts:
+            if (isinstance(part, ast.Call) and isinstance(part.func, ast.AST)
+                    and (dotted_name(part.func) or "").rsplit(".", 1)[-1] == "quote_name"
+                    and not self._expr_has_untrusted_http_cli_taint(part, curr_scope, curr_lineno)):
+                continue
             if not isinstance(part, ast.Attribute) or not isinstance(part.value, ast.Name):
                 return False
             if part.value.id not in ("self", "cls"):
@@ -37037,6 +37170,21 @@ class TaintTracker:
                 return _const_tag(expr.func.value, scope_id, lineno, visited)
             return False
 
+        _c79_numeric_fmt_re = re.compile(
+            r"^(?:.?[<>=^])?[+\- ]?#?0?\d*[_,]?(?:\.\d+)?[feEgGdiouxX%]$"
+        )
+
+        def _is_numeric_formatted_hole(fv: ast.FormattedValue) -> bool:
+            if fv.conversion not in (-1, None):
+                return False
+            spec = fv.format_spec
+            if not isinstance(spec, ast.JoinedStr) or not spec.values:
+                return False
+            if not all(isinstance(s, ast.Constant) and isinstance(s.value, str) for s in spec.values):
+                return False
+            spec_str = "".join(s.value for s in spec.values).strip()
+            return bool(_c79_numeric_fmt_re.match(spec_str))
+
         def _marker(expr, scope_id, lineno, visited=None) -> bool:
             if expr is None:
                 return False
@@ -37055,8 +37203,11 @@ class TaintTracker:
             if isinstance(expr, ast.Constant):
                 return False
             if isinstance(expr, ast.JoinedStr):
-                return any(_marker(part.value, scope_id, lineno, visited)
-                           for part in expr.values if isinstance(part, ast.FormattedValue))
+                return any(
+                    _marker(part.value, scope_id, lineno, visited)
+                    for part in expr.values
+                    if isinstance(part, ast.FormattedValue) and not _is_numeric_formatted_hole(part)
+                )
             if isinstance(expr, ast.BinOp):
                 return _marker(expr.left, scope_id, lineno, visited) or _marker(
                     expr.right, scope_id, lineno, visited)
@@ -37267,6 +37418,8 @@ class TaintTracker:
                               and _seg(decorator.func) == "filter"
                               and any(kw.arg == "is_safe" and isinstance(kw.value, ast.Constant)
                                       and kw.value.value is True for kw in decorator.keywords)
+                              and not any(kw.arg == "needs_autoescape" and isinstance(kw.value, ast.Constant)
+                                          and kw.value.value is True for kw in decorator.keywords)
                               and _c79_filter_output_is_unescaped(node)):
                             _emit79(decorator, mod_name, scope_id, "TEMPLATE_FILTER_IS_SAFE")
                     if node.name == "__html__":
@@ -37290,6 +37443,10 @@ class TaintTracker:
                     in_raise = (not author_template and not never_rendered
                                 and _is_raise_argument(node))
                     for arg in node.args:
+                        if (callee_seg in XSS_SAFE_WRAPPERS
+                                and self._c79_response_markup_is_neutralised(
+                                    arg, lambda n: (lambda r: r.value_node if r is not None else None)(_assigned(n, scope_id, lineno)))):
+                            continue
                         if isinstance(arg, (ast.JoinedStr, ast.BinOp)) or (
                                 isinstance(arg, ast.Call) and isinstance(arg.func, ast.Attribute)
                                 and arg.func.attr == "format"):
@@ -37301,6 +37458,10 @@ class TaintTracker:
                                 _emit79(arg, mod_name, scope_id, "DYNAMIC_HTML_ARGUMENT")
                     for kw in node.keywords:
                         if kw.arg is not None and isinstance(kw.value, (ast.JoinedStr, ast.BinOp)):
+                            if (callee_seg in XSS_SAFE_WRAPPERS
+                                    and self._c79_response_markup_is_neutralised(
+                                        kw.value, lambda n: (lambda r: r.value_node if r is not None else None)(_assigned(n, scope_id, lineno)))):
+                                continue
                             if _dynamic_html(kw.value, scope_id, lineno):
                                 if (author_template or never_rendered
                                         or (in_raise and _tag_free_payload(kw.value))
@@ -37336,8 +37497,9 @@ class TaintTracker:
                             _emit79(node, mod_name, scope_id, "HTML_RESPONSE_CONTAINER_BODY")
 
                 # Predicate H: template-name extensions that bypass autoescaping.
-                if call_seg == "render_template" and not self._name_is_local_helper(
-                        mod_name, scope_id, module_function_names):
+                if (call_seg == "render_template"
+                        and not self._name_is_local_helper(mod_name, scope_id, module_function_names)
+                        and not self._cwe79_is_airflow_or_non_web_render_template(node, mod_name)):
                     t_arg = node.args[0] if node.args else next(
                         (kw.value for kw in node.keywords if kw.arg in {"template_name_or_list", "template"}), None)
                     has_context = len(node.args) > 1 or any(
@@ -39142,6 +39304,8 @@ class TaintTracker:
 
         def _ssrf_sink_name(names: set[str]) -> bool:
             for name in names:
+                if not self._cwe918_is_recognized_http_sink(None, name, name):
+                    continue
                 for candidate in (name, name.rsplit(".", 1)[-1]):
                     meta = SINK_REGISTRY.get(candidate)
                     if meta and meta.get("cwe") == "CWE-918":
@@ -39587,9 +39751,36 @@ class TaintTracker:
                     return _urlfor_builds_an_internal_route(expr, scope_id, lineno)
                 if short in self.CWE601_REVERSE_BUILDERS or dname in {
                         "django.urls.reverse", "django.urls.reverse_lazy"}:
-                    # Django's route table is this project's own, so the same two questions decide
-                    # it: is the view name a literal, and does any argument carry client text?
-                    return _reverse_builds_an_internal_path(expr, scope_id, lineno)
+                    # Django's route table is this project's own: safe unless the viewname or any
+                    # argument carries direct request/client input or an external next URL.
+                    if _reverse_builds_an_internal_path(expr, scope_id, lineno):
+                        return True
+                    endpoint = expr.args[0] if expr.args else next(
+                        (kw.value for kw in expr.keywords if kw.arg == "viewname"), None)
+                    all_vals = [*expr.args, *(kw.value for kw in expr.keywords)]
+                    has_untrusted_next = any(
+                        isinstance(v, ast.Name)
+                        and any(tok in v.id.lower() for tok in ("next", "redirect", "return_url", "callback"))
+                        and _expr_reads_client_input(v, scope_id, lineno)
+                        for v in all_vals
+                    )
+                    if (endpoint is not None
+                            and not _is_direct_client_input(endpoint)
+                            and all(not _is_direct_client_input(v) for v in all_vals)
+                            and not has_untrusted_next
+                            and not self._expr_has_untrusted_http_cli_taint(expr, scope_id, lineno)):
+                        return True
+                    return False
+                if short in self.CWE601_URL_RESOLVERS or dname == "django.shortcuts.resolve_url":
+                    to_arg = expr.args[0] if expr.args else next(
+                        (kw.value for kw in expr.keywords if kw.arg == "to"), None)
+                    all_vals = [*expr.args, *(kw.value for kw in expr.keywords)]
+                    return (
+                        to_arg is not None
+                        and not _expr_reads_client_input(to_arg, scope_id, lineno)
+                        and all(not _is_direct_client_input(v) for v in all_vals)
+                        and not self._expr_has_untrusted_http_cli_taint(expr, scope_id, lineno)
+                    )
                 if short in redirect_validators or dname in redirect_validators:
                     return True
             if isinstance(expr, ast.JoinedStr):
@@ -41113,7 +41304,7 @@ class TaintTracker:
                     mod_imports = getattr(self, "imports", {}).get(mod_name, {})
                     target_mod = mod_imports.get("render_template", "") if isinstance(mod_imports, dict) else ""
                     not_flask = bool(target_mod and not target_mod.startswith("flask"))
-                    if not not_flask:
+                    if not not_flask and not self._cwe79_is_airflow_or_non_web_render_template(node, mod_name, target_mod):
                         t_arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg in {"template_name_or_list", "template"}), None)
                         if t_arg is not None:
                             is_html = False

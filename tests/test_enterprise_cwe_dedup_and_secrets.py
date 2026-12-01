@@ -1287,5 +1287,266 @@ class TestRound28AuditFPReductions(unittest.TestCase):
         self.assertIn("CWE-117", _cwes_in_tracker(tp_impersonate, "web.py"))
 
 
+class TestRound314AuditFPReductions(unittest.TestCase):
+    """Verify the 14 final Round-3 FP fixes alongside strict 0-FN regression guards."""
+
+    def test_01_django_filter_is_safe_autoescape_and_mark_safe_body(self):
+        fp_autoescape = (
+            "from django import template\n"
+            "register = template.Library()\n"
+            "@register.filter(is_safe=True, needs_autoescape=True)\n"
+            "def f1(val, autoescape=True):\n"
+            "    return val\n"
+            "@register.filter(is_safe=True)\n"
+            "def f2(val):\n"
+            "    return val.strip()\n"
+        )
+        tp_filter = (
+            "from django import template\n"
+            "from django.utils.safestring import mark_safe\n"
+            "register = template.Library()\n"
+            "@register.filter(is_safe=True)\n"
+            "def bad_filter(val):\n"
+            "    return mark_safe(val)\n"
+        )
+        self.assertNotIn("CWE-79", _cwes_in_tracker(fp_autoescape, "admin_filters.py"))
+        self.assertIn("CWE-79", _cwes_in_tracker(tp_filter, "bad_tags.py"))
+
+    def test_02_mark_safe_escaped_across_emitters_vs_raw(self):
+        fp_helpers = (
+            "from django.utils.safestring import mark_safe\n"
+            "from django.utils.html import escape\n"
+            "class H:\n"
+            "    def err(self, form, items):\n"
+            "        a = mark_safe('\\n'.join(self.form[f].errors.as_ul() for f in self.fields))\n"
+            "        b = mark_safe(f'<b>{escape(items)}</b>')\n"
+            "        return a + b\n"
+        )
+        tp_raw = (
+            "from django.utils.safestring import mark_safe\n"
+            "def bad(user_input, raw_user_list):\n"
+            "    return mark_safe(user_input) + mark_safe('\\n'.join(raw_user_list))\n"
+        )
+        self.assertNotIn("CWE-79", _cwes_in_tracker(fp_helpers, "helpers.py"))
+        self.assertIn("CWE-79", _cwes_in_tracker(tp_raw, "raw_xss.py"))
+
+    def test_03_04_urllib_request_ctor_and_internal_helper_not_ssrf(self):
+        fp_req_ctor = (
+            "from flask import request\n"
+            "import urllib.request\n"
+            "def build():\n"
+            "    return urllib.request.Request(request.args.get('u'), data=b'x')\n"
+        )
+        fp_helper = (
+            "import urllib.request\n"
+            "def _request_json(url, key, payload, timeout):\n"
+            "    return urllib.request.urlopen(url)\n"
+            "def call():\n"
+            "    return _request_json('https://api.example.com/v1', 'k', {}, 5)\n"
+        )
+        tp_urlopen = (
+            "from flask import request\n"
+            "import urllib.request\n"
+            "def go():\n"
+            "    return urllib.request.urlopen(urllib.request.Request(request.args['url']))\n"
+        )
+        tp_requests = (
+            "from flask import request\n"
+            "import requests\n"
+            "def go():\n"
+            "    return requests.get(request.args.get('u'))\n"
+        )
+        self.assertNotIn("CWE-918", _cwes_in_tracker(fp_req_ctor, "mem0_core.py"))
+        self.assertNotIn("CWE-918", _cwes_in_tracker(fp_helper, "mem0_helper.py"))
+        self.assertIn("CWE-918", _cwes_in_tracker(tp_urlopen, "ssrf_urlopen.py"))
+        self.assertIn("CWE-918", _cwes_in_tracker(tp_requests, "ssrf_req.py"))
+
+    def test_05_django_quote_name_safe_unless_mixed_with_unquoted_taint(self):
+        fp_quote = (
+            "def introspect(cursor, self, table_name):\n"
+            "    cursor.execute('DESCRIBE %s' % self.connection.ops.quote_name(table_name))\n"
+        )
+        tp_mixed = (
+            "def bad(cursor, ops, tbl, user_id):\n"
+            "    cursor.execute('SELECT * FROM %s WHERE id = %s' % (ops.quote_name(tbl), user_id))\n"
+        )
+        self.assertNotIn("CWE-89", _cwes_in_tracker(fp_quote, "introspection.py"))
+        self.assertIn("CWE-89", _cwes_in_tracker(tp_mixed, "bad_sql.py"))
+
+    def test_06_c532_metadata_attrs_vs_real_token_logging(self):
+        fp_meta = (
+            "import logging\n"
+            "logger = logging.getLogger(__name__)\n"
+            "def run(credentials, provider):\n"
+            "    logger.warning('Granted scopes %s for provider %s %s', credentials.scopes, provider, credentials.token_type)\n"
+        )
+        tp_token = (
+            "import logging\n"
+            "log = logging.getLogger(__name__)\n"
+            "def run(credentials, request_token):\n"
+            "    log.info(f'{credentials.access_token}')\n"
+            "    log.debug(f'Fetch request token: {request_token!r}')\n"
+        )
+        self.assertNotIn("CWE-532", _cwes_in_tracker(fp_meta, "integrations.py"))
+        self.assertIn("CWE-532", _cwes_in_tracker(tp_token, "bad_log.py"))
+
+    def test_07_html_numeric_format_spec_vs_fstring_xss(self):
+        fp_num = (
+            "def stats(active_peak):\n"
+            "    toltip = 'Peak'\n"
+            "    return f\"<abbr title='{toltip}'>A</abbr>: <span>{active_peak/1024:.2f} GB</span>\"\n"
+        )
+        tp_xss = (
+            "def bad(user_input):\n"
+            "    return f'<div>{user_input}</div>'\n"
+        )
+        self.assertNotIn("CWE-79", _cwes_in_tracker(fp_num, "call_queue.py"))
+        self.assertIn("CWE-79", _cwes_in_tracker(tp_xss, "bad_html.py"))
+
+    def test_08_non_prod_dirs_and_airflow_task_render_template(self):
+        import cli
+        for d in ("example_dags", "examples", "example", "demo", "demos", "benchmarks", "benchmark", "fixtures"):
+            self.assertIn(d, cli.NON_PRODUCTION_DIRS | cli.EXTRA_NON_PRODUCTION_DIRS)
+        fp_airflow = (
+            "def execute(context):\n"
+            "    template_str = 'hello {{ ds }}'\n"
+            "    return context['task'].render_template(template_str, context)\n"
+        )
+        tp_flask = (
+            "from flask import render_template\n"
+            "def view(user_input):\n"
+            "    return render_template('page.txt', user=user_input)\n"
+        )
+        self.assertNotIn("CWE-79", _cwes_in_tracker(fp_airflow, "tutorial.py"))
+        self.assertIn("CWE-79", _cwes_in_tracker(tp_flask, "flask_view.py"))
+
+    def test_09_cwe117_scrapy_dict_cli_log_vs_impersonate(self):
+        fp_scrapy = (
+            "import logging, optparse\n"
+            "logger = logging.getLogger(__name__)\n"
+            "def run(opts):\n"
+            "    logger.error('Unable to find spider: %(spider)s', {'spider': opts.spider})\n"
+        )
+        tp_impersonate = (
+            "import logging\n"
+            "from flask import request\n"
+            "logger = logging.getLogger(__name__)\n"
+            "def view(impersonate_header):\n"
+            "    logger.info(f'Admin impersonation: {impersonate_header} {request.url}')\n"
+        )
+        self.assertNotIn("CWE-117", _cwes_in_tracker(fp_scrapy, "scrapy/commands/parse.py"))
+        self.assertIn("CWE-117", _cwes_in_tracker(tp_impersonate, "web_log.py"))
+
+    def test_10_cwe502_ansible_loader_vs_unsafe_yaml(self):
+        fp_ansible = (
+            "import yaml\n"
+            "class AnsibleLoader: pass\n"
+            "def load_doc(raw):\n"
+            "    return yaml.load(raw, Loader=AnsibleLoader)\n"
+        )
+        tp_missing_loader = (
+            "import yaml\n"
+            "def bad(untrusted_data):\n"
+            "    return yaml.load(untrusted_data)\n"
+        )
+        tp_unsafe_loader = (
+            "import yaml\n"
+            "def bad2(untrusted_data):\n"
+            "    return yaml.load(untrusted_data, Loader=yaml.UnsafeLoader)\n"
+        )
+        self.assertNotIn("CWE-502", _cwes_in_tracker(fp_ansible, "ansible/cli/doc.py"))
+        self.assertIn("CWE-502", _cwes_in_tracker(tp_missing_loader, "yaml_no_loader.py"))
+        self.assertIn("CWE-502", _cwes_in_tracker(tp_unsafe_loader, "yaml_unsafe.py"))
+
+    def test_11_12_cwe78_gradio_const_e_and_argv_extend_vs_tps(self):
+        fp_gradio = (
+            "import subprocess, shutil\n"
+            "def build(frontend_dir):\n"
+            "    node = shutil.which('node')\n"
+            "    subprocess.run([node, '-e', \"console.log(require.resolve('@gradio/preview'))\"], cwd=frontend_dir)\n"
+        )
+        fp_extend = (
+            "import subprocess\n"
+            "def run(port: int, user_config: str):\n"
+            "    argv = ['docker', 'run']\n"
+            "    argv.extend(['--port', str(port)])\n"
+            "    argv += ['--cfg', user_config]\n"
+            "    argv.append('myimage:latest')\n"
+            "    return subprocess.run(argv)\n"
+        )
+        tp_e_user = (
+            "import subprocess\n"
+            "def bad(user_code):\n"
+            "    subprocess.run(['node', '-e', user_code])\n"
+        )
+        tp_shlex = (
+            "import subprocess, shlex\n"
+            "def bad(command):\n"
+            "    subprocess.Popen(shlex.split(command))\n"
+        )
+        tp_shell_true = (
+            "import subprocess\n"
+            "def bad(pager_cmd):\n"
+            "    subprocess.Popen(pager_cmd, shell=True)\n"
+        )
+        tp_exec_kw = (
+            "import subprocess\n"
+            "def bad(user_bin):\n"
+            "    subprocess.run(['ls'], executable=user_bin)\n"
+        )
+        tp_sh_append = (
+            "import subprocess\n"
+            "def bad(user_cmd):\n"
+            "    cmd = ['sh', '-c']\n"
+            "    cmd.append(user_cmd)\n"
+            "    subprocess.run(cmd)\n"
+        )
+        self.assertNotIn("CWE-78", _cwes_in_tracker(fp_gradio, "gradio/cli/commands/build.py"))
+        self.assertNotIn("CWE-78", _cwes_in_tracker(fp_extend, "pydantic_ai/docker.py"))
+        self.assertIn("CWE-78", _cwes_in_tracker(tp_e_user, "tp_node_e.py"))
+        self.assertIn("CWE-78", _cwes_in_tracker(tp_shlex, "tp_shlex.py"))
+        self.assertIn("CWE-78", _cwes_in_tracker(tp_shell_true, "tp_pager.py"))
+        self.assertIn("CWE-78", _cwes_in_tracker(tp_exec_kw, "tp_exec_kw.py"))
+        self.assertIn("CWE-78", _cwes_in_tracker(tp_sh_append, "tp_sh_append.py"))
+
+    def test_13_cwe601_django_reverse_resolve_url_vs_tainted_next(self):
+        fp_reverse = (
+            "from django.http import HttpResponseRedirect\n"
+            "from django.urls import reverse, reverse_lazy\n"
+            "from django.shortcuts import resolve_url\n"
+            "def v(request, target_name):\n"
+            "    a = HttpResponseRedirect(reverse('admin:' + target_name))\n"
+            "    b = HttpResponseRedirect(reverse_lazy('dashboard'))\n"
+            "    c = HttpResponseRedirect(resolve_url('home'))\n"
+            "    return a\n"
+        )
+        tp_next = (
+            "from django.http import HttpResponseRedirect\n"
+            "def v(request):\n"
+            "    return HttpResponseRedirect(request.GET['next'])\n"
+        )
+        self.assertNotIn("CWE-601", _cwes_in_tracker(fp_reverse, "dj_views.py"))
+        self.assertIn("CWE-601", _cwes_in_tracker(tp_next, "dj_bad.py"))
+
+    def test_14_cwe22_non_web_library_open_vs_secret_guard(self):
+        import secret_scanner
+        fp_open = (
+            "import os\n"
+            "def load(model_dir: str):\n"
+            "    with open(os.path.join(model_dir, 'config.json'), 'r') as f:\n"
+            "        return f.read()\n"
+        )
+        tp_web_open = (
+            "from flask import request\n"
+            "def read_f():\n"
+            "    with open(request.args['path'], 'r') as f:\n"
+            "        return f.read()\n"
+        )
+        self.assertNotIn("CWE-22", _cwes_in_tracker(fp_open, "transformers/modeling.py"))
+        self.assertIn("CWE-22", _cwes_in_tracker(tp_web_open, "web_open.py"))
+        sec = secret_scanner.scan_text("_THEPLATFORM_SECRET = 'S10BPXHMlb'\n", "sec.py")
+        self.assertTrue(len(sec) >= 1)
+
+
 if __name__ == "__main__":
     unittest.main()
