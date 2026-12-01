@@ -32,6 +32,111 @@ TCS_IGNORE_PATTERN = re.compile(r'#\s*tcs\s*:\s*ignore\b\s*(.*)', re.IGNORECASE)
 TCS_IGNORE_BRACKET_PATTERN = re.compile(
     r'#\s*tcs\s*:\s*ignore\s*\[([^\]]*)\]\s*(.*)', re.IGNORECASE)
 
+# Standard `# noqa` / `# noqa: S102, S603` inline suppression comments (Bandit / Ruff).
+NOQA_PATTERN = re.compile(r'#\s*noqa\b(?:\s*:\s*([^\n#]*))?', re.IGNORECASE)
+
+# Bandit (`B*`) and Ruff (`S*`) security rule codes mapped to their CWE(s).
+NOQA_CODE_TO_CWES: Dict[str, Set[str]] = {
+    "S102": {"CWE-95", "CWE-94", "CWE-78"},
+    "B102": {"CWE-95", "CWE-94", "CWE-78"},
+    "S307": {"CWE-95", "CWE-94"},
+    "B307": {"CWE-95", "CWE-94"},
+    "S602": {"CWE-78"},
+    "B602": {"CWE-78"},
+    "S603": {"CWE-78"},
+    "B603": {"CWE-78"},
+    "S604": {"CWE-78"},
+    "B604": {"CWE-78"},
+    "S605": {"CWE-78"},
+    "B605": {"CWE-78"},
+    "S606": {"CWE-78"},
+    "B606": {"CWE-78"},
+    "S607": {"CWE-78"},
+    "B607": {"CWE-78"},
+    "S608": {"CWE-89"},
+    "B608": {"CWE-89"},
+    "S301": {"CWE-502"},
+    "B301": {"CWE-502"},
+    "S302": {"CWE-502"},
+    "B302": {"CWE-502"},
+    "S403": {"CWE-502"},
+    "B403": {"CWE-502"},
+    "S506": {"CWE-502", "CWE-94"},
+    "B506": {"CWE-502", "CWE-94"},
+    "S105": {"CWE-798"},
+    "B105": {"CWE-798"},
+    "S106": {"CWE-798"},
+    "B106": {"CWE-798"},
+    "S107": {"CWE-798"},
+    "B107": {"CWE-798"},
+    "S108": {"CWE-377"},
+    "B108": {"CWE-377"},
+    "S324": {"CWE-327", "CWE-328"},
+    "B324": {"CWE-327", "CWE-328"},
+    "S303": {"CWE-327", "CWE-328"},
+    "B303": {"CWE-327", "CWE-328"},
+    "S304": {"CWE-327", "CWE-328"},
+    "B304": {"CWE-327", "CWE-328"},
+    "S305": {"CWE-327", "CWE-328"},
+    "B305": {"CWE-327", "CWE-328"},
+    "S501": {"CWE-295"},
+    "B501": {"CWE-295"},
+    "S502": {"CWE-295"},
+    "B502": {"CWE-295"},
+    "S503": {"CWE-295"},
+    "B503": {"CWE-295"},
+    "S504": {"CWE-295"},
+    "B504": {"CWE-295"},
+    "S310": {"CWE-22", "CWE-918", "CWE-939"},
+    "B310": {"CWE-22", "CWE-918", "CWE-939"},
+    "S311": {"CWE-338", "CWE-330"},
+    "B311": {"CWE-338", "CWE-330"},
+    "S701": {"CWE-79", "CWE-1336"},
+    "B701": {"CWE-79", "CWE-1336"},
+    "S702": {"CWE-79", "CWE-1336"},
+    "B702": {"CWE-79", "CWE-1336"},
+    "S703": {"CWE-79", "CWE-1336"},
+    "B703": {"CWE-79", "CWE-1336"},
+    "S704": {"CWE-79", "CWE-1336"},
+    "B704": {"CWE-79", "CWE-1336"},
+}
+for _xml_code in ("S314", "S315", "S316", "S317", "S318", "S319", "S320",
+                  "S405", "S406", "S407", "S408", "S410",
+                  "B314", "B315", "B316", "B317", "B318", "B319", "B320",
+                  "B405", "B406", "B407", "B408", "B410"):
+    NOQA_CODE_TO_CWES[_xml_code] = {"CWE-611"}
+
+
+def parse_noqa_comment(comment_str: str) -> Optional[Dict[str, Any]]:
+    """Parse bare `# noqa` or scoped `# noqa: S102, ...` into CWE directive targets."""
+    if not comment_str or "noqa" not in comment_str.lower():
+        return None
+    m = NOQA_PATTERN.search(comment_str)
+    if not m:
+        return None
+    raw_codes = (m.group(1) or "").strip()
+    if not raw_codes:
+        # Check if caller wrote `# noqa:` with nothing valid vs bare `# noqa`
+        # Wait: `# noqa` followed by explanation or end-of-line suppresses all;
+        # `# noqa: E501` has group(1) non-empty.
+        return {"targets": {"ALL"}, "justification": "noqa"}
+    # Strip trailing dash/explanation after code list (e.g. "S102 - dynamic plugin")
+    codes_head = raw_codes.split(" - ", 1)[0].strip()
+    tokens = [t.strip().upper() for t in re.split(r"[,;\s]+", codes_head) if t.strip()]
+    if not tokens:
+        return {"targets": {"ALL"}, "justification": "noqa"}
+    targets: Set[str] = set()
+    for tok in tokens:
+        if tok in NOQA_CODE_TO_CWES:
+            targets.update(NOQA_CODE_TO_CWES[tok])
+        elif tok.startswith("CWE-"):
+            norm = normalize_cwe_target(tok)
+            if norm:
+                targets.add(norm)
+    if not targets:
+        return None
+    return {"targets": targets, "justification": f"noqa: {', '.join(tokens)}"}
+
 
 def normalize_cwe_target(val: str) -> Optional[str]:
     """
@@ -129,6 +234,11 @@ def extract_file_directives(source_code: str) -> Dict[int, List[Dict[str, Any]]]
                 parsed["exact_line"] = True
                 directives_by_line.setdefault(line_num, []).append(parsed)
             continue
+        noqa_parsed = parse_noqa_comment(comment_str)
+        if noqa_parsed:
+            noqa_parsed["line"] = line_num
+            noqa_parsed["exact_line"] = True
+            directives_by_line.setdefault(line_num, []).append(noqa_parsed)
         m = TCS_IGNORE_PATTERN.search(comment_str)
         if not m:
             continue
@@ -210,7 +320,8 @@ def extract_exact_line_directives(
     """
     exact_directives: Dict[str, Dict[int, List[Dict[str, Any]]]] = {}
     for fpath, content in normalized_files.items():
-        if "tcs" not in content.lower():
+        low_content = content.lower()
+        if "tcs" not in low_content and "noqa" not in low_content:
             continue
         by_line: Dict[int, List[Dict[str, Any]]] = {}
         for line, entries in extract_file_directives(content).items():

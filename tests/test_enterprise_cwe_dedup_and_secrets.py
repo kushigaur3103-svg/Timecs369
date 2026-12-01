@@ -627,5 +627,176 @@ class TestUniversal6FalsePositiveClusters(unittest.TestCase):
         self.assertTrue(len(kept_tp) >= 1)
 
 
+class TestRealWorld6RemainingFPReductions(unittest.TestCase):
+    """Positive detections and 0-FP guards for Chainlit, Instructor, SQLModel, and simonw/llm."""
+
+    def test_1_cwe918_self_attr_oauth_url_suppressed_but_untrusted_kept(self):
+        fp_oauth_env = (
+            "import os\n"
+            "import httpx\n"
+            "class OAuthProvider:\n"
+            "    def __init__(self):\n"
+            "        self.token_url = os.environ.get('TOKEN_URL', 'https://oauth.example.com/token')\n"
+            "    async def get_token(self, payload):\n"
+            "        async with httpx.AsyncClient() as client:\n"
+            "            return await client.post(self.token_url, data=payload)\n"
+        )
+        tp_param_url = (
+            "from flask import request\n"
+            "import httpx\n"
+            "async def proxy_post(payload):\n"
+            "    url = request.args.get('u')\n"
+            "    async with httpx.AsyncClient() as client:\n"
+            "        return await client.post(url, data=payload)\n"
+        )
+        tp_tainted_self_attr = (
+            "from flask import request\n"
+            "import requests\n"
+            "class ProxyClient:\n"
+            "    def fetch(self):\n"
+            "        self.url = request.args.get('url')\n"
+            "        return requests.post(self.url)\n"
+        )
+        self.assertNotIn("CWE-918", _cwes_in_tracker(fp_oauth_env, "oauth_providers.py"))
+        self.assertIn("CWE-918", _cwes_in_tracker(tp_param_url, "ssrf_param.py"))
+        self.assertIn("CWE-918", _cwes_in_tracker(tp_tainted_self_attr, "ssrf_self_tainted.py"))
+
+    def test_2_cwe22_read_text_write_text_clean_default_vs_tainted(self):
+        fp_config_paths = (
+            "import os\n"
+            "from pathlib import Path\n"
+            "def load_cfg():\n"
+            "    translation_lib_file_path = Path(os.environ.get('APP_ROOT', '.')) / 'tr.json'\n"
+            "    return translation_lib_file_path.read_text(encoding='utf-8')\n"
+            "def save_cfg(body: str):\n"
+            "    path = Path(os.environ.get('APP_ROOT', '.')) / 'cfg.json'\n"
+            "    path.write_text(body)\n"
+        )
+        tp_inline_path_read = (
+            "from pathlib import Path\n"
+            "from flask import request\n"
+            "def read_user_doc():\n"
+            "    untrusted_param = request.args.get('p')\n"
+            "    return Path(untrusted_param).read_text()\n"
+        )
+        tp_open_param = (
+            "from flask import request\n"
+            "def read_file():\n"
+            "    untrusted_param = request.args.get('p')\n"
+            "    return open(untrusted_param, 'r').read()\n"
+        )
+        self.assertNotIn("CWE-22", _cwes_in_tracker(fp_config_paths, "chainlit_config.py"))
+        self.assertIn("CWE-22", _cwes_in_tracker(tp_inline_path_read, "path_inline_tp.py"))
+        self.assertIn("CWE-22", _cwes_in_tracker(tp_open_param, "open_param_tp.py"))
+
+    def test_3_cwe117_logger_fstring_requires_untrusted_taint(self):
+        fp_logger_fstring = (
+            "import os\n"
+            "import logging\n"
+            "logger = logging.getLogger(__name__)\n"
+            "def init_config():\n"
+            "    config_file = os.environ.get('CHAINLIT_CFG', 'config.toml')\n"
+            "    logger.info(f'Created default config file at {config_file}')\n"
+            "    logger.warning('Using config %s', config_file)\n"
+        )
+        tp_logger_fstring = (
+            "from flask import request\n"
+            "import logging\n"
+            "logger = logging.getLogger(__name__)\n"
+            "def handle():\n"
+            "    user = request.args.get('user')\n"
+            "    logger.info(f'User login {user}')\n"
+        )
+        self.assertNotIn("CWE-117", _cwes_in_tracker(fp_logger_fstring, "config_log_fp.py"))
+        self.assertIn("CWE-117", _cwes_in_tracker(tp_logger_fstring, "config_log_tp.py"))
+
+    def test_4_cwe400_generic_value_read_suppressed_vs_stream_kept(self):
+        fp_generic_read = (
+            "from typing import Any\n"
+            "class DiskCache:\n"
+            "    def store(self, value: Any, read: bool):\n"
+            "        if read:\n"
+            "            value = value.read()\n"
+            "        return value\n"
+        )
+        tp_stream_param = (
+            "def consume(stream):\n"
+            "    return stream.read()\n"
+        )
+        tp_typed_upload = (
+            "def ingest(value: 'UploadFile'):\n"
+            "    return value.read()\n"
+        )
+        self.assertNotIn("CWE-400", _cwes_in_tracker(fp_generic_read, "generic_read_fp.py"))
+        self.assertIn("CWE-400", _cwes_in_tracker(tp_stream_param, "stream_tp.py"))
+        self.assertIn("CWE-400", _cwes_in_tracker(tp_typed_upload, "upload_tp.py"))
+
+    def test_5_cwe1336_cwe79_constant_jinja_and_scripts_dir_exclusion(self):
+        from cli import EXTRA_NON_PRODUCTION_DIRS, _discovery_prune_set
+
+        fp_constant_jinja = (
+            "import jinja2\n"
+            "def render_error(details):\n"
+            "    tmpl = jinja2.Template('Error: {{ details }}')\n"
+            "    return tmpl.render(details=details)\n"
+        )
+        tp_dynamic_ssti = (
+            "import jinja2\n"
+            "def render_user(user_tpl, ctx):\n"
+            "    return jinja2.Template(user_tpl).render(ctx=ctx)\n"
+        )
+        tp_flask_jinja_html = (
+            "from flask import Flask\n"
+            "import jinja2\n"
+            "app = Flask(__name__)\n"
+            "def render_page(env, ctx):\n"
+            "    return env.get_template('page.html').render(ctx=ctx)\n"
+        )
+        self.assertEqual(set(), _cwes_in_tracker(fp_constant_jinja, "instructor_errors.py") & {"CWE-1336", "CWE-79"})
+        self.assertIn("CWE-1336", _cwes_in_tracker(tp_dynamic_ssti, "ssti_tp.py"))
+        self.assertIn("CWE-79", _cwes_in_tracker(tp_flask_jinja_html, "flask_jinja_tp.py"))
+        self.assertIn("scripts", EXTRA_NON_PRODUCTION_DIRS)
+        self.assertIn("scripts", _discovery_prune_set(skip_non_production=True, skip_vendor=False))
+        self.assertIsNone(_discovery_prune_set(skip_non_production=False, skip_vendor=False))
+
+    def test_6_inline_noqa_suppression_honored_and_style_codes_ignored(self):
+        from suppression_resolver import resolve_line_suppressions
+
+        fp_noqa_s102 = (
+            "def run_plugin(code_or_path, namespace):\n"
+            "    exec(code_or_path, namespace)  # noqa: S102\n"
+        )
+        fp_noqa_bare = (
+            "def run_plugin(code_or_path, namespace):\n"
+            "    exec(code_or_path, namespace)  # noqa\n"
+        )
+        tp_noqa_style_only = (
+            "def run_plugin(code_or_path, namespace):\n"
+            "    exec(code_or_path, namespace)  # noqa: E501\n"
+        )
+        self.assertNotIn("CWE-95", _cwes_in_tracker(fp_noqa_s102, "llm_cli.py"))
+        self.assertNotIn("CWE-95", _cwes_in_tracker(fp_noqa_bare, "llm_cli_bare.py"))
+        self.assertIn("CWE-95", _cwes_in_tracker(tp_noqa_style_only, "llm_cli_style.py"))
+
+        # Verify CLI suppression_resolver also honors `# noqa: S102` and `# noqa: S105`
+        cli_findings = [
+            {"file": "a.py", "line": 2, "cwe": "CWE-95"},
+            {"file": "a.py", "line": 3, "cwe": "CWE-798"},
+            {"file": "a.py", "line": 4, "cwe": "CWE-95"},
+        ]
+        sources = {
+            "a.py": (
+                "def f(x):\n"
+                "    exec(x)  # noqa: S102\n"
+                "    TOKEN = 'secret123456'  # noqa: S105\n"
+                "    exec(x)  # noqa: E501\n"
+            )
+        }
+        resolve_line_suppressions(cli_findings, sources)
+        self.assertTrue(cli_findings[0].get("suppressed"))
+        self.assertTrue(cli_findings[1].get("suppressed"))
+        self.assertFalse(cli_findings[2].get("suppressed"))
+
+
 if __name__ == "__main__":
     unittest.main()
