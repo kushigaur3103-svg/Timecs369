@@ -657,6 +657,17 @@ _AWS_SECRET_CONT_CHARS = frozenset(
 _EXPLICIT_PLACEHOLDER_RE = re.compile(
     r"(?i)(?:^<.*>$|placeholder|change_me|insert_|your_|_here)"
 )
+_NON_CREDENTIAL_VAR_SUFFIX_RE = re.compile(
+    r"(?i)(?:_missing|_error|_errors|_err|_msg|_message|_messages|_help|_label|_labels|"
+    r"_title|_description|_prompt)$"
+)
+_ENGLISH_PROSE_ERROR_WORD_RE = re.compile(
+    r"(?i)\b(?:missing|invalid|required|expired|failed|error|denied|unauthorized|"
+    r"forbidden|unavailable|not found|provided|please|unable|cannot|must|response|"
+    r"request|timeout|empty|mismatch)\b"
+)
+_ENGLISH_WORD_TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z'_-]*[.,:;!?]?$")
+_MIXED_SECRET_WORD_RE = re.compile(r"(?i)[a-z]+\d+[a-z]*|\d+[a-z]+")
 
 
 def scan_text(text: str, filename: str = "<string>") -> List[SecretFinding]:
@@ -969,6 +980,20 @@ def scan_text(text: str, filename: str = "<string>") -> List[SecretFinding]:
                     # when the value is an identifier that could be pasted into `os.environ[...]`.
                     elif (any(_ENV_POINTER_NAME_RE.search(vn) for vn, _ in target_names)
                           and _ENV_VAR_NAME_VALUE_RE.match(val_str)):
+                        is_dummy = True
+                    elif (
+                        " " in val_str.strip()
+                        and not _MIXED_SECRET_WORD_RE.search(val_str)
+                        and not re.search(r"(?i)(?:sk-|sk_live|sk_test|pk_live|pk_test|akia|gh[pousr]_|xox[baprs]-|eyJ|-----begin)", val_str)
+                        and (
+                            (any(_NON_CREDENTIAL_VAR_SUFFIX_RE.search(vn) for vn, _ in target_names) and len(val_str.split()) >= 2)
+                            or (
+                                len(val_str.split()) >= 3
+                                and _ENGLISH_PROSE_ERROR_WORD_RE.search(val_str)
+                                and all(_ENGLISH_WORD_TOKEN_RE.match(w) for w in val_str.split())
+                            )
+                        )
+                    ):
                         is_dummy = True
 
                     if not is_dummy:

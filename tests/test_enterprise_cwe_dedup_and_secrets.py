@@ -452,5 +452,180 @@ class TestHomeAssistantFalsePositiveReductions(unittest.TestCase):
         self.assertNotIn("CWE-79", _cwes_in_tracker(fp_hardware_messaging, "knx_webex_fp.py"))
 
 
+class TestUniversal6FalsePositiveClusters(unittest.TestCase):
+    """Positive detections and 0-FP guards for the 6 universal FP clusters across real-world repos."""
+
+    def test_1_cwe22_webbrowser_open_excluded_but_file_open_preserved(self):
+        fp_webbrowser = (
+            "import webbrowser\n"
+            "from flask import request\n"
+            "def launch():\n"
+            "    url = request.args.get('url')\n"
+            "    webbrowser.open(url)\n"
+            "    webbrowser.open_new(url)\n"
+            "    webbrowser.open_new_tab(url)\n"
+        )
+        tp_file_open = (
+            "from pathlib import Path\n"
+            "from flask import request\n"
+            "def read_user_file():\n"
+            "    p = request.args.get('p')\n"
+            "    with open(p, 'r') as fh:\n"
+            "        return fh.read()\n"
+        )
+        tp_path_open = (
+            "from pathlib import Path\n"
+            "from flask import request\n"
+            "def read_path_file():\n"
+            "    p = request.args.get('p')\n"
+            "    po = Path(p)\n"
+            "    return po.open('r').read()\n"
+        )
+        self.assertNotIn("CWE-22", _cwes_in_tracker(fp_webbrowser, "chainlit_server.py"))
+        self.assertIn("CWE-22", _cwes_in_tracker(tp_file_open, "open_tp.py"))
+        self.assertIn("CWE-22", _cwes_in_tracker(tp_path_open, "path_open_tp.py"))
+
+    def test_2_cwe79_bare_response_requires_web_framework_context(self):
+        fp_non_web_response = (
+            "from dataclasses import dataclass\n"
+            "@dataclass\n"
+            "class Response:\n"
+            "    prompt: object\n"
+            "def ask(user_text):\n"
+            "    return Response(Prompt(f'<b>{user_text}</b>'))\n"
+        )
+        tp_flask_response = (
+            "from flask import Response, request\n"
+            "def endpoint():\n"
+            "    user = request.args.get('u')\n"
+            "    return Response(f'<b>{user}</b>')\n"
+        )
+        self.assertNotIn("CWE-79", _cwes_in_tracker(fp_non_web_response, "llm_models.py"))
+        self.assertIn("CWE-79", _cwes_in_tracker(tp_flask_response, "flask_resp_tp.py"))
+
+    def test_3_cwe798_error_constants_and_prose_suppressed_real_secrets_kept(self):
+        fp_constants = (
+            "ACCESS_TOKEN_MISSING = 'Access token missing in the response'\n"
+            "INVALID_API_KEY_ERR = 'Invalid API key provided'\n"
+            "AUTH_HELP = 'Provide your bearer token in header'\n"
+            "ERR_TXT = 'Invalid token provided by upstream server'\n"
+        )
+        tp_secret_direct = "PASSWORD = 'hunter2secret'\n"
+        tp_secret_phrase = "PASSWORD_MESSAGE = 'the password is hunter2secret'\n"
+
+        self.assertNotIn("CWE-798", _cwes_in_tracker(fp_constants, "err_const_fp.py"))
+        self.assertEqual([], scan_text(fp_constants, "err_const_fp.py"))
+        self.assertIn("CWE-798", _cwes_in_tracker(tp_secret_direct, "sec_tp1.py"))
+        self.assertTrue(len(scan_text(tp_secret_direct, "sec_tp1.py")) >= 1)
+        self.assertIn("CWE-798", _cwes_in_tracker(tp_secret_phrase, "sec_tp2.py"))
+        self.assertTrue(len(scan_text(tp_secret_phrase, "sec_tp2.py")) >= 1)
+
+    def test_4_cwe89_sqlalchemy_text_bound_parameters_safe_vs_concat_vuln(self):
+        fp_bound = (
+            "from sqlalchemy import text\n"
+            "def run_query(session, query, parameters):\n"
+            "    parameterized_query = text(query)\n"
+            "    return session.execute(parameterized_query, parameters)\n"
+        )
+        fp_bound_kw = (
+            "from sqlalchemy import text\n"
+            "def run_query_kw(session, query, parameters):\n"
+            "    return session.execute(text(query), params=parameters)\n"
+        )
+        tp_fstring_text = (
+            "from sqlalchemy import text\n"
+            "def run_vuln(session, uid, parameters):\n"
+            "    return session.execute(text(f'SELECT * FROM t WHERE id={uid}'), parameters)\n"
+        )
+        tp_unbound_text = (
+            "from sqlalchemy import text\n"
+            "def run_unbound(session, query):\n"
+            "    return session.execute(text(query))\n"
+        )
+        self.assertNotIn("CWE-89", _cwes_in_tracker(fp_bound, "sql_bound_fp.py"))
+        self.assertNotIn("CWE-89", _cwes_in_tracker(fp_bound_kw, "sql_bound_kw_fp.py"))
+        self.assertIn("CWE-89", _cwes_in_tracker(tp_fstring_text, "sql_fstring_tp.py"))
+        self.assertIn("CWE-89", _cwes_in_tracker(tp_unbound_text, "sql_unbound_tp.py"))
+
+    def test_5_cwe22_fixed_filename_path_and_listdir_safe_vs_http_tainted(self):
+        fp_fixed_and_listdir = (
+            "import os\n"
+            "from pathlib import Path\n"
+            "def load_aliases(user_dir):\n"
+            "    path = user_dir() / 'aliases.json'\n"
+            "    return path.read_text()\n"
+            "def load_plugins(config_dir):\n"
+            "    for file in os.listdir(config_dir):\n"
+            "        with open(os.path.join(config_dir, file)) as fh:\n"
+            "            fh.read()\n"
+        )
+        tp_tainted_path = (
+            "import os\n"
+            "from flask import request\n"
+            "def download(user_dir):\n"
+            "    path = user_dir() / request.args.get('f')\n"
+            "    return path.read_text()\n"
+        )
+        tp_tainted_open = (
+            "import os\n"
+            "from flask import request\n"
+            "def read_upload(UPLOAD_DIR):\n"
+            "    return open(os.path.join(UPLOAD_DIR, request.args.get('f'))).read()\n"
+        )
+        self.assertNotIn("CWE-22", _cwes_in_tracker(fp_fixed_and_listdir, "llm_cli_fp.py"))
+        self.assertIn("CWE-22", _cwes_in_tracker(tp_tainted_path, "path_tp.py"))
+        self.assertIn("CWE-22", _cwes_in_tracker(tp_tainted_open, "open_join_tp.py"))
+
+    def test_6_cwe117_clean_default_and_cwe400_cache_wrapper_vs_network_stream(self):
+        from cli import _apply_clean_default, _findings_for
+
+        fp_cache_read = (
+            "def get_cached(raw_cache, key):\n"
+            "    value = raw_cache.get(key)\n"
+            "    if value is not None:\n"
+            "        return value.read()\n"
+        )
+        tp_http_stream_read = (
+            "from flask import request\n"
+            "def read_body():\n"
+            "    return request.stream.read()\n"
+        )
+        tp_sock_read = (
+            "import socket\n"
+            "def read_sock(sock):\n"
+            "    fh = sock.makefile('r')\n"
+            "    return fh.read()\n"
+        )
+        self.assertNotIn("CWE-400", _cwes_in_tracker(fp_cache_read, "cache_disk_fp.py"))
+        self.assertIn("CWE-400", _cwes_in_tracker(tp_http_stream_read, "http_stream_tp.py"))
+        self.assertIn("CWE-400", _cwes_in_tracker(tp_sock_read, "sock_read_tp.py"))
+
+        fp_internal_log = (
+            "def update_state(logger, val):\n"
+            "    logger.logger.info('state %s', val)\n"
+        )
+        tp_http_log = (
+            "from flask import request\n"
+            "def login_view(logger):\n"
+            "    u = request.args.get('u')\n"
+            "    logger.logger.info('u=%s', u)\n"
+        )
+        fp_tracker = TaintTracker(files={"internal_log.py": fp_internal_log})
+        _, _, fp_edges = fp_tracker.analyze()
+        fp_findings = _findings_for(fp_tracker, fp_edges)
+        kept_fp, _ = _apply_clean_default(
+            [f for f in fp_findings if f.get("cwe") == "CWE-117"],
+        )
+        self.assertEqual([], kept_fp)
+
+        tp_tracker = TaintTracker(files={"http_log.py": tp_http_log})
+        _, _, tp_edges = tp_tracker.analyze()
+        tp_findings = _findings_for(tp_tracker, tp_edges)
+        kept_tp, _ = _apply_clean_default(
+            [f for f in tp_findings if f.get("cwe") == "CWE-117"],
+        )
+        self.assertTrue(len(kept_tp) >= 1)
+
+
 if __name__ == "__main__":
     unittest.main()

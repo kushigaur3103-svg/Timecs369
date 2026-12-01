@@ -2421,8 +2421,9 @@ CWE798_HEADER_VALUE_RE = re.compile(r"(?i)^x-[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
 # A constant whose own name declares it is a message, a URL, a hint or a payload. The value still has
 # to read like prose, a URL or a document, so this can never silence a pasted-in token.
 CWE798_NON_CREDENTIAL_NAME_RE = re.compile(
-    r"(?i)(?:message|messages|error|errors|url|urls|hint|hints|rejection|values|template|label|"
-    r"labels|description|prompt|doc|docs|reason|title|"
+    r"(?i)(?:message|messages|msg|missing|error|errors|err|url|urls|hint|hints|help|"
+    r"rejection|values|template|label|labels|description|prompt|doc|docs|reason|title|"
+    r"status|warning|notice|"
     r"env_name|env_var|environment_variable|variable_name|key_name|var_name)$")
 # A value that is *only* a pointer to where the real secret lives. `secret_scanner.py` already
 # honours this shape for text scans and the arena proved the same SDK convention reaches the AST
@@ -15357,23 +15358,105 @@ class TaintTracker:
                     break
         return False
 
+    _C400_CACHE_OR_DISK_HINTS = frozenset({
+        "cache", "disk", "diskcache", "shelve", "dbm", "lru", "kv", "snapshot",
+    })
+    _C400_HTTP_SOCKET_UPLOAD_TOKENS = frozenset({
+        "request", "req", "stream", "socket", "sock", "makefile", "upload",
+        "uploaded", "body", "raw_request", "wsgi", "urllib", "requests",
+        "httpx", "aiohttp", "websocket", "ws", "http", "network", "client",
+    })
+
+    def _c400_receiver_is_cache_wrapper(self, receiver: ast.AST, scope_id: str,
+                                        lineno: int, mod_name: str = "") -> bool:
+        """True when `.read()` is on a local cache/disk wrapper without HTTP/socket/upload stream."""
+        def _tokens(text: str) -> set[str]:
+            return {t for t in re.split(r"[^0-9a-zA-Z]+", text.lower()) if t}
+
+        def _expr_has_stream_ctx(expr: ast.AST) -> bool:
+            for sub in ast.walk(expr):
+                if isinstance(sub, ast.Name):
+                    if _tokens(sub.id) & self._C400_HTTP_SOCKET_UPLOAD_TOKENS:
+                        return True
+                elif isinstance(sub, ast.Attribute):
+                    if _tokens(sub.attr) & self._C400_HTTP_SOCKET_UPLOAD_TOKENS:
+                        return True
+                elif isinstance(sub, ast.Call):
+                    cn = (dotted_name(sub.func) or "").lower()
+                    if _tokens(cn) & {"socket", "makefile", "urlopen", "request", "requests", "httpx", "aiohttp"}:
+                        return True
+            return False
+
+        def _expr_has_cache_ctx(expr: ast.AST) -> bool:
+            for sub in ast.walk(expr):
+                if isinstance(sub, ast.Name) and (_tokens(sub.id) & self._C400_CACHE_OR_DISK_HINTS):
+                    return True
+                elif isinstance(sub, ast.Attribute) and (_tokens(sub.attr) & self._C400_CACHE_OR_DISK_HINTS):
+                    return True
+                elif isinstance(sub, ast.Call):
+                    cn = (dotted_name(sub.func) or "").lower()
+                    if _tokens(cn) & self._C400_CACHE_OR_DISK_HINTS:
+                        return True
+            return False
+
+        if _expr_has_stream_ctx(receiver):
+            return False
+        if _expr_has_cache_ctx(receiver):
+            return True
+        if isinstance(receiver, ast.Name) and scope_id:
+            curr = scope_id
+            walked = set()
+            while curr and curr not in walked:
+                walked.add(curr)
+                for r in self.assignments_by_scope.get((curr, receiver.id), []):
+                    if getattr(r, "lineno", 0) <= lineno and getattr(r, "value_node", None) is not None:
+                        if _expr_has_stream_ctx(r.value_node):
+                            return False
+                        if _expr_has_cache_ctx(r.value_node):
+                            return True
+                if "." in curr:
+                    curr = curr.rsplit(".", 1)[0]
+                elif ":function" in curr:
+                    curr = f"{scope_module(curr)}:global"
+                else:
+                    break
+        if mod_name:
+            fpath = self.file_paths.get(mod_name, "").replace("\\", "/").lower()
+            if any(h in fpath for h in ("/cache/", "_disk.py", "disk_cache")):
+                return not self._module_has_web_framework_import(mod_name)
+        return False
+
     def _is_untrusted_stream(self, receiver: ast.AST, scope_id: str, lineno: int, recv_taint: Optional[TaintValue] = None) -> bool:
+        mod_name = scope_module(scope_id) if scope_id else ""
+        if not (recv_taint and recv_taint.state == TaintState.TAINTED):
+            if self._c400_receiver_is_cache_wrapper(receiver, scope_id, lineno, mod_name):
+                return False
+
         # 1. Receiver is tracked as tainted
         if recv_taint and recv_taint.state == TaintState.TAINTED:
             return True
 
+        def _name_matches_stream(ident: str) -> bool:
+            low = ident.lower()
+            toks = [t for t in low.split("_") if t]
+            if any(t in self._C400_CACHE_OR_DISK_HINTS for t in toks):
+                return False
+            return any(
+                (kw in toks) if kw in ("raw", "files", "conn", "client") else (kw in low)
+                for kw in NETWORK_INPUT_KEYWORDS
+            )
+
         # 2. Check names in receiver AST
         for sub in ast.walk(receiver):
-            if isinstance(sub, ast.Name) and any(kw in sub.id.lower() for kw in NETWORK_INPUT_KEYWORDS):
+            if isinstance(sub, ast.Name) and _name_matches_stream(sub.id):
                 return True
-            if isinstance(sub, ast.Attribute) and any(kw in sub.attr.lower() for kw in NETWORK_INPUT_KEYWORDS):
+            if isinstance(sub, ast.Attribute) and _name_matches_stream(sub.attr):
                 return True
 
         # 3. Check taint path or trace
         if recv_taint and hasattr(recv_taint, "path"):
             for p in recv_taint.path:
-                p_lower = p.lower()
-                if any(kw in p_lower for kw in NETWORK_INPUT_KEYWORDS):
+                if _name_matches_stream(p):
                     return True
 
         # 4. Check if receiver is a variable assigned from network / request input
@@ -15386,13 +15469,13 @@ class TaintTracker:
                 for r in recs:
                     if r.lineno <= lineno:
                         for sub in ast.walk(r.value_node):
-                            if isinstance(sub, ast.Name) and any(kw in sub.id.lower() for kw in NETWORK_INPUT_KEYWORDS):
+                            if isinstance(sub, ast.Name) and _name_matches_stream(sub.id):
                                 return True
-                            if isinstance(sub, ast.Attribute) and any(kw in sub.attr.lower() for kw in NETWORK_INPUT_KEYWORDS):
+                            if isinstance(sub, ast.Attribute) and _name_matches_stream(sub.attr):
                                 return True
                             if isinstance(sub, ast.Call):
                                 call_name = (dotted_name(sub.func) or "").lower()
-                                if any(kw in call_name for kw in NETWORK_INPUT_KEYWORDS):
+                                if _name_matches_stream(call_name.replace(".", "_")):
                                     return True
                 if "." in curr:
                     curr = curr.rsplit(".", 1)[0]
@@ -15599,6 +15682,90 @@ class TaintTracker:
                 return False
             return all(self._is_self_described(p, scope_id, lineno, depth + 1) for p in parts)
         return False
+
+    def _c22_expr_has_external_taint(self, expr: ast.AST, scope_id: str = "", lineno: int = 0,
+                                     depth: int = 0, visited: Optional[set] = None) -> bool:
+        """True when *expr* reads request/sys.argv/input/os.environ or an HTTP endpoint parameter."""
+        if expr is None or depth > 6:
+            return False
+        if visited is None:
+            visited = set()
+        for sub in ast.walk(expr):
+            if isinstance(sub, ast.Call):
+                cname = dotted_name(sub.func) or ""
+                leaf = cname.rsplit(".", 1)[-1]
+                if leaf in ("input", "raw_input", "getenv"):
+                    return True
+                if any(cname.startswith(prefix) for prefix in self._EXTERNAL_VALUE_PATHS):
+                    return True
+            elif isinstance(sub, ast.Attribute):
+                d = dotted_name(sub) or ""
+                if any(d == p or d.startswith(p + ".") for p in self._EXTERNAL_VALUE_PATHS):
+                    return True
+            elif isinstance(sub, ast.Name):
+                if sub.id in ("request", "flask_request", "web_request", "argv"):
+                    return True
+                if scope_id and sub.id not in visited:
+                    records = _assignment_records(self.assignments_by_scope, sub.id, scope_id, lineno)
+                    for r in records:
+                        if self._c22_expr_has_external_taint(
+                                r.value_node, r.scope_id, r.lineno, depth + 1, visited | {sub.id}):
+                            return True
+        if scope_id:
+            func = self.functions.get(scope_id)
+            if func is not None and (self._c209_route_decorated(func) or self._c117_request_read(func)):
+                pnames = {a.arg for a in list(func.args.args) + list(func.args.posonlyargs)
+                          + list(func.args.kwonlyargs) if a.arg not in ("self", "cls")}
+                for sub in ast.walk(expr):
+                    if isinstance(sub, ast.Name) and sub.id in pnames:
+                        return True
+        return False
+
+    def _c22_is_fixed_filename_or_listdir_path(self, expr: ast.AST, scope_id: str = "",
+                                               lineno: int = 0, mod_name: str = "") -> bool:
+        """True for `base / "aliases.json"` or `os.path.join(d, listdir_item)` with no external taint."""
+        if expr is None:
+            return False
+        if not mod_name and scope_id:
+            mod_name = scope_module(scope_id)
+        resolved = expr
+        seen_names: set[str] = set()
+        while isinstance(resolved, ast.Name) and resolved.id not in seen_names:
+            seen_names.add(resolved.id)
+            if mod_name and resolved.id in self._dir_listing_names(mod_name):
+                return not self._c22_expr_has_external_taint(expr, scope_id, lineno)
+            records = _assignment_records(self.assignments_by_scope, resolved.id, scope_id, lineno)
+            if len(records) != 1:
+                break
+            resolved = records[0].value_node
+
+        def _is_safe_literal_filename(node_arg: ast.AST) -> bool:
+            return (isinstance(node_arg, ast.Constant) and isinstance(node_arg.value, str)
+                    and ".." not in node_arg.value and not node_arg.value.startswith(("/", "\\")))
+
+        def _is_listdir_item(node_arg: ast.AST) -> bool:
+            return bool(mod_name and isinstance(node_arg, ast.Name)
+                        and node_arg.id in self._dir_listing_names(mod_name))
+
+        is_fixed_or_listdir = False
+        if isinstance(resolved, ast.BinOp) and isinstance(resolved.op, ast.Div):
+            if _is_safe_literal_filename(resolved.right) or _is_listdir_item(resolved.right):
+                is_fixed_or_listdir = True
+        elif isinstance(resolved, ast.Call) and isinstance(resolved.func, ast.Attribute):
+            attr = resolved.func.attr
+            recv_text = dotted_name(resolved.func.value) or ""
+            if attr in ("with_name", "with_suffix") and resolved.args and _is_safe_literal_filename(resolved.args[0]):
+                is_fixed_or_listdir = True
+            elif attr == "joinpath" and resolved.args and all(
+                    _is_safe_literal_filename(a) or _is_listdir_item(a) for a in resolved.args):
+                is_fixed_or_listdir = True
+            elif attr == "join" and recv_text in ("os.path", "posixpath", "ntpath") and len(resolved.args) >= 2:
+                if all(_is_safe_literal_filename(a) or _is_listdir_item(a) for a in resolved.args[1:]):
+                    is_fixed_or_listdir = True
+
+        if not is_fixed_or_listdir:
+            return False
+        return not self._c22_expr_has_external_taint(resolved, scope_id, lineno)
 
     def _c22_anchor_literal_ok(self, expr, allow_literal: bool) -> bool:
         """A literal segment of an anchored path, rejected if it escapes the directory."""
@@ -17344,6 +17511,13 @@ class TaintTracker:
                 return False
             return not self._t24_raw_argument_is_sql(node)
         if cwe == "CWE-22":
+            if leaf in ("open", "open_new", "open_new_tab") and isinstance(func, ast.Attribute):
+                recv_written = (dotted_name(func.value) or "").lower()
+                canon = (self.resolve_canonical_name(func, scope_id) or "").lower() if scope_id else ""
+                if (recv_written == "webbrowser"
+                        or recv_written.startswith("webbrowser.")
+                        or canon.startswith("webbrowser.")):
+                    return True
             # An attribute receiver keeps its finding: Big-8 blesses
             # `test_tokenization_common.TokenizersExtractor.extract`, which is no archive handle.
             # Only a bare name with no zipfile/tarfile import behind it is proven foreign.
@@ -18081,6 +18255,47 @@ class TaintTracker:
                     return True
         return any(text_has_markup_shape(text)
                    for text in self._literal_strings_of_payload(call, scope_id, lineno))
+
+    _CWE79_WEB_FRAMEWORK_MODULES = frozenset({
+        "flask", "django", "fastapi", "starlette", "aiohttp", "tornado",
+        "bottle", "sanic", "quart", "litestar", "pyramid", "werkzeug",
+        "webob", "falcon", "rest_framework",
+    })
+
+    def _module_has_web_framework_import(self, mod_name: str) -> bool:
+        """True when *mod_name* imports any recognized Python web framework."""
+        tree = self.modules.get(mod_name)
+        if tree is None:
+            return False
+        cached = tree.__dict__.get("_c79_has_web_fw_import")
+        if cached is not None:
+            return cached
+        found = False
+        for node in self._module_nodes(tree):
+            if isinstance(node, ast.Import):
+                if any((alias.name or "").split(".")[0].lower() in self._CWE79_WEB_FRAMEWORK_MODULES
+                       for alias in node.names):
+                    found = True
+                    break
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                if node.module.split(".")[0].lower() in self._CWE79_WEB_FRAMEWORK_MODULES:
+                    found = True
+                    break
+        tree.__dict__["_c79_has_web_fw_import"] = found
+        return found
+
+    def _cwe79_bare_response_without_web_framework(self, call: ast.Call, mod_name: str,
+                                                   canon_name: Optional[str]) -> bool:
+        """True when `Response(...)` is called in a module that imports no web framework."""
+        raw = dotted_name(call.func) or ""
+        if not raw or raw.rsplit(".", 1)[-1] != "Response":
+            return False
+        path = self._import_path_for_expr(call.func, mod_name) or canon_name or ""
+        if path and path.split(".", 1)[0].lower() in self._CWE79_WEB_FRAMEWORK_MODULES:
+            return False
+        if "." in raw and raw.split(".", 1)[0].lower() in self._CWE79_WEB_FRAMEWORK_MODULES:
+            return False
+        return not self._module_has_web_framework_import(mod_name)
 
     def _cwe79_sink_is_drf_json_envelope(self, call: ast.Call, mod_name: str,
                                          canon_name: Optional[str], scope_id: str,
@@ -18872,10 +19087,13 @@ class TaintTracker:
             # never enters `self.sinks` and the graph cascade, the edge builder and the emission
             # stage all stop paying for it.
             return sink
-        if sink.metadata.get("cwe") == "CWE-79" and self._cwe79_sink_is_drf_json_envelope(
-                node, self._scope_module(scope_id), canon_name, scope_id, loc.line_start):
-            # Same prune, same reason: DRF serialises this body with the negotiated renderer, so the
-            # name matched a sink table without the call ever producing a document.
+        if sink.metadata.get("cwe") == "CWE-79" and (
+                self._cwe79_sink_is_drf_json_envelope(
+                    node, self._scope_module(scope_id), canon_name, scope_id, loc.line_start)
+                or self._cwe79_bare_response_without_web_framework(
+                    node, self._scope_module(scope_id), canon_name)):
+            # Same prune, same reason: DRF serialises this body with the negotiated renderer,
+            # or a non-web module defines/calls its own domain `Response(...)` dataclass.
             return sink
         if sink.metadata.get("cwe") == "CWE-95" and self._js_code_exec_name_is_an_imported_python_symbol(
                 node, self._scope_module(scope_id)):
@@ -22619,29 +22837,42 @@ class TaintTracker:
             return True
         return cls._c798_value_is_header_name(value, name_tokens)
 
+    _C798_MIXED_SECRET_WORD_RE = re.compile(r"(?i)[a-z]+\d+[a-z]*|\d+[a-z]+")
+    _C798_ENGLISH_ERROR_WORD_RE = re.compile(
+        r"(?i)\b(?:missing|invalid|required|expired|failed|error|denied|unauthorized|"
+        r"forbidden|unavailable|not found|provided|please|unable|cannot|must|response|"
+        r"request|timeout|empty|mismatch)\b"
+    )
+    _C798_ENGLISH_WORD_TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z'_-]*[.,:;!?]?$")
+
     @classmethod
     def _c798_value_is_non_credential_constant(cls, value: str, target_name: str) -> bool:
-        """True when the constant's own name says it is a message, URL, hint or payload.
+        """True when the constant's own name says it is a message/error/label/title/missing notice,
+        or when the value is clearly a human-readable English error/status phrase with spaces.
 
-        The name has to carry the role suffix *and* the value has to read like prose, a URL or a
-        document - a three-word string in `INVALID_USER_PASSWORD_MESSAGE` is a banner, the same three
-        words in `API_KEY` would not reach here at all. `_c798_fingerprinted` vetoes the pass phrase
-        that happens to have spaces in it.
+        `_c798_fingerprinted` and `_C798_MIXED_SECRET_WORD_RE` veto passphrases containing secret
+        prefixes or mixed-alphanumeric tokens such as `hunter2secret`.
         """
-        if not CWE798_NON_CREDENTIAL_NAME_RE.search(target_name):
-            return False
         if cls._c798_fingerprinted(value):
             return False
         stripped = value.strip()
-        if stripped[:1] in ("{", "[", "<"):
+        words = stripped.split()
+        is_non_cred_name = bool(CWE798_NON_CREDENTIAL_NAME_RE.search(target_name))
+        if is_non_cred_name:
+            if stripped[:1] in ("{", "[", "<"):
+                return True
+            if stripped.lower().startswith(("http://", "https://")):
+                return True
+            if (" " in stripped and len(words) >= 2
+                    and not cls._C798_MIXED_SECRET_WORD_RE.search(stripped)
+                    and "=" not in stripped):
+                return True
+        if (" " in stripped and len(words) >= 3
+                and not cls._C798_MIXED_SECRET_WORD_RE.search(stripped)
+                and cls._C798_ENGLISH_ERROR_WORD_RE.search(stripped)
+                and all(cls._C798_ENGLISH_WORD_TOKEN_RE.match(w) for w in words)):
             return True
-        if stripped.lower().startswith(("http://", "https://")):
-            return True
-        # Three words *and* sentence punctuation: a banner reads like prose end to end, so
-        # `PASSWORD_MESSAGE = "the password is hunter2secret"` - three words, no full stop - stays
-        # reported instead of being excused by its own name.
-        return (" " in stripped and len(stripped.split()) >= 3
-                and any(mark in stripped for mark in (".", ",", ";", "!")))
+        return False
 
     @classmethod
     def _c798_value_is_storage_key(cls, value: str, target_name: str,
@@ -24644,11 +24875,16 @@ class TaintTracker:
         for node in self._module_calls(tree):
             if not isinstance(node, ast.Call):
                 continue
-            if (dotted_name(node.func) or "") not in FILE_OPEN_FUNCS:
+            dname = dotted_name(node.func) or ""
+            if dname not in FILE_OPEN_FUNCS or dname.startswith("webbrowser."):
                 continue
             if not node.args:
                 continue
             arg = node.args[0]
+            if self._c22_is_fixed_filename_or_listdir_path(
+                    arg, self._node_enclosing_scope(node, f"{mod_name}:global" if mod_name else ""),
+                    node.lineno, mod_name):
+                continue
             # A literal path is chosen by the program, not by a request.
             if isinstance(arg, ast.Constant):
                 continue
@@ -35524,12 +35760,14 @@ class TaintTracker:
 
         _WEB_HTML_FRAMEWORK_PREFIXES = (
             "flask", "django", "fastapi", "starlette", "aiohttp", "tornado",
-            "bottle", "werkzeug", "jinja2", "markupsafe", "mako", "chameleon",
+            "bottle", "sanic", "quart", "litestar", "pyramid", "webob",
+            "falcon", "rest_framework", "werkzeug", "jinja2", "markupsafe",
+            "mako", "chameleon",
         )
         _WEB_HTML_RESPONSE_SEGS = frozenset({
             "httpresponse", "httpresponsebadrequest", "httpresponseservererror",
             "httpresponseforbidden", "httpresponsenotfound", "htmlresponse",
-            "make_response", "response", "render", "render_to_response",
+            "make_response", "render", "render_to_response",
             "render_template", "render_template_string", "markup", "mark_safe",
             "safestring", "format_html", "templateresponse",
         })
@@ -35582,6 +35820,8 @@ class TaintTracker:
                                           scope_id: str, lineno: int, tree_obj) -> bool:
             cseg = _seg(call_node.func).lower()
             if cseg == "response":
+                if not _mod_has_web_html_context(tree_obj):
+                    return False
                 ct_kw = next(
                     (kw.value for kw in call_node.keywords if kw.arg in ("content_type", "mimetype")),
                     None,
@@ -35717,9 +35957,15 @@ class TaintTracker:
                 call_name = dotted_name(node.func) or ""
                 call_seg = call_name.rsplit(".", 1)[-1] if call_name else ""
                 if call_seg.startswith("HttpResponse") or call_seg in {"make_response", "Response"}:
+                    if (
+                        call_seg == "Response"
+                        and isinstance(node.func, ast.Name)
+                        and not _mod_has_web_html_context(tree)
+                    ):
+                        pass
                     # A DRF `Response({"q": tainted})` container is the JSON API body itself: the dict
                     # is what the renderer serialises, so there is no container markup to escape.
-                    if not (call_seg == "Response" and self._cwe79_sink_is_drf_json_envelope(
+                    elif not (call_seg == "Response" and self._cwe79_sink_is_drf_json_envelope(
                             node, mod_name, None, scope_id, lineno)):
                         body = node.args[0] if node.args else next(
                             (kw.value for kw in node.keywords if kw.arg in {"content", "response", "body", "data"}), None)
@@ -36142,6 +36388,13 @@ class TaintTracker:
 
                 if not is_path_sink:
                     continue
+                if callee_seg in {"open", "open_new", "open_new_tab"} and (
+                        _recv_text(node.func.value) == "webbrowser"
+                        or _recv_text(node.func.value).startswith("webbrowser.")
+                        or callee_name.startswith("webbrowser.")
+                        or (self.resolve_canonical_name(node.func, scope_id) or "").startswith("webbrowser.")
+                ):
+                    continue
 
                 # Get the path argument (first positional arg for most sinks)
                 path_arg = node.args[0] if node.args else None
@@ -36166,6 +36419,8 @@ class TaintTracker:
                 # or from an `os.listdir()` entry has no attacker-controlled component, so
                 # traversal cannot be reached through it however the sink is spelled.
                 if self._is_self_described(path_arg, scope_id, lineno):
+                    continue
+                if self._c22_is_fixed_filename_or_listdir_path(path_arg, scope_id, lineno, mod_name):
                     continue
 
                 # An uploaded file handle is a stream in memory, not a filesystem path:
@@ -37025,6 +37280,63 @@ class TaintTracker:
                 scope_id=scope_id,
             ))
 
+        def _is_string_built_in_scope(expr: ast.AST, sc: str, lno: int, seen_vars=None) -> bool:
+            if expr is None:
+                return False
+            if seen_vars is None:
+                seen_vars = set()
+            if isinstance(expr, ast.JoinedStr) and any(isinstance(v, ast.FormattedValue) for v in expr.values):
+                return True
+            if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Mod)):
+                return True
+            if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and expr.func.attr == "format":
+                return True
+            if isinstance(expr, ast.Name):
+                k = (sc, expr.id)
+                if k in seen_vars:
+                    return False
+                rec = _assigned_value(expr.id, sc, lno)
+                if rec is not None and rec.value_node is not None:
+                    return _is_string_built_in_scope(rec.value_node, rec.scope_id, rec.lineno, seen_vars | {k})
+            return False
+
+        def _text_var_bound_to_parameterized_execute(text_node: ast.Call, query_expr: ast.AST,
+                                                     sc: str, mod: str, lno: int) -> bool:
+            if _is_string_built_in_scope(query_expr, sc, lno):
+                return False
+            parent = getattr(text_node, "parent", None)
+            if isinstance(parent, ast.Call) and isinstance(parent.func, ast.Attribute) \
+                    and parent.func.attr in {"execute", "executemany"}:
+                has_binds = len(parent.args) >= 2 or any(
+                    kw.arg in {"params", "parameters", "binds", "values"} for kw in parent.keywords
+                )
+                return has_binds
+            if not isinstance(parent, (ast.Assign, ast.AnnAssign)):
+                return False
+            targets = parent.targets if isinstance(parent, ast.Assign) else [parent.target]
+            lhs_names = {t.id for t in targets if isinstance(t, ast.Name)}
+            if not lhs_names:
+                return False
+            container = self.functions.get(sc) or self.modules.get(mod)
+            if container is None:
+                return False
+            found_bound = False
+            for sub in ast.walk(container):
+                if not isinstance(sub, ast.Call) or not isinstance(sub.func, ast.Attribute):
+                    continue
+                if sub.func.attr not in {"execute", "executemany"}:
+                    continue
+                exec_q = _query_argument(sub)
+                if not isinstance(exec_q, ast.Name) or exec_q.id not in lhs_names:
+                    continue
+                has_binds = len(sub.args) >= 2 or any(
+                    kw.arg in {"params", "parameters", "binds", "values"} for kw in sub.keywords
+                )
+                if not has_binds:
+                    return False
+                found_bound = True
+            return found_bound
+
         for mod_name, tree in self.modules.items():
             seen.clear()
             # The single loop below skips anything that is not `ast.Call` at its head, so this list
@@ -37052,7 +37364,8 @@ class TaintTracker:
                 node_lineno = getattr(node, "lineno", 1)
                 if query is not None and _is_query_dynamic(query, scope_id, node_lineno, mod_name=mod_name):
                     if is_wrapper and self._c89_is_sqlalchemy_text(node.func) \
-                            and self._c89_is_safe_internal_ddl_or_metadata(query, tree, node_lineno):
+                            and (self._c89_is_safe_internal_ddl_or_metadata(query, tree, node_lineno)
+                                 or _text_var_bound_to_parameterized_execute(node, query, scope_id, mod_name, node_lineno)):
                         continue
                     # Apply safe builder guard
                     if not _uses_safe_builder_p6(query, scope_id, node_lineno):
@@ -40347,6 +40660,8 @@ class TaintTracker:
                     record.node, target_expr, record.scope_id, record.lineno)
                 or self._c22_is_test_suite_or_cached_path(
                     target_expr, record.scope_id, record.lineno, sink.location.file, node=record.node)
+                or self._c22_is_fixed_filename_or_listdir_path(
+                    target_expr, record.scope_id, record.lineno, scope_module(record.scope_id))
             ):
                 if sink in self.sinks:
                     self.sinks.remove(sink)
@@ -40448,7 +40763,10 @@ class TaintTracker:
                         and isinstance(record.node.func, ast.Attribute)
                         and record.node.func.attr == "debug"
                     )
-                    if is_debug_c117:
+                    if is_debug_c117 or (
+                        is_cwe117
+                        and (not taint.source_id or taint.source_id == "UNKNOWN" or taint.confidence < 1.0)
+                    ):
                         kind, conf = "POTENTIAL_DATA_FLOW", 0.35
                     else:
                         kind = "CONFIRMED_DATA_FLOW" if taint.confidence >= 1.0 else "POTENTIAL_DATA_FLOW"
