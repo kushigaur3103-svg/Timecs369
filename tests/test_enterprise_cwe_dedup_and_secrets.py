@@ -1548,5 +1548,201 @@ class TestRound314AuditFPReductions(unittest.TestCase):
         self.assertTrue(len(sec) >= 1)
 
 
+class TestRound4Final13FPReductions(unittest.TestCase):
+    """Verify the final 13 surgical FP root-cause fixes alongside strict 0-FN guards."""
+
+    def test_01_cwe532_metadata_attrs_across_emitters_vs_real_tokens(self):
+        fp_scopes = (
+            "import logging\n"
+            "logger = logging.getLogger(__name__)\n"
+            "def check(provider, scopes):\n"
+            "    credentials = get_creds(id_token='tok', access_token='acc')\n"
+            "    logger.warning(f'Granted scopes {credentials.scopes} for provider {provider} do not include {scopes}')\n"
+            "    logger.info('Meta: %s %s', credentials['scopes'], credentials.get('scope'))\n"
+        )
+        tp_creds = (
+            "import logging\n"
+            "log = logging.getLogger(__name__)\n"
+            "logger = log\n"
+            "def f(request_token, credentials):\n"
+            "    log.debug(f'Fetch request token: {request_token!r}')\n"
+            "    logger.info(f'{credentials.access_token}')\n"
+            "    logger.info(f'{credentials.secret} {credentials.refresh_token}')\n"
+            "    logger.info('%s', credentials)\n"
+        )
+        self.assertNotIn("CWE-532", _cwes_in_tracker(fp_scopes, "integrations.py"))
+        self.assertIn("CWE-532", _cwes_in_tracker(tp_creds, "auth_leak.py"))
+
+    def test_02_cwe79_mark_safe_escaped_as_ul_and_non_web_html_vs_xss(self):
+        fp_mark_safe = (
+            "from django.utils.safestring import mark_safe, SafeString\n"
+            "from django.utils.html import format_html\n"
+            "class Helper:\n"
+            "    def errors(self):\n"
+            "        return mark_safe('\\n'.join(self.form[f].errors.as_ul() for f in self.fields))\n"
+            "    def ok_safe(self, val):\n"
+            "        return SafeString(format_html('<span>{}</span>', val))\n"
+        )
+        fp_non_web_html = (
+            "def wrap_queued_call(profiling):\n"
+            "    profiling_html = f\"<p class='profile'> [ <a href='{profiling.webpath()}' download>Profile</a> ] </p>\"\n"
+            "    return profiling_html\n"
+        )
+        tp_mark_safe = (
+            "from django.utils.safestring import mark_safe\n"
+            "def view(user_input, raw_user_items):\n"
+            "    a = mark_safe(user_input)\n"
+            "    b = mark_safe('\\n'.join(raw_user_items))\n"
+            "    return a + b\n"
+        )
+        tp_web_fstr = (
+            "from flask import Flask\n"
+            "def view(user_input):\n"
+            "    return f'<div>{user_input}</div>'\n"
+        )
+        self.assertNotIn("CWE-79", _cwes_in_tracker(fp_mark_safe, "django/contrib/admin/helpers.py"))
+        self.assertNotIn("CWE-79", _cwes_in_tracker(fp_non_web_html, "modules/call_queue.py"))
+        self.assertIn("CWE-79", _cwes_in_tracker(tp_mark_safe, "bad_marksafe.py"))
+        self.assertIn("CWE-79", _cwes_in_tracker(tp_web_fstr, "bad_web_fstr.py"))
+
+    def test_03_cwe117_scrapy_cli_opts_vs_impersonation_header(self):
+        fp_scrapy = (
+            "import logging\n"
+            "from scrapy.http import Request\n"
+            "logger = logging.getLogger(__name__)\n"
+            "class Command:\n"
+            "    def run(self, args, opts):\n"
+            "        logger.error('Unable to find spider: %(spider)s', {'spider': opts.spider})\n"
+            "        logger.error('Spider: %s', opts.spider)\n"
+        )
+        tp_impersonate = (
+            "import logging\n"
+            "from flask import request\n"
+            "logger = logging.getLogger(__name__)\n"
+            "def view(impersonate_header):\n"
+            "    logger.info(f'Admin impersonation: {impersonate_header} {request.url}')\n"
+        )
+        self.assertNotIn("CWE-117", _cwes_in_tracker(fp_scrapy, "scrapy/commands/parse.py"))
+        self.assertIn("CWE-117", _cwes_in_tracker(tp_impersonate, "web_log.py"))
+
+    def test_04_cwe89_sqlalchemy_select_param_and_to_orm_vs_pct_sql(self):
+        fp_select_param = (
+            "import sqlalchemy as sa\n"
+            "def _dashboard_target_ids(db, view_ids: sa.Select) -> set[int]:\n"
+            "    return set(db.session.execute(view_ids).scalars())\n"
+        )
+        fp_to_orm = (
+            "import sqlalchemy as sa\n"
+            "def get_cal(session, date_filter, select_stmt):\n"
+            "    select_stmt = date_filter.to_orm(select_stmt)\n"
+            "    return session.execute(select_stmt).all()\n"
+        )
+        tp_pct = (
+            "def run(cursor, func):\n"
+            "    cursor.execute('SELECT %s()' % func)\n"
+        )
+        tp_text = (
+            "import sqlalchemy as sa\n"
+            "def run(session, user_id):\n"
+            "    session.execute(sa.text(f'SELECT * FROM users WHERE id = {user_id}'))\n"
+        )
+        self.assertNotIn("CWE-89", _cwes_in_tracker(fp_select_param, "superset/delete.py"))
+        self.assertNotIn("CWE-89", _cwes_in_tracker(fp_to_orm, "airflow/calendar.py"))
+        self.assertIn("CWE-89", _cwes_in_tracker(tp_pct, "sql_pct.py"))
+        self.assertIn("CWE-89", _cwes_in_tracker(tp_text, "sql_text.py"))
+
+    def test_05_cwe601_local_reverse_and_preserved_filters_vs_next(self):
+        fp_admin = (
+            "from django.http import HttpResponseRedirect\n"
+            "from django.urls import reverse\n"
+            "from django.contrib.admin.templatetags.admin_urls import add_preserved_filters\n"
+            "def resp(self, opts, obj):\n"
+            "    post_url_continue = reverse('admin:app_model_change', args=(obj.pk,), current_app=self.admin_site.name)\n"
+            "    post_url_continue = add_preserved_filters({'preserved_filters': '', 'opts': opts}, post_url_continue)\n"
+            "    return HttpResponseRedirect(post_url_continue)\n"
+        )
+        tp_next = (
+            "from django.http import HttpResponseRedirect\n"
+            "def view(request):\n"
+            "    next_url = request.POST.get('next')\n"
+            "    return HttpResponseRedirect(next_url)\n"
+        )
+        self.assertNotIn("CWE-601", _cwes_in_tracker(fp_admin, "django/contrib/admin/options.py"))
+        self.assertIn("CWE-601", _cwes_in_tracker(tp_next, "open_redirect.py"))
+
+    def test_06_07_cwe78_annassign_self_attr_and_non_shell_starred_vs_shell_tps(self):
+        fp_annassign = (
+            "import subprocess\n"
+            "class Container:\n"
+            "    def __init__(self, port: int = 4566):\n"
+            "        self.port = port\n"
+            "    def start(self):\n"
+            "        argv: list[str] = ['docker', 'run', '-d']\n"
+            "        argv.append(f'--port={self.port}')\n"
+            "        subprocess.run(argv, check=True)\n"
+        )
+        fp_ffmpeg = (
+            "import subprocess\n"
+            "def _ffmpeg(*args: str) -> None:\n"
+            "    subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', *args], check=True)\n"
+        )
+        tp_shlex = (
+            "import subprocess, shlex\n"
+            "def run(command):\n"
+            "    subprocess.Popen(shlex.split(command))\n"
+        )
+        tp_sh_starred = (
+            "import subprocess\n"
+            "def run(*args):\n"
+            "    subprocess.run(['sh', '-c', *args])\n"
+        )
+        tp_exec_kw = (
+            "import subprocess\n"
+            "def run(user_bin):\n"
+            "    subprocess.run(['ls'], executable=user_bin)\n"
+        )
+        self.assertNotIn("CWE-78", _cwes_in_tracker(fp_annassign, "localstack/_container.py"))
+        self.assertNotIn("CWE-78", _cwes_in_tracker(fp_ffmpeg, "eval_corpus.py"))
+        self.assertIn("CWE-78", _cwes_in_tracker(tp_shlex, "cmd_shlex.py"))
+        self.assertIn("CWE-78", _cwes_in_tracker(tp_sh_starred, "cmd_sh.py"))
+        self.assertIn("CWE-78", _cwes_in_tracker(tp_exec_kw, "cmd_exec.py"))
+
+    def test_08_cwe1333_delimiter_prefixed_negated_class_vs_redos(self):
+        fp_regex = (
+            "import re\n"
+            "VALID_URL = r'<(?:iframe|script)[^>]+src=[\"\\'](?P<url>(?:https?:)?//(?:www\\.)?ultimedia\\.com/deliver/(?:generic|musique)(?:/[^/]+)*/(?:src|article)/[\\d+a-z]+)'\n"
+            "def extract(u):\n"
+            "    return re.match(VALID_URL, u)\n"
+        )
+        tp_dot_star = (
+            "import re\n"
+            "def f(s):\n"
+            "    return re.match(r'(?:/.*)*', s)\n"
+        )
+        tp_a_plus = (
+            "import re\n"
+            "def f(s):\n"
+            "    return re.match(r'(a+)+', s)\n"
+        )
+        self.assertNotIn("CWE-1333", _cwes_in_tracker(fp_regex, "digiteka.py"))
+        self.assertIn("CWE-1333", _cwes_in_tracker(tp_dot_star, "redos1.py"))
+        self.assertIn("CWE-1333", _cwes_in_tracker(tp_a_plus, "redos2.py"))
+
+    def test_09_cwe22_non_web_urllib_open_vs_web_request_open(self):
+        fp_ydl = (
+            "import urllib.request\n"
+            "def write_desc(descfn):\n"
+            "    with compat_open(encodeFilename(descfn), 'w', encoding='utf-8') as f:\n"
+            "        f.write('desc')\n"
+        )
+        tp_open = (
+            "from flask import request\n"
+            "def v():\n"
+            "    return open(request.args['file']).read()\n"
+        )
+        self.assertNotIn("CWE-22", _cwes_in_tracker(fp_ydl, "youtube_dl/YoutubeDL.py"))
+        self.assertIn("CWE-22", _cwes_in_tracker(tp_open, "web_file_open.py"))
+
+
 if __name__ == "__main__":
     unittest.main()
