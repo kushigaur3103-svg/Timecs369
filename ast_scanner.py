@@ -32265,7 +32265,8 @@ class TaintTracker:
                                     _tgs = _asn_p.targets if isinstance(_asn_p, ast.Assign) else [_asn_p.target]
                                     _tnames = [t.id for t in _tgs if isinstance(t, ast.Name)]
                                     if len(_tnames) == 1 and _tnames[0].startswith("_"):
-                                        _encl_jwt_fn = _enclosing_function(_asn_p)
+                                        _encl_jwt_fn = getattr(_asn_p, "parent", None)
+                                        while _encl_jwt_fn is not None and not isinstance(_encl_jwt_fn, (ast.FunctionDef, ast.AsyncFunctionDef)): _encl_jwt_fn = getattr(_encl_jwt_fn, "parent", None)
                                         if _encl_jwt_fn is not None:
                                             _read_later = any(
                                                 isinstance(n, ast.Name) and n.id == _tnames[0]
