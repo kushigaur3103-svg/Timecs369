@@ -1902,6 +1902,172 @@ class TestRound5BroadAuditFPReductions(unittest.TestCase):
         self.assertIn("CWE-798", _cwes_in_tracker(tp_secret, "theplatform.py"))
         self.assertIn("CWE-601", _cwes_in_tracker(tp_redirect, "django_redirect.py"))
 
+    def test_06_top25_clusters_fp_suppression_and_0fn_shield(self):
+        # 1. CWE-78: non-web subprocess.Popen([command, *args]) with shell=False
+        fp_win32_popen = (
+            "import subprocess\n"
+            "def spawn(command, args):\n"
+            "    return subprocess.Popen([command, *args], stdout=subprocess.PIPE)\n"
+        )
+        # 2. CWE-117: non-web client logging without web framework import
+        fp_mcp_client_log = (
+            "import logging\n"
+            "logger = logging.getLogger(__name__)\n"
+            "def handle(method, request):\n"
+            "    meta = request.params.meta if request.params else None\n"
+            "    logger.exception('client callback for %r returned an invalid result', method)\n"
+            "    return meta\n"
+        )
+        # 3 & 11 & 16. CWE-89: bare non-web DB query param, identifier quoter DDL, self-reassigned ORM stmt
+        fp_mysql_loader = (
+            "import mysql.connector\n"
+            "def load(conn, query: str):\n"
+            "    cur = conn.cursor()\n"
+            "    cur.execute(query)\n"
+        )
+        fp_oracle_ddl = (
+            "def _quote_identifier(name: str) -> str:\n"
+            "    return f'\"{name}\"'\n"
+            "def create_tbl(cursor, table, dimensions):\n"
+            "    table_name = _quote_identifier(table)\n"
+            "    ddl = f'CREATE TABLE {table_name} (id VARCHAR2(255), VECTOR({dimensions}, FLOAT32))'\n"
+            "    cursor.execute(ddl)\n"
+        )
+        fp_pg_reassigned_stmt = (
+            "from sqlalchemy import select\n"
+            "async def query_rows(session, tbl, run_id):\n"
+            "    stmt = select(tbl)\n"
+            "    if run_id is not None:\n"
+            "        stmt = stmt.where(tbl.c.run_id == run_id)\n"
+            "    return await session.execute(stmt)\n"
+        )
+        # 4. CWE-532: OAuth metadata attribute & static string
+        fp_oauth_resource_log = (
+            "import logging\n"
+            "logger = logging.getLogger(__name__)\n"
+            "def check_auth(auth_info, expected):\n"
+            "    logger.warning('Bearer token resource %r != %s', auth_info.resource, expected)\n"
+            "    logger.warning('Invalid bearer token')\n"
+        )
+        # 5. CWE-798: provider SDK placeholder sentinel
+        fp_openai_sentinel = (
+            "def build_client():\n"
+            "    api_key = 'api-key-not-set'\n"
+            "    return api_key\n"
+        )
+        # 6 & 13. CWE-1333: delimiter-guarded non-backtracking regexes
+        fp_oracle_re = (
+            "import re\n"
+            "_ID_RE = re.compile(r'^(?:\"[^\"]+\"|[A-Za-z_][A-Za-z0-9_$#]*)(?:\\.(?:\"[^\"]+\"|[A-Za-z_][A-Za-z0-9_$#]*))*$')\n"
+        )
+        fp_stats_re = (
+            "import re\n"
+            "ASSIGNED = re.compile(r'^(?:&(?![A-Za-z_][\\w.-]*=)[^\\s&,;]*)*$')\n"
+        )
+        # 8 & 18 & 22. CWE-79: Django form errors mark_safe, offline HTML viz, numeric binop debug template
+        fp_django_admin_errors = (
+            "from django.utils.safestring import mark_safe\n"
+            "def render_errs(form):\n"
+            "    return mark_safe('\\n'.join(form[f].errors.as_ul() for f in form).strip('\\n'))\n"
+        )
+        fp_offline_viz = (
+            "import tempfile, webbrowser\n"
+            "def show_html(node_label):\n"
+            "    html_doc = f'<div>{node_label}</div>'\n"
+            "    return html_response_helper(html_doc)\n"
+        )
+        fp_litestar_debug = (
+            "from html import escape\n"
+            "def fmt_lines(lines, line_no, frame_index, tpl):\n"
+            "    return [tpl.format(num=line_no - frame_index + i, line=escape(l).replace(' ', '&nbsp;')) for i, l in enumerate(lines)]\n"
+        )
+        # 10, 12, 14, 15, 17, 19, 20, 21, 24, 25
+        fp_brightdata_client = (
+            "import aiohttp\n"
+            "def run_tool():\n"
+            "    try:\n"
+            "        return fetch()\n"
+            "    except TimeoutError as e:\n"
+            "        return f'Request timed out: {e!s}'\n"
+        )
+        fp_httpx_cli = (
+            "import click\n"
+            "def parse_auth(password):\n"
+            "    if password == '-':\n"
+            "        password = click.prompt('Password', hide_input=True)\n"
+            "    return password\n"
+        )
+        fp_repl_tabs_open = (
+            "import os\n"
+            "def log_tabs():\n"
+            "    tabs_file = os.environ.get('BU_TABS_FILE')\n"
+            "    if tabs_file:\n"
+            "        open(tabs_file, 'a').close()\n"
+        )
+        fp_socket_probe = (
+            "import socket\n"
+            "def check_port(host, port):\n"
+            "    socket.create_connection((host, port), timeout=5).close()\n"
+        )
+        fp_a2a_state_bool = (
+            "def is_auth(request):\n"
+            "    return bool(getattr(request.state, 'authenticated', False))\n"
+        )
+        fp_sandbox_stdin = (
+            "def send_tok(child, token):\n"
+            "    child.stdin.write((token + '\\n').encode())\n"
+        )
+        fp_oauth_logout = (
+            "from flask import redirect\n"
+            "from django.http import HttpResponseRedirect\n"
+            "def f1(client):\n"
+            "    res = client.create_logout_url('https://idp.example/logout')\n"
+            "    return redirect(res['url'])\n"
+            "def f2(client):\n"
+            "    res = client.create_logout_url('https://idp.example/logout')\n"
+            "    return HttpResponseRedirect(res['url'])\n"
+        )
+        fp_celpy_env = (
+            "def compile_expr(src):\n"
+            "    from celpy import Environment\n"
+            "    env = Environment()\n"
+            "    return env.compile(src)\n"
+        )
+        fp_django_oauth1_protector = (
+            "class DjangoResourceProtector:\n"
+            "    def get_token_credential(self, request):\n"
+            "        return TokenModel.objects.get(key=request.oauth_token)\n"
+        )
+        # Kept-loud security positives (#7, #9, #23)
+        tp_repl_eval = "def run_cell(code_obj, ns):\n    return eval(code_obj, ns)\n"
+        tp_dill_loads = "import dill, base64\ndef restore(payload):\n    return dill.loads(base64.b64decode(payload))\n"
+        tp_xml_xxe = "from xml.etree import ElementTree\ndef parse(xml_bytes):\n    return ElementTree.fromstring(xml_bytes)\n"
+
+        self.assertNotIn("CWE-78", _cwes_in_tracker(fp_win32_popen, "win32/utilities.py"))
+        self.assertNotIn("CWE-117", _cwes_in_tracker(fp_mcp_client_log, "mcp/client/session.py"))
+        self.assertNotIn("CWE-89", _cwes_in_tracker(fp_mysql_loader, "mysql_loader.py"))
+        self.assertNotIn("CWE-89", _cwes_in_tracker(fp_oracle_ddl, "oracle_vector_search.py"))
+        self.assertNotIn("CWE-89", _cwes_in_tracker(fp_pg_reassigned_stmt, "async_postgres.py"))
+        self.assertNotIn("CWE-532", _cwes_in_tracker(fp_oauth_resource_log, "bearer_auth.py"))
+        self.assertNotIn("CWE-798", _cwes_in_tracker(fp_openai_sentinel, "providers/openai.py"))
+        self.assertNotIn("CWE-1333", _cwes_in_tracker(fp_oracle_re, "vector_search.py"))
+        self.assertNotIn("CWE-1333", _cwes_in_tracker(fp_stats_re, "telemetry/stats.py"))
+        self.assertNotIn("CWE-79", _cwes_in_tracker(fp_django_admin_errors, "django/contrib/admin/helpers.py"))
+        self.assertNotIn("CWE-79", _cwes_in_tracker(fp_offline_viz, "visualization/renderers/interactive.py"))
+        self.assertNotIn("CWE-79", _cwes_in_tracker(fp_litestar_debug, "responses/_debug_response.py"))
+        self.assertNotIn("CWE-209", _cwes_in_tracker(fp_brightdata_client, "brightdata_dataset.py"))
+        self.assertNotIn("CWE-287", _cwes_in_tracker(fp_httpx_cli, "httpx/_main.py"))
+        self.assertNotIn("CWE-22", _cwes_in_tracker(fp_repl_tabs_open, "repl/worker.py"))
+        self.assertNotIn("CWE-319", _cwes_in_tracker(fp_socket_probe, "harness_cloud.py"))
+        self.assertNotIn("CWE-704", _cwes_in_tracker(fp_a2a_state_bool, "a2a/context.py"))
+        self.assertNotIn("CWE-312", _cwes_in_tracker(fp_sandbox_stdin, "sandbox/runtime.py"))
+        self.assertNotIn("CWE-601", _cwes_in_tracker(fp_oauth_logout, "integrations/oauth_apps.py"))
+        self.assertNotIn("CWE-116", _cwes_in_tracker(fp_celpy_env, "flow/expressions.py"))
+        self.assertNotIn("CWE-862", _cwes_in_tracker(fp_django_oauth1_protector, "django_oauth1/resource_protector.py"))
+        self.assertIn("CWE-95", _cwes_in_tracker(tp_repl_eval, "repl/worker.py"))
+        self.assertIn("CWE-502", _cwes_in_tracker(tp_dill_loads, "code_mode.py"))
+        self.assertIn("CWE-611", _cwes_in_tracker(tp_xml_xxe, "sitemap_reader.py"))
+
 
 if __name__ == "__main__":
     unittest.main()
