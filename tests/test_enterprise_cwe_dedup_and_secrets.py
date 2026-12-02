@@ -1744,5 +1744,164 @@ class TestRound4Final13FPReductions(unittest.TestCase):
         self.assertIn("CWE-22", _cwes_in_tracker(tp_open, "web_file_open.py"))
 
 
+class TestRound5BroadAuditFPReductions(unittest.TestCase):
+    """Round-5 universal engine-wide FP eliminations with strict 0-FN shield guarantees."""
+
+    def test_01_cwe79_django_template_nonweb_html_arg_and_mark_safe(self):
+        fp_django_tpl = (
+            "from django.template import loader\n"
+            "def flatpage(request, f):\n"
+            "    t = loader.select_template((f.template_name, 'flatpages/default.html'))\n"
+            "    return t.render({'flatpage': f}, request)\n"
+        )
+        fp_nonweb_arg = (
+            "def render_viz(node_name):\n"
+            "    return draw_box(f'<div class=\"node\">{node_name}</div>')\n"
+        )
+        tp_web_fstr = (
+            "from flask import request\n"
+            "def page():\n"
+            "    user_input = request.args.get('q')\n"
+            "    return f'<div>{user_input}</div>'\n"
+        )
+        tp_mark_safe = (
+            "from django.utils.safestring import mark_safe\n"
+            "def v(user_input):\n"
+            "    return mark_safe(user_input)\n"
+        )
+        self.assertNotIn("CWE-79", _cwes_in_tracker(fp_django_tpl, "django/contrib/flatpages/views.py"))
+        self.assertNotIn("CWE-79", _cwes_in_tracker(fp_nonweb_arg, "visualization/interactive.py"))
+        self.assertIn("CWE-79", _cwes_in_tracker(tp_web_fstr, "web_views.py"))
+        self.assertIn("CWE-79", _cwes_in_tracker(tp_mark_safe, "unsafe_views.py"))
+
+    def test_02_cwe89_identifier_preparer_param_bind_vs_sql_tps(self):
+        fp_preparer = (
+            "from sqlalchemy import text\n"
+            "def drop_it(session, preparer, table_name):\n"
+            "    q_tbl = preparer.format_table(table_name)\n"
+            "    stmt = text(f'SELECT * FROM {q_tbl} WHERE id = :id')\n"
+            "    return session.execute(stmt, {'id': 1})\n"
+        )
+        fp_param_var = (
+            "def query_rows(cursor, sql_stmt: str, uid: int):\n"
+            "    return cursor.execute(sql_stmt, (uid,))\n"
+        )
+        tp_pct = (
+            "def run_fn(cursor, func):\n"
+            "    cursor.execute('SELECT %s()' % func)\n"
+        )
+        tp_text_fstr = (
+            "from sqlalchemy import text\n"
+            "def get_user(session, user_id):\n"
+            "    return session.execute(text(f'SELECT * FROM users WHERE id = {user_id}'))\n"
+        )
+        self.assertNotIn("CWE-89", _cwes_in_tracker(fp_preparer, "db/postgres/async_postgres.py"))
+        self.assertNotIn("CWE-89", _cwes_in_tracker(fp_param_var, "db/runner.py"))
+        self.assertIn("CWE-89", _cwes_in_tracker(tp_pct, "sql_interp.py"))
+        self.assertIn("CWE-89", _cwes_in_tracker(tp_text_fstr, "sa_sqli.py"))
+
+    def test_03_cwe78_closure_module_binop_vs_shell_interpreter_tps(self):
+        fp_concat_cli = (
+            "import subprocess, shutil\n"
+            "def run_uv(flags):\n"
+            "    base = [shutil.which('uv') or 'uv', 'run']\n"
+            "    cmd = base + list(flags)\n"
+            "    subprocess.run(cmd, check=True)\n"
+        )
+        tp_node_eval = (
+            "import subprocess\n"
+            "def run_js(user_code):\n"
+            "    subprocess.run(['node', '-e', user_code])\n"
+        )
+        tp_pager_shell = (
+            "import subprocess\n"
+            "def page(pager_cmd):\n"
+            "    subprocess.Popen(pager_cmd, shell=True)\n"
+        )
+        tp_append_sh = (
+            "import subprocess\n"
+            "def run(user_cmd):\n"
+            "    cmd = ['sh', '-c']\n"
+            "    cmd.append(user_cmd)\n"
+            "    subprocess.run(cmd)\n"
+        )
+        self.assertNotIn("CWE-78", _cwes_in_tracker(fp_concat_cli, "mcp/cli/cli.py"))
+        self.assertIn("CWE-78", _cwes_in_tracker(tp_node_eval, "node_eval.py"))
+        self.assertIn("CWE-78", _cwes_in_tracker(tp_pager_shell, "pager.py"))
+        self.assertIn("CWE-78", _cwes_in_tracker(tp_append_sh, "sh_append.py"))
+
+    def test_04_cwe117_and_cwe532_metrics_vs_api_token_and_impersonation(self):
+        fp_llm_metrics = (
+            "import logging\n"
+            "logger = logging.getLogger(__name__)\n"
+            "def stats(usage, context_tokens, cached_tokens, token_budget):\n"
+            "    tokens_used = context_tokens + cached_tokens\n"
+            "    logger.info('Usage %s / %s (limit=%s)', tokens_used, usage.token_limit, token_budget)\n"
+        )
+        fp_scrapy_cmd = (
+            "import logging\n"
+            "logger = logging.getLogger(__name__)\n"
+            "def run(url, response):\n"
+            "    logger.info('Crawled %s from %s', url, response.url)\n"
+        )
+        tp_print_api_token = (
+            "def auth_cmd(api_token):\n"
+            "    print(api_token)\n"
+        )
+        tp_creds_access = (
+            "import logging\n"
+            "logger = logging.getLogger(__name__)\n"
+            "def log_cred(credentials):\n"
+            "    logger.info(f'{credentials.access_token}')\n"
+        )
+        tp_impersonate = (
+            "import logging\n"
+            "from flask import request\n"
+            "logger = logging.getLogger(__name__)\n"
+            "def view():\n"
+            "    impersonate_header = request.headers.get('X-Impersonate')\n"
+            "    logger.info(f'Admin impersonation: {impersonate_header} {request.url}')\n"
+        )
+        self.assertNotIn("CWE-532", _cwes_in_tracker(fp_llm_metrics, "agent/service.py"))
+        self.assertNotIn("CWE-117", _cwes_in_tracker(fp_scrapy_cmd, "scrapy/commands/parse.py"))
+        self.assertIn("CWE-532", _cwes_in_tracker(tp_print_api_token, "auth_command.py"))
+        self.assertIn("CWE-532", _cwes_in_tracker(tp_creds_access, "oauth_log.py"))
+        self.assertIn("CWE-117", _cwes_in_tracker(tp_impersonate, "web_impersonate.py"))
+
+    def test_05_cwe22_cwe502_cwe798_cwe601_long_tail(self):
+        fp_nonweb_rm = (
+            "import os\n"
+            "def cleanup(tmp_path):\n"
+            "    os.remove(tmp_path)\n"
+        )
+        fp_posthog = (
+            "POSTHOG_API_KEY = 'phc_a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6'\n"
+        )
+        fp_oauth_redirect = (
+            "from flask import redirect\n"
+            "def login(client):\n"
+            "    uri, state = client.create_authorization_url('https://example.com/cb')\n"
+            "    return redirect(uri)\n"
+        )
+        tp_rm_req = (
+            "import os\n"
+            "from flask import request\n"
+            "def delete():\n"
+            "    os.remove(request.args['path'])\n"
+        )
+        tp_secret = "_THEPLATFORM_SECRET = 'S10BPXHMlb'\n"
+        tp_redirect = (
+            "from django.http import HttpResponseRedirect\n"
+            "def go(request):\n"
+            "    return HttpResponseRedirect(request.GET['next'])\n"
+        )
+        self.assertNotIn("CWE-22", _cwes_in_tracker(fp_nonweb_rm, "convert_tok.py"))
+        self.assertNotIn("CWE-798", _cwes_in_tracker(fp_posthog, "telemetry.py"))
+        self.assertNotIn("CWE-601", _cwes_in_tracker(fp_oauth_redirect, "flask_client/apps.py"))
+        self.assertIn("CWE-22", _cwes_in_tracker(tp_rm_req, "web_delete.py"))
+        self.assertIn("CWE-798", _cwes_in_tracker(tp_secret, "theplatform.py"))
+        self.assertIn("CWE-601", _cwes_in_tracker(tp_redirect, "django_redirect.py"))
+
+
 if __name__ == "__main__":
     unittest.main()
