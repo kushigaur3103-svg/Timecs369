@@ -2242,6 +2242,102 @@ class TestRound5BroadAuditFPReductions(unittest.TestCase):
             "        return Response(render_template_string(self.graphql_ide_html), content_type='text/html')\n",
             "strawberry/flask/views.py",
         ))
+        self.assertNotIn("CWE-78", _cwes_in_tracker(
+            "import subprocess, sys\nWATCHDOG = 'import time'\ndef start():\n"
+            "    return subprocess.Popen([sys.executable, '-c', WATCHDOG], start_new_session=True)\n",
+            "browser_use/browser/local.py",
+        ))
+        self.assertNotIn("CWE-532", _cwes_in_tracker(
+            "import logging\nSHORT_SECRET = 60\n"
+            "logging.getLogger(__name__).debug('min=%s', SHORT_SECRET)\n",
+            "browser_use/agent/service.py",
+        ))
+        self.assertNotIn("CWE-1333", _cwes_in_tracker(
+            "import re\n_INLINE = re.compile(r'(?:[ \\t]+-[-\\w=]+)*?[ \\t]+-(?P<f>[A-Za-z])')\n",
+            "ui/rendering/command_syntax.py",
+        ))
+        self.assertNotIn("CWE-1333", _cwes_in_tracker(
+            "import re\ndef f(self, request, prefix):\n"
+            "    return re.compile(r'{}-\\d+-{}$'.format(re.escape(prefix), self.opts.pk.name))\n",
+            "django/contrib/admin/options.py",
+        ))
+        self.assertNotIn("CWE-89", _cwes_in_tracker(
+            "import time\nfrom sqlalchemy import case, literal\n"
+            "def f(t, k):\n    return t.update().values(updated_at=case((t.c.k == k, 1), else_=literal(int(time.time()))))\n",
+            "agno/db/postgres/async_postgres.py",
+        ))
+        self.assertNotIn("CWE-89", _cwes_in_tracker(
+            "from sqlalchemy import literal, text\n"
+            "def snap(conn, engine, snapshot):\n"
+            "    quoted = literal(snapshot).compile(dialect=engine.dialect, compile_kwargs={'literal_binds': True})\n"
+            "    conn.execute(text('SET TRANSACTION SNAPSHOT ' + str(quoted)))\n",
+            "agno/knowledge/page/_coordinator.py",
+        ))
+        self.assertNotIn("CWE-89", _cwes_in_tracker(
+            "def migrate(conn, old_cols):\n"
+            "    expected_cols = {'id', 'name'}\n"
+            "    cols = ', '.join(list(expected_cols & old_cols))\n"
+            "    conn.execute(f'INSERT INTO t ({cols}) SELECT {cols} FROM old')\n",
+            "mem0/memory/storage.py",
+        ))
+        self.assertNotIn("CWE-601", _cwes_in_tracker(
+            "from django.http import HttpResponseRedirect\n"
+            "from django.contrib.admin.templatetags.admin_urls import add_preserved_filters\n"
+            "def response_add(self, request, preserved_filters, opts):\n"
+            "    redirect_url = request.path\n"
+            "    redirect_url = add_preserved_filters({'preserved_filters': preserved_filters, 'opts': opts}, redirect_url)\n"
+            "    return HttpResponseRedirect(redirect_url)\n",
+            "django/contrib/admin/options.py",
+        ))
+        self.assertNotIn("CWE-601", _cwes_in_tracker(
+            "from django.http import HttpResponseRedirect\n"
+            "from django.contrib.sites.shortcuts import get_current_site\n"
+            "def shortcut(request, obj):\n"
+            "    object_domain = None\n"
+            "    site = get_current_site(request)\n"
+            "    if site:\n        object_domain = site.domain\n"
+            "    absurl = obj.get_absolute_url()\n"
+            "    if object_domain is not None:\n"
+            "        return HttpResponseRedirect('%s://%s%s' % (request.scheme, object_domain, absurl))\n"
+            "    return HttpResponseRedirect(absurl)\n",
+            "django/contrib/contenttypes/views.py",
+        ))
+        self.assertNotIn("CWE-798", _cwes_in_tracker(
+            "BOX_TOKEN_PREFIX = 'bx_tok_v1_prefix'\n",
+            "sandbox/providers/boxd.py",
+        ))
+        self.assertNotIn("CWE-209", _cwes_in_tracker(
+            "from http.client import HTTPException\n"
+            "from django.http import HttpResponse\n"
+            "def dispatch(self, request):\n"
+            "    try:\n        return self.run(request)\n"
+            "    except HTTPException as e:\n"
+            "        return HttpResponse(content=e.reason, status=e.status_code, content_type='text/plain')\n",
+            "strawberry/django/views.py",
+        ))
+        self.assertNotIn("CWE-319", _cwes_in_tracker(
+            "import socket\ndef connect(sock_path):\n"
+            "    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+            "    s.connect(sock_path)\n",
+            "modal/_runtime/telemetry.py",
+        ))
+        self.assertNotIn("CWE-916", _cwes_in_tracker(
+            "import hashlib\ndef compute_key(seed: bytes) -> str:\n"
+            "    return hashlib.sha256(seed).hexdigest()\n",
+            "crewai/a2a/auth/utils.py",
+        ))
+        self.assertNotIn("CWE-704", _cwes_in_tracker(
+            "def has_val(text: str) -> bool:\n    return bool(text.strip())\n",
+            "copilot/llm_attribution.py",
+        ))
+        self.assertNotIn("CWE-96", _cwes_in_tracker(
+            "def pick(fn, names):\n    return {k: fn.__globals__[k] for k in names if k in fn.__globals__}\n",
+            "modal/_utils/function_utils.py",
+        ))
+        self.assertNotIn("CWE-918", _cwes_in_tracker(
+            "import urllib.request\ndef fetch(url):\n    validate_resolved_ip(url)\n    return urllib.request.urlopen(url)\n",
+            "langchain_core/_security/_transport.py",
+        ))
 
         # STRICT 0-FN SHIELD — ALL must remain loud
         shield = [
