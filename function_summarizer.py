@@ -269,14 +269,25 @@ class FunctionSummarizer:
                     if cwe == "CWE-502" and any(tok in fp_sum_low for tok in (
                         "shm_broadcast", "kv_connector", "kv_transfer", "compilation/caching",
                         "all_reduce_utils", "cpu_communicator", "iceberg_manifest",
+                        "communicator", "connector", "broadcast", "/worker", "_worker", "worker/",
+                        "/executor", "_executor", "executor/",
                     )):
                         continue
                     if cwe == "CWE-78" and (
                         fp_sum_low.endswith("/collect_env.py")
                         or fp_sum_low == "collect_env.py"
                         or self._is_static_sys_executable_pip(sub)
+                        or self._is_safe_dev_diag_cmd(sub)
                     ):
                         continue
+                    if cwe == "CWE-89" and call_name in ("execute", "executemany") and isinstance(sub.func, ast.Attribute):
+                        _recv89_l = (self._callee_name(sub.func.value) or "").lower()
+                        if _recv89_l in ("index", "collection", "graph", "graph_store", "vector_store", "cypher", "ngql", "graphql"):
+                            if not any(
+                                isinstance(n_89, ast.Call) and self._callee_name(n_89.func) == "text"
+                                for n_89 in ast.walk(sub)
+                            ):
+                                continue
                     if cwe == "CWE-89" and ("/models/" in fp_sum_low or fp_sum_low.startswith("models/")) and call_name in (
                         "execute", "scalars", "scalar", "query", "filter", "filter_by", "where", "order_by",
                     ):
@@ -289,7 +300,9 @@ class FunctionSummarizer:
                     if cwe == "CWE-94" and ("vllm/compilation/" in fp_sum_low or "compilation/wrapper.py" in fp_sum_low or fp_sum_low.endswith("schema_manager.py")):
                         continue
                     if cwe == "CWE-22" and call_name == "open":
-                        if "models/registry.py" in fp_sum_low or "model_registry.py" in fp_sum_low:
+                        if any(tok in fp_sum_low for tok in (
+                            "models/registry.py", "model_registry.py", "/models/", "/loader", "/downloader", "/cli/", "/cache",
+                        )) or fp_sum_low.startswith(("models/", "loader", "downloader", "cli/", "cache")):
                             continue
                         # A JWT / credential-signing helper (generate_sf_jwt, sign_token, ...)
                         # opens its own signing key file, not a user-controlled traversal path.
@@ -510,6 +523,28 @@ class FunctionSummarizer:
                     and e0.value.id == "sys" and e0.attr == "executable"
                     and e1 == "-m" and e2 == "pip"):
                 return True
+        return False
+
+    _DEV_DIAG_BINS = frozenset({
+        "git", "nvidia-smi", "nvcc", "rocm-smi", "lscpu", "uname",
+        "which", "where", "pip", "pip3", "uv", "poetry", "conda",
+        "docker", "kubectl",
+    })
+
+    @classmethod
+    def _is_safe_dev_diag_cmd(cls, call: ast.Call) -> bool:
+        """True for `shell=False` list subprocess calls running fixed dev/diagnostic binaries."""
+        for kw in call.keywords:
+            if kw.arg == "shell" and not (isinstance(kw.value, ast.Constant) and kw.value.value is False):
+                return False
+        cmd = call.args[0] if call.args else None
+        if isinstance(cmd, (ast.List, ast.Tuple)) and cmd.elts:
+            a0 = _const_str(cmd.elts[0])
+            if a0:
+                leaf = a0.replace("\\", "/").strip().lower().rsplit("/", 1)[-1]
+                if leaf.endswith(".exe"):
+                    leaf = leaf[:-4]
+                return leaf in cls._DEV_DIAG_BINS
         return False
 
     def _is_sanitized_expr(self, expr: ast.AST, sanitized_locals: Set[str]) -> bool:

@@ -29,12 +29,12 @@ jobs:
               name = u.rstrip("/").removesuffix(".git").split("/")[-1] or f"repo_{idx}"
               td = f"target_{idx}_{name}"
               shutil.rmtree(td, ignore_errors=True)
-              r = subprocess.run(["git", "clone", "--depth", "1", u, td], capture_output=True, text=True)
+              r = subprocess.run(["git", "clone", "--depth", "1", "--single-branch", u, td], capture_output=True, text=True)
               if r.returncode != 0:
                   stats.append(f"{name}: CLONE_FAILED")
                   continue
               shutil.rmtree(f"{td}/.git", ignore_errors=True)
-              p = subprocess.run(["python", "-u", "cli.py", "scan", td, "--format", "json"], capture_output=True, text=True)
+              p = subprocess.run(["python", "-u", "cli.py", "scan", td, "--workers", "2", "--format", "json"], capture_output=True, text=True)
               txt = p.stdout
               data = json.JSONDecoder().raw_decode(txt, txt.index("{"))[0] if "{" in txt else {}
               fs = data.get("findings") or data.get("results") or []
