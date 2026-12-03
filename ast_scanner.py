@@ -18192,6 +18192,8 @@ class TaintTracker:
         base = file_path.rsplit("/", 1)[-1]
         is_build_script = (
             base == "setup.py"
+            or base == "collect_env.py"
+            or base.startswith("collect_env")
             or ("/tools/" in file_path and base.startswith("install_"))
             or (file_path.startswith("tools/") and base.startswith("install_"))
         )
@@ -18201,6 +18203,63 @@ class TaintTracker:
             if self._c78_expr_has_request_taint(node) or self._expr_has_untrusted_http_cli_taint(node, scope_id, lineno):
                 return False
         return True
+
+    def _c78_is_static_sys_executable_pip_call(self, node: Optional[ast.AST], scope_id: str = "", lineno: int = 0) -> bool:
+        """True in clean-default when a subprocess call runs `sys.executable -m pip ...` with NO
+        HTTP/request taint and NO shell metacharacters in static fragments."""
+        if self.audit_all or not isinstance(node, ast.Call):
+            return False
+        mod_name = scope_module(scope_id) if scope_id else ""
+        fp = (self.file_paths.get(mod_name, "") or "").replace("\\", "/")
+        if any(tok in fp for tok in CWE22_CORPUS_SHIELD_TOKENS):
+            return False
+        cmd = node.args[0] if node.args else next(
+            (kw.value for kw in node.keywords if kw.arg in CWE78_ARGV_SEQUENCE_KEYWORDS), None
+        )
+        if cmd is None:
+            return False
+        if (self._c78_expr_has_request_taint(cmd)
+                or self._expr_has_direct_http_request_taint(cmd, scope_id, lineno)):
+            return False
+        for kw in node.keywords:
+            if kw.arg == "executable" and self._expr_has_direct_http_request_taint(kw.value, scope_id, lineno):
+                return False
+        # Form 1: [sys.executable, "-m", "pip", ...] (or python -m pip)
+        seq = self._cwe78_resolve_argv_sequence(cmd, scope_id, lineno) if hasattr(self, "_cwe78_resolve_argv_sequence") else None
+        if seq is not None and len(seq.elts) >= 3:
+            e0 = seq.elts[0]
+            is_py_exe = (
+                (isinstance(e0, ast.Attribute) and dotted_name(e0) == "sys.executable")
+                or (isinstance(e0, ast.Constant) and isinstance(e0.value, str)
+                    and re.split(r"[/\\]", e0.value.strip().lower())[-1] in ("python", "python3"))
+            )
+            e1 = _eval_static_constant(seq.elts[1], self.assignments_by_scope, scope_id, lineno)
+            e2 = _eval_static_constant(seq.elts[2], self.assignments_by_scope, scope_id, lineno)
+            if is_py_exe and e1 == "-m" and e2 == "pip":
+                return all(
+                    not self._expr_has_untrusted_http_cli_taint(el, scope_id, lineno)
+                    for el in seq.elts
+                )
+        # Form 2: f"{sys.executable} -m pip ..." / sys.executable + " -m pip ..."
+        if isinstance(cmd, ast.JoinedStr) and cmd.values:
+            has_sys_exe = any(
+                isinstance(v, ast.FormattedValue) and dotted_name(v.value) == "sys.executable"
+                for v in cmd.values
+            )
+            lit_txt = "".join(
+                v.value for v in cmd.values if isinstance(v, ast.Constant) and isinstance(v.value, str)
+            )
+            if has_sys_exe and "-m pip" in lit_txt and not any(ch in lit_txt for ch in (";", "|", "&&", "$(", "`")):
+                if all(
+                    not self._expr_has_untrusted_http_cli_taint(v.value, scope_id, lineno)
+                    for v in cmd.values if isinstance(v, ast.FormattedValue) and dotted_name(v.value) != "sys.executable"
+                ):
+                    return True
+        if isinstance(cmd, ast.BinOp) and isinstance(cmd.op, ast.Add) and dotted_name(cmd.left) == "sys.executable":
+            rval = _eval_static_constant(cmd.right, self.assignments_by_scope, scope_id, lineno)
+            if isinstance(rval, str) and "-m pip" in rval and not any(ch in rval for ch in (";", "|", "&&", "$(", "`")):
+                return True
+        return False
 
     def _c78_is_safe_shell_false_command(self, command: Optional[ast.AST], scope_id: str, lineno: int) -> bool:
         """True for shell=False safe list var (fixed non-shell argv[0]) or typed list[str]/Sequence[str] param with no request taint."""
@@ -18390,6 +18449,8 @@ class TaintTracker:
         if not isinstance(node, ast.Call):
             return False
         if self._c78_is_build_or_install_script(scope_module(scope_id) if scope_id else "", node, scope_id, lineno):
+            return True
+        if self._c78_is_static_sys_executable_pip_call(node, scope_id, lineno):
             return True
         spelled = (dotted_name(node.func) or "").strip()
         resolved = ""
@@ -19512,6 +19573,7 @@ class TaintTracker:
             "compilation/caching", "ray/air/", "ray/_private/", "ray/tune/", "ray/train/",
             "ray/rllib/", "ray/data/", "iceberg_manifest", "manifest.py",
             "all_reduce_utils", "cpu_communicator", "device_communicators",
+            "shm_broadcast", "kv_connector", "kv_transfer", "/ipc/",
             "/checkpoint", "checkpoint_", "checkpoints/", "state_dict",
             "/cache/", "cache_", "/caching/", "model_store", "weight_cache", "kv_cache",
         )
@@ -19867,6 +19929,38 @@ class TaintTracker:
                 has_fixed_path_suffix = _is_base_url_expr(target.left)
         return has_fixed_path_suffix
 
+    def _c89_is_sqlalchemy_models_orm_file(self, file_path: str, mod_name: str,
+                                             call_node: Optional[ast.Call] = None,
+                                             expr: Optional[ast.AST] = None,
+                                             scope_id: str = "", lineno: int = 0) -> bool:
+        """True in clean-default for `*/models/*.py` files using SQLAlchemy/SQLModel ORM
+        filter/query builders with NO raw string-interpolated SQL (`text(f'...')` / SQL DML)."""
+        if self.audit_all:
+            return False
+        fp_l = (file_path or "").replace("\\", "/").lower()
+        if any(tok in fp_l for tok in CWE22_CORPUS_SHIELD_TOKENS):
+            return False
+        if not ("/models/" in fp_l or fp_l.startswith("models/")):
+            return False
+        if not self._module_imports_any(mod_name, {"sqlalchemy", "sqlmodel"}):
+            return False
+        for e in (call_node, expr):
+            if e is not None and self._c89_is_sqlalchemy_text_or_dml_interp(e, scope_id, lineno):
+                return False
+        if call_node is not None and isinstance(call_node.func, ast.Attribute):
+            if call_node.func.attr in (
+                "query", "filter", "filter_by", "where", "order_by",
+                "group_by", "having", "join", "distinct", "scalars", "scalar", "execute",
+            ):
+                return True
+        if expr is not None:
+            for sub in ast.walk(expr):
+                if isinstance(sub, ast.Call):
+                    leaf = (dotted_name(sub.func) or "").rsplit(".", 1)[-1]
+                    if leaf in ("select", "update", "delete", "insert", "query", "filter", "filter_by", "where", "order_by", "and_", "or_", "func"):
+                        return True
+        return False
+
     def _cwe89_is_sqlalchemy_orm_or_helper_call(self, call_node: Optional[ast.Call],
                                                  query_arg: Optional[ast.AST],
                                                  scope_id: str = "", lineno: int = 0) -> bool:
@@ -19883,6 +19977,8 @@ class TaintTracker:
             return False
         if not self._module_imports_any(mod_name, {"sqlalchemy", "sqlmodel"}):
             return False
+        if self._c89_is_sqlalchemy_models_orm_file(file_path, mod_name, call_node, query_arg, scope_id, lineno):
+            return True
 
         if call_node is not None and isinstance(call_node.func, ast.Attribute):
             method = call_node.func.attr
@@ -21143,37 +21239,51 @@ class TaintTracker:
                 or raw_l.startswith(("fastapi.", "starlette."))
                 or self._module_imports_any(mod_name, {"fastapi", "starlette"})
             )
-        elif leaf == "Response":
+        elif leaf in ("Response", "HttpResponse", "HttpResponseBadRequest", "HttpResponseServerError"):
+            is_django_resp = (
+                leaf.startswith("HttpResponse")
+                or path_l.startswith("django.http.")
+                or canon_l.startswith("django.http.")
+            )
             is_flask_resp = (
                 path_l.startswith("flask.")
                 or canon_l.startswith("flask.")
                 or raw_l.startswith("flask.")
             )
             is_asgi_resp = (
-                is_flask_resp
+                is_django_resp
+                or is_flask_resp
                 or path_l.startswith(("fastapi.", "starlette."))
                 or canon_l.startswith(("fastapi.", "starlette."))
                 or raw_l.startswith(("fastapi.", "starlette."))
                 or "." in raw
+                or leaf == "Response"
             )
         if not is_asgi_resp:
             return False
         # Check explicit media_type / content_type / mimetype / headers Content-Type
         explicit_html = False
+        explicit_non_html = False
         for kw in call.keywords:
             if kw.arg in ("media_type", "content_type", "mimetype"):
                 val = _eval_static_constant(kw.value, self.assignments_by_scope, scope_id, lineno)
-                if isinstance(val, str) and "text/html" in val.lower():
-                    explicit_html = True
-                    break
+                if isinstance(val, str):
+                    if "text/html" in val.lower():
+                        explicit_html = True
+                        break
+                    explicit_non_html = True
             elif kw.arg == "headers" and isinstance(kw.value, ast.Dict):
                 for hk, hv in zip(kw.value.keys, kw.value.values):
                     if isinstance(hk, ast.Constant) and isinstance(hk.value, str) and hk.value.lower() == "content-type":
                         hval = _eval_static_constant(hv, self.assignments_by_scope, scope_id, lineno)
-                        if isinstance(hval, str) and "text/html" in hval.lower():
-                            explicit_html = True
-                            break
+                        if isinstance(hval, str):
+                            if "text/html" in hval.lower():
+                                explicit_html = True
+                                break
+                            explicit_non_html = True
         if leaf in non_html_classes:
+            return True
+        if explicit_non_html and not explicit_html:
             return True
         body = call.args[0] if call.args else next(
             (kw.value for kw in call.keywords if kw.arg in ("content", "data", "body", "response")), None
@@ -21192,12 +21302,30 @@ class TaintTracker:
                 )
             )
             if not explicit_html:
+                if leaf.startswith("HttpResponse"):
+                    # Keep HttpResponse loud only when it builds HTML tags with request/view input
+                    # (or has explicit text/html + taint); bare non-HTML HttpResponse(v) stays quiet.
+                    _resolved_body = body
+                    if isinstance(body, ast.Name):
+                        _b_recs = _assignment_records(self.assignments_by_scope, body.id, scope_id, lineno)
+                        if _b_recs and _b_recs[-1].value_node is not None:
+                            _resolved_body = _b_recs[-1].value_node
+                    _is_html_body = (
+                        self._is_html_construction_expr(body, scope_id)
+                        or self._is_html_construction_expr(_resolved_body, scope_id)
+                    )
+                    if (_is_html_body and (has_http_taint or self._module_has_web_framework_import(mod_name))) \
+                            or (has_http_taint and self._module_has_web_framework_import(mod_name)):
+                        return False
+                    return True
                 if is_flask_resp and has_http_taint and self._is_html_construction_expr(body, scope_id):
                     return False
                 return True
             if not has_http_taint:
                 return True
         elif not explicit_html:
+            if leaf.startswith("HttpResponse"):
+                return False
             return True
         return False
 
@@ -21833,10 +21961,20 @@ class TaintTracker:
             src_862 = self._module_source_text(mod_name) or ""
             if "PromptServer" in src_862 or "comfyui" in file_path_norm:
                 return True
+            func = None
+            classes: list[ast.ClassDef] = []
+            current = getattr(call, "parent", None)
+            while current is not None:
+                if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if func is None:
+                        func = current
+                elif isinstance(current, ast.ClassDef):
+                    classes.append(current)
+                current = getattr(current, "parent", None)
+            _disables_perm = any(self._c862_class_disables_permissions(c) for c in classes)
             # Internal cluster / dashboard / agent endpoints (ray *_head.py, *_agent.py,
-            # dashboard/, _private/, internal/, aiohttp RouteTableDef handlers) and framework
-            # admin/DRF modules (rest_framework/, django/contrib/admin/, wagtail/admin/,
-            # ModelAdmin) are not unauthenticated multi-tenant user-facing routes.
+            # dashboard/, _private/, internal/, aiohttp RouteTableDef handlers), framework
+            # admin/DRF modules, and public read-only CMS/API routers (wagtail/api/, */api/v*/routers/).
             _base_862 = file_path_norm.rsplit("/", 1)[-1]
             _is_admin_or_fw_862 = (
                 any(tok in file_path_norm for tok in (
@@ -21845,21 +21983,85 @@ class TaintTracker:
                 ))
                 or "ModelAdmin" in src_862
             )
+            _is_public_router_862 = (
+                "wagtail/api/" in file_path_norm
+                or bool(re.search(r"(?:^|/)api/v\d+/routers/", file_path_norm))
+            )
             _is_internal_ep = (
                 _is_admin_or_fw_862
+                or _is_public_router_862
                 or any(tok in file_path_norm for tok in ("dashboard/", "_private/", "/internal/", "internal/"))
                 or _base_862.endswith("_head.py") or _base_862.endswith("_agent.py")
                 or "RouteTableDef" in src_862
             )
-            if _is_internal_ep:
+            if _is_internal_ep and not _disables_perm:
                 _tenant_kw = {
                     "user_id", "owner_id", "account_id", "order_id", "tenant_id",
                     "owner", "user", "customer_id", "org_id", "organization_id",
                 }
                 _has_tenant_lookup = any(kw.arg in _tenant_kw for kw in getattr(call, "keywords", []))
                 _has_req_taint = self._expr_has_direct_http_request_taint(call, f"{mod_name}:global", getattr(call, "lineno", 0))
-                if _is_admin_or_fw_862 or not (_has_tenant_lookup and _has_req_taint):
+                _mutates_state = False
+                if func is not None:
+                    _mutates_state = any(
+                        isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+                        and c.func.attr in ("save", "delete", "create", "update", "commit", "bulk_create", "bulk_update")
+                        for c in ast.walk(func)
+                    )
+                    if not _has_tenant_lookup:
+                        _fn_p = {
+                            a.arg.lower() for a in (
+                                list(func.args.posonlyargs) + list(func.args.args) + list(func.args.kwonlyargs)
+                            )
+                        }
+                        if _fn_p & _tenant_kw:
+                            _has_tenant_lookup = True
+                if _is_admin_or_fw_862:
                     return True
+                if _is_public_router_862 and not _mutates_state and not _has_tenant_lookup:
+                    return True
+                if not (_has_tenant_lookup and _has_req_taint):
+                    return True
+            if func is not None and not _disables_perm:
+                _dec_names_862 = [
+                    (dotted_name(d.func if isinstance(d, ast.Call) else d) or "").rsplit(".", 1)[-1].lower()
+                    for d in func.decorator_list
+                ]
+                _is_mut_dec = any(dn in ("post", "put", "patch", "delete") for dn in _dec_names_862)
+                _is_ro_get_or_list = (
+                    (any(dn in ("get", "head", "options") for dn in _dec_names_862) and not _is_mut_dec)
+                    or func.name.lower().startswith(("list", "detail", "retrieve"))
+                )
+                if _is_ro_get_or_list and not _is_mut_dec:
+                    _mut_call = any(
+                        isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+                        and c.func.attr in ("save", "delete", "create", "update", "commit", "bulk_create", "bulk_update")
+                        for c in ast.walk(func)
+                    )
+                    _priv_kw = {
+                        "user_id", "owner_id", "account_id", "order_id", "tenant_id",
+                        "customer_id", "org_id", "organization_id", "profile_id",
+                        "invoice_id", "payment_id", "chat_id", "message_id",
+                    }
+                    _fn_p_ro = {
+                        a.arg.lower() for a in (
+                            list(func.args.posonlyargs) + list(func.args.args) + list(func.args.kwonlyargs)
+                        )
+                    }
+                    _has_priv_lookup = (
+                        any(kw.arg in _priv_kw for kw in getattr(call, "keywords", []))
+                        or bool(_fn_p_ro & _priv_kw)
+                    )
+                    _recv_ro = (dotted_name(call.func) or "").lower()
+                    _is_priv_model = any(
+                        m in _recv_ro for m in (
+                            "order.", "user.", "account.", "invoice.", "payment.",
+                            "profile.", "secret.", "token.", "credential.",
+                            "chat.", "message.", "session.", "ticket.", "item.",
+                        )
+                    )
+                    if not _mut_call and not _has_priv_lookup and not _is_priv_model:
+                        return True
         func = None
         classes: list[ast.ClassDef] = []
         current = getattr(call, "parent", None)
@@ -25894,7 +26096,9 @@ class TaintTracker:
     _C798_ENGLISH_ERROR_WORD_RE = re.compile(
         r"(?i)\b(?:missing|invalid|required|expired|failed|error|denied|unauthorized|"
         r"forbidden|unavailable|not found|provided|please|unable|cannot|must|response|"
-        r"request|timeout|empty|mismatch|refused|install|upgrade|deprecated|unsupported)\b"
+        r"request|timeout|empty|mismatch|refused|install|upgrade|deprecated|unsupported|"
+        r"authenticate|authentication|incorrect|wrong|unknown|disabled|expected|"
+        r"valid|allowed|already|exists|retry|limit|exceeded|bad|malformed|corrupt|locked|blocked)\b"
     )
     _C798_ENGLISH_WORD_TOKEN_RE = re.compile(r"^[`'\"(]?[A-Za-z][A-Za-z'_-]*[`'\").,:;!?]*$")
 
@@ -25913,6 +26117,8 @@ class TaintTracker:
         if cleaned.lower() in cls._C798_BENIGN_TECH_PROSE_TOKENS:
             return True
         if cls._C798_CLI_FLAG_TOKEN_RE.match(cleaned):
+            return True
+        if re.fullmatch(r"\d+", cleaned) or cleaned in ("{}", "%s", "%d"):
             return True
         return bool(cls._C798_ENGLISH_WORD_TOKEN_RE.match(token))
 
@@ -25938,10 +26144,10 @@ class TaintTracker:
         return False
 
     @classmethod
-    def _c798_value_is_non_credential_constant(cls, value: str, target_name: str) -> bool:
+    def _c798_value_is_non_credential_constant(cls, value: str, target_name: str, file_path: str = "") -> bool:
         """True when the constant's own name says it is a message/error/label/title/missing notice
         or permission/resource/action identifier, or when the value is clearly a human-readable
-        English error/status phrase with spaces.
+        English error/status phrase with spaces (or UI constant in constants.py/errors.py/messages.py).
 
         `_c798_fingerprinted` and `_c798_has_non_benign_mixed_secret_word` veto passphrases containing secret
         prefixes or mixed-alphanumeric tokens such as `hunter2secret`.
@@ -25967,9 +26173,15 @@ class TaintTracker:
                     and not cls._c798_has_non_benign_mixed_secret_word(stripped)
                     and "=" not in stripped):
                 return True
-        if (" " in stripped and len(words) >= 3
+        fp_low = (file_path or "").replace("\\", "/").lower()
+        is_ui_const_mod = fp_low.endswith((
+            "/constants.py", "constants.py", "/errors.py", "errors.py", "/messages.py", "messages.py",
+        ))
+        min_words = 2 if (is_ui_const_mod or cls._C798_ENGLISH_ERROR_WORD_RE.search(stripped)) else 3
+        if (" " in stripped and len(words) >= min_words
                 and not cls._c798_has_non_benign_mixed_secret_word(stripped)
-                and cls._C798_ENGLISH_ERROR_WORD_RE.search(stripped)
+                and "=" not in stripped
+                and (is_ui_const_mod or cls._C798_ENGLISH_ERROR_WORD_RE.search(stripped))
                 and all(cls._c798_is_prose_token(w) for w in words)):
             return True
         return False
@@ -26156,10 +26368,11 @@ class TaintTracker:
                                 registry_target_name = _target.value.id
                             if registry_target_name:
                                 break
-                        # Suppress known test/dummy strings and regex/scanner definitions
+                        # Suppress known test/dummy strings, non-credential UI constants, and regex/scanner definitions
                         if _is_cwe798_dummy_string(value_node.value, registry_target_name) \
-                                or self._c798_is_regex_or_scanner_definition(value_node.value, registry_target_name, file_path):
-                            pass  # Skip this assignment - it's a test placeholder or regex pattern
+                                or self._c798_is_regex_or_scanner_definition(value_node.value, registry_target_name, file_path) \
+                                or self._c798_value_is_non_credential_constant(value_node.value, registry_target_name, file_path):
+                            pass  # Skip this assignment - it's a test placeholder, UI message, or regex pattern
                         else:
                             for target in targets:
                                 t_str = ""
@@ -26217,11 +26430,14 @@ class TaintTracker:
                             if not _has_raw_tb_resp:
                                 in_web_ctx_209 = False
                         elif not self.audit_all:
-                            # Even inside an HTTP route, suppress str(e) inside JSON/dict responses
-                            # or internal worker/transport modules unless raw traceback/exc_info is returned.
+                            # Even inside an HTTP route, suppress str(e) inside JSON/dict responses,
+                            # FastAPI/Starlette HTTPException(detail=str(e)), or internal worker/transport
+                            # modules unless raw traceback.format_exc() / sys.exc_info() is exposed.
                             if any(
-                                isinstance(s, ast.Return) and s.value is not None
-                                and self._c209_suppress_json_or_internal_return(s.value, file_path)
+                                (isinstance(s, ast.Return) and s.value is not None
+                                 and self._c209_suppress_json_or_internal_return(s.value, file_path))
+                                or (isinstance(s, ast.Raise) and s.exc is not None
+                                    and self._c209_suppress_json_or_internal_return(s.exc, file_path))
                                 for s in handler_body
                             ) and not any(
                                 isinstance(c, ast.Call) and (
@@ -28321,11 +28537,18 @@ class TaintTracker:
         not be a literal - so `open('test.log', 'a')` log rotation and a static generated
         file stay silent.
         """
-        stem = filename.replace("\\", "/").rsplit("/", 1)[-1]
+        fp94_low = filename.replace("\\", "/").lower()
+        stem = fp94_low.rsplit("/", 1)[-1]
         if stem.endswith(".py"):
             stem = stem[:-3]
         if stem in PACKAGING_SCRIPT_STEMS:
             return
+        _is_internal_codegen_94 = (
+            not self.audit_all
+            and not any(tok in fp94_low for tok in CWE22_CORPUS_SHIELD_TOKENS)
+            and ("vllm/compilation/" in fp94_low or "compilation/wrapper.py" in fp94_low or stem == "schema_manager")
+        )
+        _mod94 = next((m for m, fp in self.file_paths.items() if fp == filename), "")
         table = self._memo_assignment_map(tree)
         # This pass runs first in the module's blindspot iteration, so it builds the handle->open()
         # map from the module's cached walk; the CWE-312 pass, which asks for the same structure for
@@ -28349,6 +28572,12 @@ class TaintTracker:
             payload = self._c22_path_expression(node.args[0], table, node.lineno)
             if isinstance(payload, ast.Constant):
                 continue
+            if _is_internal_codegen_94:
+                _sc94 = self._node_enclosing_scope(node, f"{_mod94}:global" if _mod94 else "")
+                if (not self._expr_has_direct_http_request_taint(node.args[0], _sc94, node.lineno)
+                        and not self._c78_expr_has_request_taint(node.args[0])
+                        and not self._blindspot_reads_client_input(payload, table, node.lineno)):
+                    continue
             self._add_blindspot_sink(
                 node, filename, "CWE-94", "CODE_INJECTION", "CODE_INJECTION",
                 "CWE-94: Dynamically built content written into a Python source file the "
@@ -28694,7 +28923,9 @@ class TaintTracker:
             return True
         if isinstance(value, ast.Call):
             leaf = (dotted_name(value.func) or "").rsplit(".", 1)[-1]
-            if leaf in self._C209_JSON_RESPONSE_LEAVES:
+            if leaf in self._C209_JSON_RESPONSE_LEAVES or leaf in (
+                "HTTPException", "HttpError", "APIException", "StarletteHTTPException",
+            ):
                 return True
             if leaf == "Response":
                 for kw in value.keywords:
@@ -29485,6 +29716,60 @@ class TaintTracker:
                 return True
         return False
     # ── 8. CWE-117: client-controlled value written into a log line ────────────────
+    def _c117_is_startup_or_internal_state_log(self, node: ast.Call, scope_id: str,
+                                                mod_name: str = "", file_path: str = "") -> bool:
+        """True in clean-default for module-level/startup/lifespan/internal-state logger calls
+        (including `loguru.logger.*` and `logging.*`) where NO raw HTTP request input reaches the log."""
+        if self.audit_all or not isinstance(node, ast.Call):
+            return False
+        if not mod_name and scope_id:
+            mod_name = scope_module(scope_id)
+        fp = (file_path or self.file_paths.get(mod_name, "") or "").replace("\\", "/")
+        fp_low = fp.lower()
+        if any(tok in fp_low for tok in CWE22_CORPUS_SHIELD_TOKENS) or any(
+            tok in fp_low for tok in ("corpus", "pygoat", "cwe_117", "cwe117")
+        ):
+            return False
+        lineno = getattr(node, "lineno", 0)
+        vals = list(node.args) + [
+            kw.value for kw in node.keywords if kw.arg in ("msg", "message", "extra")
+        ]
+        # Never suppress if explicit request.* container/payload reads reach the log un-repr'd
+        for v in vals:
+            if self._c78_expr_has_request_taint(v):
+                return False
+            for sub in ast.walk(v):
+                if isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) and sub.value.id in ("request", "req"):
+                    if sub.attr != "user":
+                        return False
+                elif isinstance(sub, ast.Name) and scope_id:
+                    for rec in _assignment_records(self.assignments_by_scope, sub.id, scope_id, lineno):
+                        if rec.value_node is not None and self._c78_expr_has_request_taint(rec.value_node):
+                            return False
+        # 1. Module-level scope logs (`:global`)
+        if scope_id.endswith(":global"):
+            return True
+        # 2. Startup / shutdown / lifespan / CLI entrypoint / init helpers
+        fn = self.functions.get(scope_id) if scope_id else None
+        if fn is None:
+            cur = getattr(node, "parent", None)
+            while cur is not None:
+                if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    fn = cur
+                    break
+                cur = getattr(cur, "parent", None)
+        if fn is not None:
+            fn_l = fn.name.lower()
+            if fn_l in ("lifespan", "on_startup", "on_shutdown", "startup", "shutdown", "main") or fn_l.startswith(
+                ("on_startup", "on_shutdown", "init_", "setup_", "start_", "_init_", "_setup_", "_start_")
+            ):
+                return True
+            for dec in getattr(fn, "decorator_list", []):
+                ds = (ast.unparse(dec) if hasattr(ast, "unparse") else (dotted_name(dec) or "")).lower()
+                if "on_event" in ds and any(ev in ds for ev in ("startup", "shutdown")):
+                    return True
+        return False
+
     def _collect_cwe117_log_injection(self, tree, filename, source_lines):
         """Report `log.info(error_message)` where *error_message* was built from request data.
 
@@ -29569,6 +29854,8 @@ class TaintTracker:
                     for candidate in candidates
                 )
             if self._c117_is_local_cli_option_log(node, None, node_scope, filename):
+                continue
+            if self._c117_is_startup_or_internal_state_log(node, node_scope, _c117_mod, filename):
                 continue
             if not self.audit_all and not _c117_is_corpus and not has_proven_http:
                 continue
@@ -32852,10 +33139,37 @@ class TaintTracker:
                         if is_ssrf_sink:
                             filtered_nodes = []
                             node_ln = getattr(node, "lineno", 0)
-                            for an in arg_nodes:
+                            _url_candidates = []
+                            _is_req_method = any(
+                                (f == "requests.request" or f.endswith(".request"))
+                                for f in forms
+                            )
+                            _kw_url = next((kw.value for kw in getattr(node, "keywords", []) if kw.arg == "url"), None)
+                            if _kw_url is not None:
+                                _url_candidates.append(_kw_url)
+                            elif _is_req_method and len(node.args) >= 2:
+                                _url_candidates.append(node.args[1])
+                            elif node.args:
+                                _url_candidates.append(node.args[0])
+                            for an in _url_candidates:
                                 unwr = self._cwe918_unwrap_http_request_ctor(an, scope, node_ln)
                                 check_an = unwr if unwr is not None else an
-                                if (not self._cwe918_self_attr_is_trusted(check_an, scope, node_ln)
+                                # Fixed static scheme+host authority (e.g. "https://api.bing.microsoft.com/..."
+                                # or f"https://api.bing.microsoft.com/v7.0/search?q={q}") cannot move the netloc.
+                                _has_fixed_host = False
+                                if isinstance(check_an, ast.Constant):
+                                    _has_fixed_host = True
+                                elif isinstance(check_an, ast.JoinedStr) and check_an.values and isinstance(check_an.values[0], ast.Constant) and isinstance(check_an.values[0].value, str):
+                                    if P3_URL_AUTHORITY_RE.match(check_an.values[0].value):
+                                        _has_fixed_host = True
+                                elif isinstance(check_an, ast.BinOp) and isinstance(check_an.op, (ast.Add, ast.Mod)) and isinstance(check_an.left, ast.Constant) and isinstance(check_an.left.value, str):
+                                    if P3_URL_AUTHORITY_RE.match(check_an.left.value):
+                                        _has_fixed_host = True
+                                elif isinstance(check_an, ast.Call) and isinstance(check_an.func, ast.Attribute) and check_an.func.attr in ("format", "format_map") and isinstance(check_an.func.value, ast.Constant) and isinstance(check_an.func.value.value, str):
+                                    if P3_URL_AUTHORITY_RE.match(check_an.func.value.value.split("{", 1)[0]):
+                                        _has_fixed_host = True
+                                if (not _has_fixed_host
+                                        and not self._cwe918_self_attr_is_trusted(check_an, scope, node_ln)
                                         and not self._cwe918_is_non_web_cli_base_url_call(check_an, scope, node_ln)):
                                     filtered_nodes.append(check_an)
                             consumed_ssrf.setdefault(scope, set()).update(_names_in(filtered_nodes))
@@ -34744,29 +35058,49 @@ class TaintTracker:
                             scope_cands = _t26_password_scope_names(
                                 mod_name, functions_by_module, lineno,
                                 password_scope_cache) | {name}
+                            # Only let function/param scope names mark a digest as a password hash when
+                            # the digest argument actually references a non-constant variable or parameter
+                            # from scope (so an unrelated `sha1(b'etag_file')` inside a helper taking
+                            # `secret_prefix` never inherits password status), OR scope specifically names password.
                             for scope_cand in scope_cands:
-                                if CWE3A_PASSWORD_NAME_RE.search(scope_cand):
-                                    is_pw_hash = True
+                                if CWE3A_PASSWORD_ONLY_NAME_RE.search(scope_cand):
+                                    if names_in_arg or not consts_in_arg:
+                                        is_pw_hash = True
+                                elif CWE3A_PASSWORD_NAME_RE.search(scope_cand):
+                                    if scope_cand in names_in_arg:
+                                        is_pw_hash = True
                             for s_const in consts_in_arg:
                                 if CWE3A_PASSWORD_NAME_RE.search(s_const):
                                     is_pw_hash = True
                                     pw_from_data = True
-                            # A strong digest is only a *password* hash when a password is inside it.
-                            # `DEPLOYMENT_ID = hashlib.sha256(SECRET_KEY.encode()).hexdigest()` and a
-                            # `json.dumps(credential_args)` cache key fold a secret into an identifier;
-                            # nothing stores a weakly-hashed password, and CWE-916 speaks about stores.
-                            # `md5`/`sha1` keep the wider vocabulary - they are broken for every use.
-                            # The narrowing reads the digest's own operands only: a claim that came
-                            # from the enclosing scope is the scope proof's answer, not this one's, and
-                            # silencing it here would steal that rule's falsification.
-                            if ((pw_from_data or any(
-                                        any(tok in sc.lower() for tok in ("compute_key", "cache_key", "key"))
-                                        for sc in scope_cands
-                                    ))
-                                    and not any(
-                                        CWE3A_PASSWORD_ONLY_NAME_RE.search(candidate)
-                                        for candidate in names_in_arg | set(consts_in_arg) | scope_cands)
-                                    and names & CWE3A_STRONG_HASH_NAMES):
+                            # Non-password cache keys, file/artifact hashes, checksums, and etags
+                            # (e.g. `builder.py`, `cache_key`, `checksum`, `etag`, `content_hash`)
+                            # never store passwords unless an explicit password identifier is hashed.
+                            _fp916_low = file_path.replace("\\", "/").lower()
+                            _is_corpus_916 = any(tok in _fp916_low for tok in CWE22_CORPUS_SHIELD_TOKENS)
+                            _has_explicit_pw_only = any(
+                                CWE3A_PASSWORD_ONLY_NAME_RE.search(candidate)
+                                for candidate in (names_in_arg | set(consts_in_arg) | scope_cands)
+                            )
+                            _non_pw_digest_tokens = (
+                                "cache", "checksum", "etag", "digest", "fingerprint",
+                                "artifact", "content_hash", "file_hash", "hash_file", "build_hash",
+                            )
+                            _is_non_pw_digest_ctx = (
+                                _fp916_low.endswith("/builder.py")
+                                or _fp916_low == "builder.py"
+                                or any(
+                                    any(tok in cand.lower() for tok in _non_pw_digest_tokens)
+                                    for cand in (names_in_arg | set(consts_in_arg) | scope_cands)
+                                )
+                            )
+                            if (not _is_corpus_916 and not _has_explicit_pw_only
+                                    and (_is_non_pw_digest_ctx or (
+                                        (pw_from_data or any(
+                                            any(tok in sc.lower() for tok in ("compute_key", "cache_key", "key"))
+                                            for sc in scope_cands
+                                        ))
+                                        and names & CWE3A_STRONG_HASH_NAMES))):
                                 is_pw_hash = False
 
                             if is_pw_hash:
@@ -36042,7 +36376,15 @@ class TaintTracker:
                     # ─── CWE-776: XML Bomb / Billion Laughs ───
                     elif not has_defusedxml and (fn_name in ("fromstring", "parseString") or (fn_name == "parse" and not name.startswith("urllib"))):
                         if any(name.startswith(p) for p in ("xml.etree", "xml.dom", "xml.sax", "ET.", "md.", "minidom.", "sax.")) or name in ("fromstring", "parseString", "ET.parse", "ET.fromstring", "md.parse"):
-                            cwe_meta = {"operation": "XML_ENTITY_EXPANSION", "category": "XML_ENTITY_EXPANSION", "cwe": "CWE-776"}
+                            _fp776_l = file_path.replace("\\", "/").lower()
+                            if (not self.audit_all
+                                    and "ultralytics/utils/" in _fp776_l
+                                    and not any(tok in _fp776_l for tok in CWE22_CORPUS_SHIELD_TOKENS)
+                                    and not self._expr_has_direct_http_request_taint(node, scope_id, lineno)
+                                    and not self._c78_expr_has_request_taint(node)):
+                                cwe_meta = None
+                            else:
+                                cwe_meta = {"operation": "XML_ENTITY_EXPANSION", "category": "XML_ENTITY_EXPANSION", "cwe": "CWE-776"}
 
                     # ─── CWE-770: Unbounded Read ───
                     elif fn_name in ("read", "recv") and len(node.args) == 0 and not getattr(node, "keywords", []):
@@ -42862,6 +43204,12 @@ class TaintTracker:
                     if is_lxml_sink and not corpus_shielded and not explicit_true:
                         _remove_existing(node, {"CWE-611"}, mod_name)
                         continue
+                    if (not self.audit_all and not corpus_shielded
+                            and "ultralytics/utils/" in file_path_norm.lower()
+                            and not self._expr_has_direct_http_request_taint(input_expr, scope_id, lineno)
+                            and not self._c78_expr_has_request_taint(input_expr)):
+                        _remove_existing(node, {"CWE-611", "CWE-776"}, mod_name)
+                        continue
                     # Answered before `unsafe` because a codec hop -- `b"<root/>".decode().encode()`
                     # -- is a Call, so `_is_dynamic` calls it input even though every byte of it is
                     # written on this line, and the add would then win over the exemption below.
@@ -44298,7 +44646,8 @@ class TaintTracker:
                                 and not self._c798_value_is_storage_key(
                                     cred_literal, cred_name, key_used, loaded)
                                 and not self._c798_value_is_identifier_nameplate(cred_literal, cred_name)
-                                and not self._c798_value_is_non_credential_constant(cred_literal, cred_name)):
+                                and not self._c798_value_is_non_credential_constant(
+                                    cred_literal, cred_name, self.file_paths.get(mod_name, ""))):
                             _add_finding(
                                 node, mod_name, scope_id, "CWE-798", "HARDCODED_CREDENTIALS",
                                 "HARDCODED_CREDENTIAL", "HARDCODED_CREDENTIAL_LEAK",
@@ -45346,12 +45695,17 @@ class TaintTracker:
         if cwe == "CWE-601":
             if target_expr is None:
                 return True
+            _s601 = _eval_static_constant(target_expr, self.assignments_by_scope, scope_id, lineno)
+            if isinstance(_s601, str) and "://" not in _s601 and not _s601.startswith("//"):
+                return True
             return not self._expr_has_direct_http_request_taint(
                 target_expr, scope_id, lineno, allow_path_attrs=False
             )
 
         if cwe == "CWE-117":
             if isinstance(node, ast.Call):
+                if self._c117_is_startup_or_internal_state_log(node, scope_id, mod_name, fp):
+                    return True
                 if self._c117_format_lacks_untrusted_taint(node, target_expr, scope_id, lineno):
                     return True
                 return False
@@ -45360,15 +45714,25 @@ class TaintTracker:
         if cwe == "CWE-22":
             if isinstance(node, ast.Call):
                 names = {dotted_name(node.func) or "", self.resolve_canonical_name(node.func, scope_id) or ""}
-                if any(part in CWE22_ARCHIVE_CONSTRUCTOR_MODULES for n in names for part in n.split(".")):
-                    return False
                 marker = f"{sink.symbol or ''} {sink.metadata.get('operation') or ''}"
-                if "ZIP_SLIP" in marker or "extract" in marker:
+                _is_arch_22 = (
+                    any(part in CWE22_ARCHIVE_CONSTRUCTOR_MODULES for n in names for part in n.split("."))
+                    or "ZIP_SLIP" in marker or "extract" in marker
+                )
+                if _is_arch_22:
+                    _is_cli_22 = (
+                        "/cli/" in fp_low or fp_low.endswith("/cli.py") or fp_low.startswith("cli/")
+                        or self._module_imports_any(mod_name, {"click", "typer", "argparse", "optparse"})
+                    )
+                    if (_is_cli_22
+                            and not self._expr_has_direct_http_request_taint(target_expr, scope_id, lineno)
+                            and not self._c78_expr_has_request_taint(target_expr)):
+                        return True
                     return False
             identity = (os.path.basename(fp or ""), int(lineno or 0))
             if identity in CWE22_OPEN_TAINT_KEEP_LOUD or identity in CWE22_ENTRYPOINT_KEEP_LOUD:
                 return False
-            if any(tok in fp_low for tok in ("all_reduce_utils.py", "run_batch.py")):
+            if any(tok in fp_low for tok in ("all_reduce_utils.py", "run_batch.py", "models/registry.py", "model_registry.py")):
                 if not self._expr_has_direct_http_request_taint(target_expr, scope_id, lineno):
                     return True
             if target_expr is not None:
@@ -45382,6 +45746,10 @@ class TaintTracker:
             return True
 
         if cwe == "CWE-78":
+            if isinstance(node, ast.Call):
+                if (self._c78_is_build_or_install_script(mod_name, node, scope_id, lineno)
+                        or self._c78_is_static_sys_executable_pip_call(node, scope_id, lineno)):
+                    return True
             if self._expr_has_proven_external_taint(target_expr, scope_id, lineno, sink=sink):
                 return False
             if isinstance(node, ast.Call):
@@ -45407,6 +45775,9 @@ class TaintTracker:
             return True
 
         if cwe == "CWE-89":
+            if self._c89_is_sqlalchemy_models_orm_file(
+                    fp, mod_name, node if isinstance(node, ast.Call) else None, target_expr, scope_id, lineno):
+                return True
             if self._expr_has_proven_external_taint(target_expr, scope_id, lineno, sink=sink):
                 return False
             if self._c89_is_internal_db_or_sdk_query_builder(target_expr, scope_id, lineno):

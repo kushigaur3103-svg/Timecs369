@@ -675,7 +675,9 @@ _REAL_PROVIDER_TOKEN_RE = re.compile(
 _ENGLISH_PROSE_ERROR_WORD_RE = re.compile(
     r"(?i)\b(?:missing|invalid|required|expired|failed|error|denied|unauthorized|"
     r"forbidden|unavailable|not found|provided|please|unable|cannot|must|response|"
-    r"request|timeout|empty|mismatch|refused|installed)\b"
+    r"request|timeout|empty|mismatch|refused|installed|"
+    r"authenticate|authentication|incorrect|wrong|unknown|disabled|expected|"
+    r"valid|allowed|already|exists|retry|limit|exceeded|bad|malformed|corrupt|locked|blocked)\b"
 )
 _ENGLISH_WORD_TOKEN_RE = re.compile(r"^[`'\"(]?[A-Za-z][A-Za-z'_-]*[`'\").,:;!?]*$")
 _MIXED_SECRET_WORD_RE = re.compile(r"(?i)[a-z]+\d+[a-z]*|\d+[a-z]+")
@@ -700,6 +702,8 @@ def _has_non_benign_mixed_secret_word(text: str) -> bool:
 def _is_english_or_tech_prose_token(tok: str) -> bool:
     cleaned = tok.strip("`'\"()[]{}.,:;!?")
     if cleaned.lower() in _BENIGN_TECH_PROSE_TOKENS or _CLI_FLAG_TOKEN_RE.match(cleaned):
+        return True
+    if re.fullmatch(r"\d+", cleaned) or cleaned in ("{}", "%s", "%d"):
         return True
     return bool(_ENGLISH_WORD_TOKEN_RE.match(tok))
 
@@ -1029,13 +1033,20 @@ def scan_text(text: str, filename: str = "<string>") -> List[SecretFinding]:
                         is_dummy = True
                     elif (
                         " " in val_str.strip()
+                        and "=" not in val_str
                         and not _has_non_benign_mixed_secret_word(val_str)
                         and not re.search(r"(?i)(?:sk-|sk_live|sk_test|pk_live|pk_test|akia|gh[pousr]_|xox[baprs]-|eyJ|-----begin)", val_str)
                         and (
                             (any(_NON_CREDENTIAL_VAR_SUFFIX_RE.search(vn) for vn, _ in target_names) and len(val_str.split()) >= 2)
                             or (
-                                len(val_str.split()) >= 3
-                                and _ENGLISH_PROSE_ERROR_WORD_RE.search(val_str)
+                                len(val_str.split()) >= (2 if (
+                                    filename.replace("\\", "/").lower().endswith(("/constants.py", "constants.py", "/errors.py", "errors.py", "/messages.py", "messages.py"))
+                                    or _ENGLISH_PROSE_ERROR_WORD_RE.search(val_str)
+                                ) else 3)
+                                and (
+                                    _ENGLISH_PROSE_ERROR_WORD_RE.search(val_str)
+                                    or filename.replace("\\", "/").lower().endswith(("/constants.py", "constants.py", "/errors.py", "errors.py", "/messages.py", "messages.py"))
+                                )
                                 and all(_is_english_or_tech_prose_token(w) for w in val_str.split())
                             )
                         )
