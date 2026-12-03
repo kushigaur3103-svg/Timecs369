@@ -153,11 +153,12 @@ EXTRA_NON_PRODUCTION_DIRS = frozenset({"cookbook", "docs", "doc", "demos", "demo
                                        "benchmarks", "benchmark", "tutorials", "migrations", "scripts",
                                        "api-docs", "api_docs", "swagger", "openapi",
                                        "docs_src", "hacking", "dev", "devscripts",
-                                       "contributing-docs", ".github", "conformance"})
+                                       "contributing-docs", ".github", "conformance",
+                                       "ci", "release", "releases"})
 _NON_PROD_ENV_FILENAMES = frozenset({".env.test", ".env.example", ".env.sample", ".env.template", ".env.dist"})
 _NON_PROD_ENV_SUFFIXES = (".test", ".example", ".sample", ".template", ".dist")
 # Third-party vendored / auto-generated trees, opt back in with --include-vendor.
-VENDOR_DIRS = frozenset({"vendor", "_vendor", "third_party"})
+VENDOR_DIRS = frozenset({"vendor", "_vendor", "third_party", "thirdparty", "_thirdparty", "llama-dev"})
 # Non-production filenames skipped inside an otherwise-production tree, and the auto-generated protobuf
 # suffix. A file named on the command line is never skipped -- only a directory walk applies these.
 NON_PRODUCTION_FILENAMES = ("test_*.py", "*_test.py", "*_tests.py", "*_testing.py", "conftest.py",

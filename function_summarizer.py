@@ -60,7 +60,8 @@ def expr_is_boolean_valued(expr: ast.AST) -> bool:
 # numbers -- it constructs no arbitrary class and executes nothing the payload chose -- so it carries
 # no CWE-502 obligation. Zulip paid for the collision twice over: `zerver/lib/queue.py` and
 # `zerver/lib/send_email.py` were reported as unsafe deserialization on `orjson.loads(...)`.
-JSON_PARSER_MODULES = frozenset({"json", "orjson", "ujson", "simplejson"})
+JSON_PARSER_MODULES = frozenset({"json", "orjson", "ujson", "simplejson", "rapidjson"})
+SAFE_TENSOR_MODULES = frozenset({"safetensors"})
 JSON_LEAF_SINKS = frozenset({"loads", "load"})
 UNSAFE_DESER_PICKLE_MODULES = frozenset({
     "pickle", "_pickle", "cPickle", "cpickle", "cloudpickle", "marshal", "dill",
@@ -365,6 +366,8 @@ class FunctionSummarizer:
         yaml.load without SafeLoader/FullLoader, or torch.load without weights_only=True."""
         mod_root, leaf = self._resolve_deser_target(call.func, mod_name, local_imports)
         if not mod_root:
+            return False
+        if mod_root in JSON_PARSER_MODULES or mod_root in SAFE_TENSOR_MODULES:
             return False
         if mod_root in UNSAFE_DESER_PICKLE_MODULES:
             return leaf in ("load", "loads", "Unpickler")
