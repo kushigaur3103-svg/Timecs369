@@ -62,6 +62,12 @@ def expr_is_boolean_valued(expr: ast.AST) -> bool:
 # `zerver/lib/send_email.py` were reported as unsafe deserialization on `orjson.loads(...)`.
 JSON_PARSER_MODULES = frozenset({"json", "orjson", "ujson", "simplejson"})
 JSON_LEAF_SINKS = frozenset({"loads", "load"})
+UNSAFE_DESER_PICKLE_MODULES = frozenset({
+    "pickle", "_pickle", "cPickle", "cpickle", "cloudpickle", "marshal", "dill",
+})
+SAFE_YAML_LOADER_NAMES = frozenset({
+    "SafeLoader", "CSafeLoader", "FullLoader", "CFullLoader", "BaseLoader", "CBaseLoader",
+})
 
 # A unit-test assertion compares two values; it is not a place where data is handed to something
 # dangerous. Left unmarked, a helper shaped like `ZulipTestCaseMixin.assertEqual(self, first, second)`
@@ -254,10 +260,10 @@ class FunctionSummarizer:
                         call_name = sub.func.attr
 
                     cwe = KNOWN_SINKS.get(call_name)
-                    if cwe == "CWE-502" and call_name in JSON_LEAF_SINKS:
-                        # Same leaf, different guarantee: a JSON parser builds values, not objects.
-                        if self._parses_json_only(sub.func, mod_name, local_imports):
-                            continue
+                    if call_name == "open" and self._is_shelve_open(sub.func, mod_name, local_imports):
+                        cwe = "CWE-502"
+                    elif cwe == "CWE-502" and not self._is_unsafe_deserialization_call(sub, mod_name, local_imports):
+                        continue
                     if cwe:
                         for position, arg in enumerate(sub.args):
                             # DB-API semantics: execute(operation, parameters) interpolates
@@ -290,6 +296,85 @@ class FunctionSummarizer:
                 summary.is_sanitizer = True
 
         return summary
+
+    def _resolve_deser_target(
+        self,
+        func: ast.AST,
+        mod_name: str,
+        local_imports: Optional[dict[str, tuple[str, str]]] = None,
+    ) -> tuple[str, str]:
+        """Resolve (source_module, imported_or_attr_name) for a deserialization callee."""
+        module_index = self.indexer.modules.get(mod_name)
+        bindings = getattr(module_index, "imports", None) or {}
+        if isinstance(func, ast.Attribute):
+            recv = func.value
+            local = recv.id if isinstance(recv, ast.Name) else ""
+            if local:
+                if local_imports and local in local_imports:
+                    src_mod, imp_name = local_imports[local]
+                    mod_root = (src_mod or imp_name).split(".", 1)[0]
+                    return mod_root, func.attr
+                binding = bindings.get(local)
+                if binding is not None:
+                    mod_root = (binding.source_module or binding.imported_name or local).split(".", 1)[0]
+                    return mod_root, func.attr
+                return local, func.attr
+            return "", func.attr
+        if isinstance(func, ast.Name):
+            if local_imports and func.id in local_imports:
+                src_mod, imp_name = local_imports[func.id]
+                return src_mod.split(".", 1)[0], imp_name
+            binding = bindings.get(func.id)
+            if binding is not None:
+                return binding.source_module.split(".", 1)[0], (binding.imported_name or func.id)
+            return "", func.id
+        return "", ""
+
+    def _is_shelve_open(
+        self,
+        func: ast.AST,
+        mod_name: str,
+        local_imports: Optional[dict[str, tuple[str, str]]] = None,
+    ) -> bool:
+        mod_root, leaf = self._resolve_deser_target(func, mod_name, local_imports)
+        return mod_root == "shelve" and leaf == "open"
+
+    def _is_unsafe_deserialization_call(
+        self,
+        call: ast.Call,
+        mod_name: str,
+        local_imports: Optional[dict[str, tuple[str, str]]] = None,
+    ) -> bool:
+        """True ONLY for actual unsafe deserializers: pickle/cPickle/marshal/dill/shelve,
+        yaml.load without SafeLoader/FullLoader, or torch.load without weights_only=True."""
+        mod_root, leaf = self._resolve_deser_target(call.func, mod_name, local_imports)
+        if not mod_root:
+            return False
+        if mod_root in UNSAFE_DESER_PICKLE_MODULES:
+            return leaf in ("load", "loads", "Unpickler")
+        if mod_root == "shelve":
+            return leaf == "open"
+        if mod_root == "yaml":
+            if leaf == "unsafe_load":
+                return True
+            if leaf not in ("load", "load_all"):
+                return False
+            for kw in call.keywords:
+                if kw.arg == "Loader":
+                    lname = self._callee_name(kw.value) or ""
+                    if lname in SAFE_YAML_LOADER_NAMES:
+                        return False
+            return True
+        if mod_root == "torch":
+            if leaf != "load":
+                return False
+            for kw in call.keywords:
+                if kw.arg == "weights_only" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                    return False
+            return True
+        if mod_root == "jsonpickle":
+            return leaf in ("decode", "unpickler")
+        return False
 
     def _parses_json_only(
         self,
