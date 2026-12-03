@@ -20868,6 +20868,31 @@ class TaintTracker:
             return False
         return not self._drf_response_delivers_markup(call, scope_id, lineno)
 
+    _C79_JSON_REPLY_LEAVES = frozenset({
+        "JSONResponse", "ORJSONResponse", "UJSONResponse", "jsonify", "dumps",
+    })
+
+    def _c79_func_returns_only_json(self, func: ast.AST) -> bool:
+        """True when every Return in *func* hands back a JSON payload (JSONResponse / jsonify /
+        json.dumps / dict literal) and none returns a bare HTML string body. A view that returns
+        the f-string directly (flask text/html default) is NOT JSON-only and stays loud.
+        """
+        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return False
+        returns = [n for n in ast.walk(func) if isinstance(n, ast.Return) and n.value is not None]
+        if not returns:
+            return False
+        for ret in returns:
+            v = ret.value
+            if isinstance(v, ast.Dict):
+                continue
+            if isinstance(v, ast.Call):
+                leaf = (dotted_name(v.func) or "").rsplit(".", 1)[-1]
+                if leaf in self._C79_JSON_REPLY_LEAVES:
+                    continue
+            return False
+        return True
+
     def _cwe79_is_non_html_asgi_response(self, call: ast.Call, mod_name: str,
                                          canon_name: Optional[str], scope_id: str,
                                          lineno: int) -> bool:
@@ -21570,6 +21595,16 @@ class TaintTracker:
                 or _base_862.endswith("_head.py") or _base_862.endswith("_agent.py")
             )
             if not _is_internal_ep and "RouteTableDef" in src_862:
+                _is_internal_ep = True
+            # Framework base / generic library classes and ModelAdmin subclasses carry their
+            # own permission system (DRF generics/authtoken admin, django/wagtail admin): the
+            # object fetch is not an unauthenticated user-facing route. Same tenant-ID exception.
+            if not _is_internal_ep and (
+                any(tok in file_path_norm for tok in (
+                    "rest_framework/", "django/contrib/admin/", "wagtail/admin/",
+                    "authtoken/admin", "/admin.py"))
+                or "ModelAdmin" in src_862
+            ):
                 _is_internal_ep = True
             if _is_internal_ep:
                 _tenant_kw = {
@@ -29933,6 +29968,7 @@ class TaintTracker:
                 isinstance(p, ast.Constant) and isinstance(p.value, str) and (
                     self._c319_str_is_local_or_ipc(p.value)
                     or p.value.lower().startswith(self._C319_IPC_SCHEMES)
+                    or ".cluster.local" in p.value.lower()
                 )
                 for p in target_expr.values
             )
@@ -30565,6 +30601,8 @@ class TaintTracker:
             if (self._c89_interpolated_holes_are_safe_quoted_or_orm(statement, _st_scope, node.lineno)
                     or self._cwe89_is_sqlalchemy_orm_or_helper_call(node, statement, _st_scope, node.lineno)):
                 continue
+            if self._c89_text_is_internal_ddl_no_http(statement, _st_scope, node.lineno):
+                continue
             if self._blindspot_line_suppressed(source_lines, node):
                 continue
             self._add_blindspot_sink(
@@ -30598,6 +30636,55 @@ class TaintTracker:
                 and statement.func.attr == "format":
             return bool(statement.args or statement.keywords)
         return False
+
+    _C89_DDL_TEMPLATE_RE = re.compile(
+        r"(?i)\b(create\s+table|alter\s+table|drop\s+table|create\s+index|drop\s+index|"
+        r"pragma|sqlite_master|select\s+1|create\s+unique|add\s+column|rename\s+to)\b")
+
+    def _c89_text_is_internal_ddl_no_http(self, statement: ast.AST, scope_id: str, lineno: int) -> bool:
+        """True for DDL / schema-migration `text(...)` whose interpolated holes carry no HTTP
+        request taint (open-webui internal/db.py CREATE/ALTER/PRAGMA migrations). A DML statement
+        (SELECT/INSERT/UPDATE/DELETE) or any hole fed by request/client input stays loud.
+        """
+        if self.audit_all or statement is None:
+            return False
+        fp = (self.file_paths.get(scope_module(scope_id), "") or "").replace("\\", "/")
+        if any(tok in fp for tok in CWE22_CORPUS_SHIELD_TOKENS):
+            return False
+        template_parts: list[str] = []
+        holes: list[ast.AST] = []
+        if isinstance(statement, ast.JoinedStr):
+            for p in statement.values:
+                if isinstance(p, ast.Constant) and isinstance(p.value, str):
+                    template_parts.append(p.value)
+                elif isinstance(p, ast.FormattedValue):
+                    holes.append(p.value)
+        elif isinstance(statement, ast.BinOp) and isinstance(statement.op, ast.Mod):
+            if isinstance(statement.left, ast.Constant) and isinstance(statement.left.value, str):
+                template_parts.append(statement.left.value)
+            holes.append(statement.right)
+        elif (isinstance(statement, ast.Call) and isinstance(statement.func, ast.Attribute)
+                and statement.func.attr == "format"
+                and isinstance(statement.func.value, ast.Constant)
+                and isinstance(statement.func.value.value, str)):
+            template_parts.append(statement.func.value.value)
+            holes.extend(statement.args)
+            holes.extend(kw.value for kw in statement.keywords)
+        else:
+            return False
+        if not self._C89_DDL_TEMPLATE_RE.search(" ".join(template_parts)):
+            return False
+        for h in holes:
+            if self._expr_has_untrusted_http_cli_taint(h, scope_id, lineno) \
+                    or self._c78_expr_has_request_taint(h):
+                return False
+            for sub in ast.walk(h):
+                if isinstance(sub, ast.Name) and sub.id in ("request", "req", "flask_request", "web_request"):
+                    return False
+                if isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) \
+                        and sub.value.id in ("request", "req"):
+                    return False
+        return True
 
     # ── 12c. CWE-89: request-controlled order= interpolated into an ORM search ────────
     def _collect_cwe89_orm_order_injection(self, tree, filename, source_lines, module=""):
@@ -40024,6 +40111,10 @@ class TaintTracker:
                             )):
                         return True
                     _fn_79 = self.functions.get(scope_id)
+                    if _fn_79b is not None and self._c79_func_returns_only_json(_fn_79b):
+                        # The HTML-shaped string is a field of a JSON payload (JSONResponse /
+                        # jsonify / dict), not an HTML HTTP response body — no XSS surface.
+                        return True
                     _is_ui_helper_no_route = (
                         self._module_imports_any(mod_name, {"gradio", "streamlit", "panel", "nicegui", "dash"})
                         and _fn_79 is not None
@@ -45102,6 +45193,12 @@ class TaintTracker:
         for assign_stmt, scope_id, lineno in self.ssl_attr_assigns:
             mod_name = scope_module(scope_id)
             file_path = self.file_paths.get(mod_name, "unknown.py")
+            if (not self.audit_all
+                    and any(tok in file_path.replace("\\", "/").lower()
+                            for tok in ("localstack/", "moto/", "testcontainers/"))):
+                # Local cloud emulators / test harnesses disable TLS verification against their
+                # own loopback endpoints; not a production certificate-validation defect.
+                continue
             sink_id = self.next_sink_id()
             sink_node = SecurityNode(
                 id=sink_id,
@@ -45131,6 +45228,18 @@ class TaintTracker:
                 if not self._ssl_callsite_disabled(call_node, caller_scope):
                     continue
                 _ssl_file = self.file_paths.get(scope_module(caller_scope), "unknown.py")
+                if (not self.audit_all
+                        and any(tok in _ssl_file.replace("\\", "/").lower()
+                                for tok in ("localstack/", "moto/", "testcontainers/"))):
+                    continue
+                if not self.audit_all and isinstance(call_node, ast.Call):
+                    _ssl_url = next((kw.value for kw in call_node.keywords
+                                     if kw.arg in ("url", "uri", "endpoint")), None)
+                    if _ssl_url is None and call_node.args:
+                        _ssl_url = call_node.args[0]
+                    if _ssl_url is not None and self._c319_targets_local_or_ipc(
+                            call_node, _ssl_url, caller_scope, getattr(call_node, "lineno", 0)):
+                        continue
                 if self._blindspot_line_suppressed(self._source_lines_by_file.get(_ssl_file, []), call_node):
                     continue
                 self._add_blindspot_sink(
@@ -45221,6 +45330,24 @@ class TaintTracker:
                 if sink in self.sinks:
                     self.sinks.remove(sink)
                 continue
+
+            if cwe == "CWE-295" and not self.audit_all:
+                # Early gate: SSL sinks are structural synthetic sources emitted before the
+                # per-CWE arm, so the emulator/localhost refusal must run here to cover all paths.
+                _fp295 = (sink.location.file or "").replace("\\", "/").lower()
+                _local295 = any(tok in _fp295 for tok in ("localstack/", "moto/", "testcontainers/"))
+                if not _local295 and isinstance(record.node, ast.Call):
+                    _u295 = next((kw.value for kw in record.node.keywords
+                                  if kw.arg in ("url", "uri", "endpoint")), None)
+                    if _u295 is None and record.node.args:
+                        _u295 = record.node.args[0]
+                    if _u295 is not None and self._c319_targets_local_or_ipc(
+                            record.node, _u295, record.scope_id, record.lineno):
+                        _local295 = True
+                if _local295:
+                    if sink in self.sinks:
+                        self.sinks.remove(sink)
+                    continue
 
             if cwe == "CWE-22" and target_expr is not None and (
                     self._c22_path_is_repo_internal_enumeration(
@@ -45468,6 +45595,18 @@ class TaintTracker:
                 continue
 
             if cwe == "CWE-295":
+                _ssl_fp295 = (sink.location.file or "").replace("\\", "/").lower()
+                if not self.audit_all and (
+                    any(tok in _ssl_fp295 for tok in ("localstack/", "moto/", "testcontainers/"))
+                    or (isinstance(record.node, ast.Call)
+                        and self._c319_targets_local_or_ipc(
+                            record.node, target_expr, record.scope_id, record.lineno))
+                ):
+                    # Local cloud emulators / test harnesses and loopback endpoints disable TLS
+                    # verification against their own services, not a production MITM exposure.
+                    if sink in self.sinks:
+                        self.sinks.remove(sink)
+                    continue
                 self.edges.append(DataFlowEdge(
                     source_id="INSECURE_CONFIGURATION",
                     target_id=sink.id,
