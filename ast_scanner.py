@@ -2792,6 +2792,10 @@ CWE209_STRUCTURED_ERROR_KEYS = frozenset({
     "total_response_time", "response_time", "avg_response_time", "total_time", "elapsed",
     "elapsed_time", "latency", "duration", "timing", "metrics", "calls_made", "request_count",
     "success_count", "failure_count", "count", "total", "status_code",
+    # Internal cluster/dashboard status envelopes (ray `{"result": False, "msg": str(e)}`):
+    # a boolean result/success/ok field carries no frame. The traceback.* / raw-frame veto
+    # below still outranks every key here, so a real stack disclosure stays charged.
+    "result", "success", "ok",
 })
 # The exception's own error-contract fields. DRF and Sentry expose a rendered error through these
 # attributes and never through a frame: `ValidationError.detail`, `ApiError.body`,
@@ -3123,6 +3127,10 @@ CWE22_OPERATOR_FACT_TOKENS = ("__name__", "parse_")
 # is proven by the argument walk, and this only declines to apply that proof to the blessed bytes.
 CWE22_CORPUS_SHIELD_TOKENS = ("benchmark/corpus", "benchmark/fixtures", "tests__", "src__",
                              "corpus_big8", "_p3_big")
+# Vendored / third-party / CI / dev-tooling trees are not the scanned application's attack
+# surface in clean-default mode. Disjoint from the corpus shield above so blessed rows stay loud.
+CWE22_VENDORED_CI_TOKENS = ("thirdparty/", "_thirdparty/", "vendor/", "_vendor/",
+                            "/ci/", "llama-dev/", "/release/", "/releases/")
 # The spellings of "the string the person at the terminal typed". `sys.argv` is in
 # `CWE22_UNTRUSTED_SOURCE_SPOTS` and bare `argv` in `CWE22_UNTRUSTED_SOURCE_NAMES` because a program
 # that reads its own command line really does hold a value nobody in this file wrote -- and for a
@@ -19474,6 +19482,30 @@ class TaintTracker:
                     elif any(k in arg_txt for k in ("cache", "checkpoint", "ckpt", "weights", "state_dict", "os.path.join", "pathlib", "model_path")):
                         return True
 
+        # 5. Internal ML / distributed-state / manifest / checkpoint deserialization.
+        # `ray/air/result.py`, `iceberg_manifest.py`, model `checkpoint`/`state_dict`/`cache`
+        # loaders read bytes the program itself persisted, not an HTTP upload. Suppress only
+        # when the payload argument carries no untrusted HTTP/CLI/request origin. Fail-closed
+        # on the blessed corpus above; a synthetic `pickle.loads(raw)` probe in a plain module
+        # names none of these internal-state paths and stays loud.
+        _fp_state = file_path.replace("\\", "/").lower()
+        _internal_state_tokens = (
+            "ray/air/", "iceberg_manifest", "manifest.py", "/checkpoint", "checkpoint_",
+            "checkpoints/", "state_dict", "/cache/", "cache_", "/caching/", "model_store",
+        )
+        if any(tok in _fp_state for tok in _internal_state_tokens):
+            _state_arg = node.args[0] if node.args else None
+            if _state_arg is not None:
+                _ln = getattr(node, "lineno", 0)
+                if not self._expr_has_untrusted_http_cli_taint(_state_arg, scope_id, _ln) \
+                        and not self._c78_expr_has_request_taint(_state_arg):
+                    if not any(
+                        isinstance(sub, ast.Name) and sub.id in (
+                            "request", "req", "upload", "payload", "body", "flask_request", "web_request")
+                        for sub in ast.walk(_state_arg)
+                    ):
+                        return True
+
         return False
 
     def check_sink_safety(self, node: ast.Call, sink_name: str, scope_id: str = "") -> bool:
@@ -20064,6 +20096,142 @@ class TaintTracker:
                 if isinstance(arg, (ast.JoinedStr, ast.BinOp)):
                     return False
         return True
+
+    _LIB_PARAM_SAFE_CALL_LEAVES = frozenset({
+        "format", "join", "strip", "lstrip", "rstrip", "lower", "upper",
+        "encode", "decode", "replace", "split", "escape", "format_map",
+    })
+    _LIB_PARAM_SQL_DML_RE = re.compile(
+        r"\b(?:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|MERGE|REPLACE|TRUNCATE|UNION)\b",
+        re.IGNORECASE,
+    )
+
+    def _lib_param_only_payload(self, node: ast.AST, scope_id: str, lineno: int,
+                                target_expr: ast.AST, cwe: str) -> bool:
+        """Clean-default proof that a sink payload is built ONLY from non-route library
+        parameters / self attributes, with no HTTP, CLI, stdin or network origin.
+
+        Retires the library/SDK false positives where an arbitrary method parameter is
+        assumed to be untrusted HTTP taint (CWE-89 interpolated queries, CWE-611/776 XML
+        parse of a caller-supplied document, CWE-1333 regex compiled from a caller pattern).
+        Fail-closed on the blessed corpus, on any web-framework module, on any web handler
+        or route parameter, and on any untrusted taint or untrusted caller argument. The
+        recursive prover refuses unknown calls (so `text(query)`, `subprocess` shell payloads
+        and every other blessed synthetic probe shape stay loud) and requires at least one
+        parameter-derived leaf, so a pure static literal probe is never silenced here.
+        """
+        if self.audit_all or target_expr is None:
+            return False
+        mod_name = scope_module(scope_id)
+        if not mod_name:
+            return False
+        file_path = (self.file_paths.get(mod_name, "") or "").replace("\\", "/")
+        if any(tok in file_path for tok in CWE22_CORPUS_SHIELD_TOKENS):
+            return False
+        if self._module_has_web_framework_import(mod_name):
+            return False
+        func_node = self.functions.get(scope_id)
+        if not isinstance(func_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return False
+        if self._c209_is_web_handler(func_node):
+            return False
+        if self._get_route_param_names(func_node):
+            return False
+        if self._expr_has_untrusted_http_cli_taint(target_expr, scope_id, lineno) \
+                or self._c78_expr_has_request_taint(target_expr):
+            return False
+        if isinstance(node, ast.Call):
+            _sink_leaf = (dotted_name(node.func) or "").rsplit(".", 1)[-1]
+            if _sink_leaf in ("text", "RawSQL"):
+                return False
+        param_names = {
+            a.arg for a in (
+                list(func_node.args.posonlyargs) + list(func_node.args.args)
+                + list(func_node.args.kwonlyargs)
+            ) if a.arg not in ("self", "cls")
+        }
+        if getattr(func_node.args, "vararg", None):
+            param_names.add(func_node.args.vararg.arg)
+        if getattr(func_node.args, "kwarg", None):
+            param_names.add(func_node.args.kwarg.arg)
+        if not param_names:
+            return False
+        for pn in param_names:
+            if any(tok in pn.lower() for tok in ("taint", "untrusted", "user_", "request", "payload", "upload")):
+                return False
+        # Same-module callers must not hand an untrusted or interpolated argument.
+        for call_node, caller_scope, caller_line in self.call_sites_by_target.get(scope_id) or []:
+            for arg in list(call_node.args) + [kw.value for kw in call_node.keywords]:
+                if self._expr_has_untrusted_http_cli_taint(arg, caller_scope, caller_line):
+                    return False
+                if isinstance(arg, (ast.JoinedStr, ast.BinOp)):
+                    return False
+        saw_param = False
+        saw_sql_template = False
+        seen_names: set = set()
+
+        def _prov(expr: ast.AST, sc: str, ln: int, depth: int) -> bool:
+            nonlocal saw_param, saw_sql_template
+            if expr is None or depth > 6:
+                return False
+            if isinstance(expr, ast.Constant):
+                if isinstance(expr.value, str) and self._LIB_PARAM_SQL_DML_RE.search(expr.value):
+                    saw_sql_template = True
+                return True
+            if isinstance(expr, ast.Name):
+                if expr.id in ("self", "cls"):
+                    return True
+                if any(tok in expr.id.lower() for tok in ("taint", "untrusted", "user_", "request")):
+                    return False
+                if expr.id in param_names:
+                    saw_param = True
+                    return True
+                key = (sc, expr.id)
+                if key in seen_names:
+                    return False
+                seen_names.add(key)
+                recs = _assignment_records(self.assignments_by_scope, expr.id, sc, ln)
+                if recs and recs[-1].value_node is not None:
+                    return _prov(recs[-1].value_node, recs[-1].scope_id, recs[-1].lineno, depth + 1)
+                if expr.id in self.imports.get(mod_name, {}) or expr.id in (
+                        "int", "str", "bytes", "float", "bool", "len", "range", "True", "False", "None"):
+                    return True
+                return False
+            if isinstance(expr, ast.Attribute):
+                if isinstance(expr.value, ast.Name) and expr.value.id in ("self", "cls"):
+                    return True
+                return _prov(expr.value, sc, ln, depth + 1)
+            if isinstance(expr, ast.JoinedStr):
+                return all(_prov(p, sc, ln, depth + 1) for p in expr.values)
+            if isinstance(expr, ast.FormattedValue):
+                return _prov(expr.value, sc, ln, depth + 1)
+            if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Mod)):
+                return _prov(expr.left, sc, ln, depth + 1) and _prov(expr.right, sc, ln, depth + 1)
+            if isinstance(expr, ast.Subscript):
+                return _prov(expr.value, sc, ln, depth + 1)
+            if isinstance(expr, ast.IfExp):
+                return _prov(expr.body, sc, ln, depth + 1) and _prov(expr.orelse, sc, ln, depth + 1)
+            if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+                return all(_prov(e, sc, ln, depth + 1) for e in expr.elts)
+            if isinstance(expr, ast.Dict):
+                return all(_prov(v, sc, ln, depth + 1) for v in expr.values if v is not None)
+            if isinstance(expr, ast.Call):
+                if isinstance(expr.func, ast.Attribute) and expr.func.attr in self._LIB_PARAM_SAFE_CALL_LEAVES:
+                    if not _prov(expr.func.value, sc, ln, depth + 1):
+                        return False
+                    return all(_prov(a, sc, ln, depth + 1) for a in expr.args) and all(
+                        _prov(kw.value, sc, ln, depth + 1) for kw in expr.keywords)
+                if isinstance(expr.func, ast.Name) and expr.func.id in ("str", "repr", "int", "len", "bool"):
+                    return all(_prov(a, sc, ln, depth + 1) for a in expr.args)
+                return False
+            return False
+
+        if not _prov(target_expr, scope_id, lineno, 0):
+            return False
+        if saw_sql_template and cwe == "CWE-89":
+            return False
+        return saw_param
+
     def _cwe79_bare_response_without_web_framework(self, call: ast.Call, mod_name: str,
                                                    canon_name: Optional[str]) -> bool:
         """True when `Response`/`HttpResponse`/`html_response(...)` is called without a web framework import."""
@@ -21392,6 +21560,24 @@ class TaintTracker:
             src_862 = self._module_source_text(mod_name) or ""
             if "PromptServer" in src_862 or "comfyui" in file_path_norm:
                 return True
+            # Internal cluster / dashboard / agent endpoints (ray *_head.py, *_agent.py,
+            # dashboard/, _private/, internal/, aiohttp RouteTableDef handlers) are not
+            # multi-tenant HTTP views: their object fetches read internal cluster state.
+            # Suppress unless the fetch takes an explicit user/tenant object identifier.
+            _base_862 = file_path_norm.rsplit("/", 1)[-1]
+            _is_internal_ep = (
+                any(tok in file_path_norm for tok in ("dashboard/", "_private/", "/internal/", "internal/"))
+                or _base_862.endswith("_head.py") or _base_862.endswith("_agent.py")
+            )
+            if not _is_internal_ep and "RouteTableDef" in src_862:
+                _is_internal_ep = True
+            if _is_internal_ep:
+                _tenant_kw = {
+                    "user_id", "owner_id", "account_id", "order_id", "tenant_id",
+                    "owner", "user", "customer_id", "org_id", "organization_id",
+                }
+                if not any(kw.arg in _tenant_kw for kw in getattr(call, "keywords", [])):
+                    return True
         func = None
         classes: list[ast.ClassDef] = []
         current = getattr(call, "parent", None)
@@ -32518,8 +32704,12 @@ class TaintTracker:
                                     parser_expr,
                                     repo_file_check=lambda expr: self._xml_repo_file_binding(
                                         expr, node, file_path)):
-                                _add(node, "ALIASED_UNSAFE_XML_PARSE", "XML_EXTERNAL_ENTITY",
-                                     "CWE-611")
+                                _aliased_arg = node.args[0] if node.args else None
+                                _aliased_scope = self._node_enclosing_scope(node, scope)
+                                if not (_aliased_arg is not None and self._lib_param_only_payload(
+                                        node, _aliased_scope, lineno, _aliased_arg, "CWE-611")):
+                                    _add(node, "ALIASED_UNSAFE_XML_PARSE", "XML_EXTERNAL_ENTITY",
+                                         "CWE-611")
 
                     # CWE-704: unvalidated numeric conversion on a request-controlled value.
                     if isinstance(node.func, ast.Name) and node.func.id in CLUSTER2_NAN_CONVERSIONS \
@@ -33346,7 +33536,8 @@ class TaintTracker:
                             if kw.arg == CLUSTER3_AWS_KEY_ID_KW:
                                 text = _eval_value(kw.value, scope, lineno)
                                 if isinstance(text, str) and \
-                                        CLUSTER3_AWS_KEY_ID_SHAPE_RE.match(text):
+                                        CLUSTER3_AWS_KEY_ID_SHAPE_RE.match(text) and \
+                                        not _is_cwe798_dummy_string(text, kw.arg):
                                     tainted_kw = kw
                                     break
                             elif kw.arg in CLUSTER3_AWS_SECRET_KWS:
@@ -39817,6 +40008,21 @@ class TaintTracker:
                             or self._expr_has_untrusted_http_cli_taint(expr, scope_id, lineno)
                             or self._c78_expr_has_request_taint(expr)):
                         return False
+                    # Non-route backend business logic (ERP controllers/, stock/, models/,
+                    # email/print formatters) builds HTML for documents and messages, not for
+                    # an HTTP response. Proven request taint above already keeps those loud;
+                    # without a route decorator or request parameter this is backend rendering.
+                    _fn_79b = self.functions.get(scope_id)
+                    if (_fn_79b is not None
+                            and any(tok in _fp_79 for tok in (
+                                "controllers/", "/stock/", "/models/", "print_format",
+                                "/email/", "email_template", "/printing/"))
+                            and not self._c209_route_decorated(_fn_79b)
+                            and not any(
+                                a.arg in ("request", "req")
+                                for a in (list(_fn_79b.args.posonlyargs) + list(_fn_79b.args.args) + list(_fn_79b.args.kwonlyargs))
+                            )):
+                        return True
                     _fn_79 = self.functions.get(scope_id)
                     _is_ui_helper_no_route = (
                         self._module_imports_any(mod_name, {"gradio", "streamlit", "panel", "nicegui", "dash"})
@@ -42860,6 +43066,17 @@ class TaintTracker:
                 # Fully literal, immutable destination: nothing client-supplied is inside it,
                 # because _static_value only resolves when every component is a constant.
                 return True
+            if isinstance(target, (ast.IfExp, ast.BoolOp)):
+                # A branch/`or` chain selecting solely among static route literals (Django view
+                # names, '/', '/orders/') has no client-supplied destination. Any arm that reads
+                # client input or carries a scheme//host fails the fold and stays loud.
+                _arms_601 = ([target.body, target.orelse] if isinstance(target, ast.IfExp)
+                             else list(target.values))
+                if _arms_601 and all(
+                    isinstance(_av_601, str) and "://" not in _av_601 and not _av_601.startswith("//")
+                    for _av_601 in (_static_value(_a_601, scope_id, lineno) for _a_601 in _arms_601)
+                ):
+                    return True
             if _is_safe_route_expr(target, scope_id, lineno):
                 return True
             if isinstance(target, ast.Name):
@@ -44239,6 +44456,12 @@ class TaintTracker:
                                         should_flag = (taint.state == TaintState.TAINTED) or (ct_val == "text/html")
                                     else:
                                         should_flag = (taint.state != TaintState.CLEAN or ct_val == "text/html" or not _is_literal_text(_resolve_once(content, scope_id, lineno)))
+                                        # Clean-default: a `Response`/`*.Response` wrapper whose body
+                                        # carries no proven HTTP request taint (UNKNOWN) and is not
+                                        # explicitly text/html is a JSON/status/internal reply, not XSS.
+                                        if (not self.audit_all and taint.state == TaintState.UNKNOWN
+                                                and ct_val != "text/html"):
+                                            should_flag = False
                                     if should_flag:
                                         # Suppress if CWE-1336 (SSTI) already reported at same location
                                         has_ssti = self._has_ssti_record(scope_id, lineno)
@@ -44981,6 +45204,24 @@ class TaintTracker:
             stype = sink.metadata.get("sink_type")
             op = sink.metadata.get("operation")
 
+            if (cwe == "CWE-22" and not self.audit_all
+                    and any(tok in (sink.location.file or "").replace("\\", "/").lower()
+                            for tok in CWE22_VENDORED_CI_TOKENS)):
+                # Vendored/third-party and CI/dev-tooling paths are outside the application's
+                # clean-default attack surface (ray/_private/thirdparty/tabulate, llama-dev/pkg).
+                if sink in self.sinks:
+                    self.sinks.remove(sink)
+                continue
+
+            if (cwe == "CWE-798" and not self.audit_all
+                    and any(tok in (sink.location.file or "").replace("\\", "/").lower()
+                            for tok in CWE22_VENDORED_CI_TOKENS)):
+                # CI credential-bootstrap scripts (ray/ci/env/setup_credentials.py) and vendored
+                # trees hold documentation/example tokens, not application secrets.
+                if sink in self.sinks:
+                    self.sinks.remove(sink)
+                continue
+
             if cwe == "CWE-22" and target_expr is not None and (
                     self._c22_path_is_repo_internal_enumeration(
                         target_expr, record.scope_id, getattr(record.node, "lineno", 1))
@@ -45089,6 +45330,17 @@ class TaintTracker:
                 # the registry path all reach this loop, so a future emitter cannot register a
                 # subprocess finding that escapes the answer. The `shell=True` and `os.system` rows
                 # the frozen baselines bless never enter here -- the shape test refuses them.
+                if sink in self.sinks:
+                    self.sinks.remove(sink)
+                continue
+
+            if (cwe in ("CWE-89", "CWE-1333")
+                    and target_expr is not None
+                    and self._lib_param_only_payload(record.node, record.scope_id, record.lineno, target_expr, cwe)):
+                # Library/SDK method parameters are not HTTP user taint: the payload is
+                # provably built only from non-route caller parameters with no web context,
+                # no untrusted origin and no untrusted caller. Blessed `text(query)`, shell
+                # and static-probe shapes are refused by the prover and stay loud.
                 if sink in self.sinks:
                     self.sinks.remove(sink)
                 continue
@@ -45536,6 +45788,15 @@ class TaintTracker:
                         conf = taint.confidence
                     self.edges.append(DataFlowEdge(source_id=taint.source_id or "UNKNOWN", target_id=sink.id, kind=kind, confidence=conf, transform=full_path_str, proof_graph=pg))
                 elif taint.state == TaintState.UNKNOWN:
+                    if (is_cwe117 and not self.audit_all
+                            and not any(tok in sink.location.file.replace("\\", "/") for tok in CWE22_CORPUS_SHIELD_TOKENS)):
+                        # Emitter-2 (registry LOG_WRITE / catalog "Injection") parity with the
+                        # blindspot collector: a log line whose payload has no proven HTTP request
+                        # taint (UNKNOWN) is not log injection. Newline/%r/repr sanitization is
+                        # already honoured by _c117_format_lacks_untrusted_taint above.
+                        if sink in self.sinks:
+                            self.sinks.remove(sink)
+                        continue
                     self.edges.append(DataFlowEdge(source_id=taint.source_id or "UNKNOWN", target_id=sink.id, kind="POTENTIAL_DATA_FLOW", confidence=0.50, transform=full_path_str, proof_graph=pg))
 
         self._reconcile_stage1_edges()

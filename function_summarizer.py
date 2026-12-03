@@ -264,6 +264,22 @@ class FunctionSummarizer:
                         cwe = "CWE-502"
                     elif cwe == "CWE-502" and not self._is_unsafe_deserialization_call(sub, mod_name, local_imports):
                         continue
+                    if cwe == "CWE-22" and call_name == "open":
+                        # A JWT / credential-signing helper (generate_sf_jwt, sign_token, ...)
+                        # opens its own signing key file, not a user-controlled traversal path.
+                        # Never export a CWE-22 path-sink contract for a key/secret/pem open.
+                        _nl_22 = name.lower()
+                        _is_signer_22 = (
+                            "jwt" in _nl_22 or "sign" in _nl_22
+                            or ("token" in _nl_22 and any(
+                                v in _nl_22 for v in ("generate", "create", "encode", "issue")))
+                        )
+                        if _is_signer_22 and any(
+                            any(k in (ast.unparse(_a_22).lower() if hasattr(ast, "unparse") else "")
+                                for k in ("key", "secret", "pem", "jwt", "token", "credential"))
+                            for _a_22 in sub.args
+                        ):
+                            continue
                     if cwe:
                         for position, arg in enumerate(sub.args):
                             # DB-API semantics: execute(operation, parameters) interpolates
