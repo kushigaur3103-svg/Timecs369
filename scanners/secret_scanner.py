@@ -203,6 +203,27 @@ def _is_non_production_document(path: str) -> bool:
     return False
 
 
+# Documents that ship a developer default or a worked example rather than a deployed credential:
+# a devcontainer bootstrap, the `devservices` local relay config, `config_examples/`, release notes,
+# and any file whose own name carries an infix `.example.`/`.sample.`/`.template.` mark. Like the
+# existing template/spec refusals this is document-role provenance, and like them it is scoped to the
+# generic-assignment and service-URL families -- a vendor token (AKIA/ghp_/sk_live_/PEM) proves its
+# own shape and is never silenced by the document it sits in.
+DEV_EXAMPLE_DIR_MARKS = (".devcontainer/", "devservices/", "config_examples/", "releasenotes/",
+                         "release-notes/", "/examples/", "/example/", "/fixtures/", "/testdata/",
+                         "/test_data/")
+DEV_EXAMPLE_NAME_MARKS = (".example.", ".sample.", ".template.")
+
+
+def _is_dev_or_example_document(path: str) -> bool:
+    """True when a config document is a developer default or worked example, not a deployment."""
+    norm = str(path).replace("\\", "/").lower()
+    name = norm.rsplit("/", 1)[-1]
+    if any(mark in name for mark in DEV_EXAMPLE_NAME_MARKS):
+        return True
+    return any(mark in norm for mark in DEV_EXAMPLE_DIR_MARKS)
+
+
 API_SPEC_NAME_MARKS = ("openapi", "swagger")
 API_SPEC_VERSION_HEAD_BYTES = 512
 API_SPEC_PATH_SCAN_BYTES = 65536
@@ -368,6 +389,7 @@ def audit_secret_files(files: Dict[str, str]) -> List[Dict[str, Any]]:
         generic_candidate_refused = (_is_non_production_document(file_path)
                                      or _is_api_specification_document(file_path,
                                                                        files[file_path]))
+        dev_example_refused = _is_dev_or_example_document(file_path)
         for lineno, label, severity, redacted, kind in _iter_hits(files[file_path]):
             # A document that names itself a test fixture or the shipped default carries no deployed
             # credential, and the key name is the *only* thing that identified a generic hit -- so
@@ -375,6 +397,12 @@ def audit_secret_files(files: Dict[str, str]) -> List[Dict[str, Any]]:
             # own name is evidence. Vendor tokens and service URLs prove their shape and never reach
             # this clause.
             if kind == "generic" and generic_candidate_refused:
+                continue
+            # A developer-default or worked-example document (devcontainer, devservices relay config,
+            # config_examples/, release notes, `*.example.json`) ships fake bootstrap values, not a
+            # deployed credential. Only the name-identified generic family and the dev service URL
+            # are refused here; a vendor token still proves itself and stays loud.
+            if dev_example_refused and kind in ("generic", "service_url"):
                 continue
             # A line can satisfy two shapes at once -- a service URL whose password is also a
             # sensitive assignment. One credential is one finding, so the first shape wins.

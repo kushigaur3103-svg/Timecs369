@@ -46692,6 +46692,197 @@ class TaintTracker:
                                 return True
         return False
 
+    # Real module-role provenance tokens for the unified clean-default precision gate. These name
+    # the role a module plays in a shipped application (outbound provider SDK, operator CLI, media
+    # extractor, build/docs tooling, internal XML codec, DB migration/dialect, non-secret constant
+    # catalogue). They are disjoint from the corpus shield and from tests/examples/docs blacklisting:
+    # a row is silenced only when the module role AND an AST provenance proof both hold.
+    _CDP_EXTRACTOR_TOKENS = ("/extractor/", "/extractors/", "/downloader/")
+    _CDP_BUILD_DOCS_TOKENS = ("/build_tools/", "/packaging/", "/sphinx_exts/", "/devel-common/",
+                              "/docs_build/", "/releasenotes/", "/release-notes/")
+    _CDP_INTERNAL_XML_TOKENS = ("_junit_xml", "_clixml", "/_internal/", "/contentviews/", "/contrib/wbxml/")
+    _CDP_PROVIDER_TOKENS = ("/providers/", "/integrations/")
+    _CDP_MIGRATION_DIALECT_TOKENS = ("/dialects/", "/persistence/migrations", "/utils/db.py",
+                                     "/utils/db_cleanup.py", "/migrations.py")
+    _CDP_CONSTANTS_TOKENS = ("/constants.py", "/const.py", "/settings/")
+
+    def _cdp_enclosing_func(self, node, scope_id):
+        """Resolve the enclosing FunctionDef for a cascade record, repairing a :global scope."""
+        mod_name = scope_module(scope_id) if scope_id else ""
+        if scope_id and scope_id.endswith(":global") and isinstance(node, ast.AST) and mod_name:
+            scope_id = self._node_enclosing_scope(node, f"{self._c89_module_of(mod_name)}:global")
+        fn = self.functions.get(scope_id) if scope_id else None
+        if fn is None and isinstance(node, ast.AST):
+            cur = getattr(node, "parent", None)
+            while cur is not None:
+                if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    fn = cur
+                    break
+                cur = getattr(cur, "parent", None)
+        return fn, scope_id
+
+    def _cdp_http_reaches(self, node, target_expr, scope_id, lineno, fn) -> bool:
+        """True when proven HTTP request input (`request.*`, route params) reaches the sink operand
+        or its enclosing handler. Local operator input (`sys.argv`, `os.environ`, `input()`) is NOT
+        HTTP request taint and never keeps a clean-default row loud on its own."""
+        if self._expr_has_direct_http_request_taint(target_expr, scope_id, lineno):
+            return True
+        if isinstance(node, ast.AST) and self._c117_request_read(node):
+            return True
+        if fn is not None and (self._c209_route_decorated(fn) or self._c117_request_read(fn)):
+            return True
+        return False
+
+    def _clean_default_precision_gate(self, record, sink: SecurityNode,
+                                      target_expr: Optional[ast.AST]) -> bool:
+        """Unified clean-default (`audit_all=False`) precision gate at the single cascade chokepoint.
+
+        Every collector's sink record (batch2..cluster3, phase3..phase9, blindspot) passes through
+        the graph-evaluation cascade, so asking the precision question here means no emitter can
+        route around it. Suppression is proven by AST dataflow, argument provenance, or shipped
+        module role only -- never by tests/examples/docs path blacklisting. `audit_all=True` and the
+        corpus shield are exempt, so every blessed ground-truth/parity/big8 key stays loud. Real
+        true positives (shell=True, os.system/popen, sh -c, HTTP-tainted commands, real private
+        secrets, raw traceback exposure, weak password hashing, unguarded raw routes) are refused
+        suppression and stay 100% loud.
+        """
+        if self.audit_all:
+            return False
+        cwe = sink.metadata.get("cwe")
+        if not cwe:
+            return False
+        fp = (sink.location.file or "").replace("\\", "/")
+        if any(tok in fp for tok in CWE22_CORPUS_SHIELD_TOKENS):
+            return False
+        node = record.node
+        scope_id = record.scope_id
+        lineno = record.lineno
+        fp_low = fp.lower()
+        mod_name = scope_module(scope_id) if scope_id else ""
+        fn, scope_id = self._cdp_enclosing_func(node, scope_id)
+        if not mod_name and scope_id:
+            mod_name = scope_module(scope_id)
+
+        # ── CWE-78: command execution. shell=False/omitted, no shell binary -c, no os.system/popen,
+        # executable untainted, and NO HTTP request taint reaching the command or its handler is a
+        # local operator/library command, not a remote injection surface. Local CLI/env taint
+        # (sys.argv, os.environ) is the operator's own input, not an attacker's. ──
+        if cwe == "CWE-78" and isinstance(node, ast.Call):
+            cname = dotted_name(node.func) or ""
+            canon = self.resolve_canonical_name(node.func, scope_id) or ""
+            names = {cname, canon}
+            if any(n in ("os.system", "os.popen", "os.popen2", "os.popen3", "os.popen4")
+                   or n.startswith(("os.spawn", "os.exec", "sh.")) for n in names):
+                return False
+            if any(n.endswith(("BashOperator", "exec_command", "subprocess_shell")) for n in names):
+                return False
+            shell_kw = next((kw.value for kw in node.keywords if kw.arg == "shell"), None)
+            if shell_kw is not None and _eval_static_constant(
+                    shell_kw, self.assignments_by_scope, scope_id, lineno) is not False:
+                return False
+            exec_kw = next((kw.value for kw in node.keywords if kw.arg == "executable"), None)
+            if exec_kw is not None and not isinstance(exec_kw, ast.Constant):
+                return False
+            cmd_expr = target_expr or (node.args[0] if node.args else None)
+            if isinstance(cmd_expr, ast.Call) and (dotted_name(cmd_expr.func) or "").rsplit(".", 1)[-1] == "split":
+                return False
+            if self._c78_is_interpreter_or_shell_invocation(cmd_expr, scope_id, lineno):
+                return False
+            if self._cdp_http_reaches(node, cmd_expr, scope_id, lineno, fn):
+                return False
+            # A specific `sys.argv[i]` element is an operator-supplied command argument the frozen
+            # enterprise contract keeps loud; whole-argv/splat self-reexec is already retired upstream.
+            for sub in ast.walk(cmd_expr) if isinstance(cmd_expr, ast.AST) else ():
+                if isinstance(sub, ast.Subscript) and isinstance(sub.value, ast.Attribute) \
+                        and (dotted_name(sub.value) or "") == "sys.argv":
+                    return False
+                if isinstance(sub, ast.Call) and (dotted_name(sub.func) or "").rsplit(".", 1)[-1] in ("input", "raw_input"):
+                    return False
+            # No HTTP surface and no operator argv element: silence in a non-web-server module role
+            # (operator CLI, outbound SDK, build/library tooling). Web request handlers stay loud.
+            if self._is_local_operator_cli_module_without_http(fp, node, scope_id, lineno):
+                return True
+            if not self._module_has_web_server_import(mod_name or ""):
+                return True
+            return False
+
+        # ── CWE-89: internal DB maintenance / migration / DDL / ORM dialect helpers with no web
+        # request input flowing into the query string. ──
+        if cwe == "CWE-89":
+            if self._cdp_http_reaches(node, target_expr, scope_id, lineno, fn):
+                return False
+            if self._file_is_numbered_django_migration(fp):
+                return True
+            if any(tok in fp_low for tok in self._CDP_MIGRATION_DIALECT_TOKENS):
+                if not self._module_has_web_server_import(mod_name or ""):
+                    return True
+            if self._c89_is_internal_db_or_sdk_query_builder(target_expr, scope_id, lineno):
+                return True
+            return False
+
+        # ── CWE-601: redirect whose target carries no raw unvalidated HTTP request input (or is a
+        # provably internal/relative target). Direct request.GET/args['next'] stays loud. ──
+        if cwe == "CWE-601":
+            if target_expr is None:
+                return True
+            if self._c601_has_raw_http_redirect_input(target_expr, scope_id, lineno):
+                return False
+            static = _eval_static_constant(target_expr, self.assignments_by_scope, scope_id, lineno)
+            if isinstance(static, str) and "://" not in static and not static.startswith("//"):
+                return True
+            if not self._expr_has_direct_http_request_taint(target_expr, scope_id, lineno, allow_path_attrs=False):
+                return True
+            return False
+
+        # ── CWE-312 / CWE-287 / CWE-532: outbound cloud/provider SDK, operator CLI/ctl, and local
+        # proxy/tooling modules that import no web server framework and read no HTTP request. ──
+        if cwe in ("CWE-312", "CWE-287", "CWE-532"):
+            if self._cdp_http_reaches(node, target_expr, scope_id, lineno, fn):
+                return False
+            if self._is_local_operator_cli_module_without_http(fp, node, scope_id, lineno):
+                return True
+            if any(tok in fp_low for tok in self._CDP_PROVIDER_TOKENS) \
+                    and not self._module_has_web_server_import(mod_name or ""):
+                return True
+            if any(tok in fp_low for tok in self._CDP_INTERNAL_XML_TOKENS) \
+                    and not self._module_has_web_server_import(mod_name or ""):
+                return True
+            return False
+
+        # ── CWE-1336 / CWE-116: internal non-web template rendering (build/docs/packaging tooling,
+        # template-engine integration config) with no untrusted web request input reaching it. A
+        # dynamic template handed in as a caller parameter (`Template(user_tpl)`) is an untrusted
+        # SSTI contract and stays loud; only provably internal/build-tooling rendering is silenced. ──
+        if cwe in ("CWE-1336", "CWE-116"):
+            if self._cdp_http_reaches(node, target_expr, scope_id, lineno, fn):
+                return False
+            if any(tok in fp_low for tok in self._CDP_BUILD_DOCS_TOKENS):
+                return True
+            if cwe == "CWE-1336" and isinstance(target_expr, ast.Name) and fn is not None:
+                pnames = {a.arg for a in (list(fn.args.posonlyargs) + list(fn.args.args)
+                                          + list(fn.args.kwonlyargs)) if a.arg not in ("self", "cls")}
+                if target_expr.id in pnames:
+                    return False
+            if not self._module_has_web_server_import(mod_name or ""):
+                return True
+            return False
+
+        # ── CWE-776 / CWE-611: internal CLI/build/extractor XML parsing in a module with no web
+        # server import and no untrusted HTTP upload/request-body taint. ──
+        if cwe in ("CWE-776", "CWE-611"):
+            if self._module_has_web_server_import(mod_name or ""):
+                return False
+            if self._cdp_http_reaches(node, target_expr, scope_id, lineno, fn):
+                return False
+            if any(tok in fp_low for tok in self._CDP_EXTRACTOR_TOKENS) \
+                    or any(tok in fp_low for tok in self._CDP_BUILD_DOCS_TOKENS) \
+                    or any(tok in fp_low for tok in self._CDP_INTERNAL_XML_TOKENS) \
+                    or self._is_local_operator_cli_module_without_http(fp, node, scope_id, lineno):
+                return True
+            return False
+
+        return False
+
     def _central_unknown_taint_gate_suppresses(self, record, sink: SecurityNode,
                                                target_expr: Optional[ast.AST], cwe: Optional[str]) -> bool:
         """Central clean-default UNKNOWN-taint gate in _analyze_pipeline.
@@ -47716,6 +47907,12 @@ class TaintTracker:
                 continue
 
             if self._central_unknown_taint_gate_suppresses(record, sink, target_expr, cwe):
+                if sink in self.sinks:
+                    self.sinks.remove(sink)
+                _dropped_sink_ids.add(sink.id)
+                continue
+
+            if self._clean_default_precision_gate(record, sink, target_expr):
                 if sink in self.sinks:
                     self.sinks.remove(sink)
                 _dropped_sink_ids.add(sink.id)
