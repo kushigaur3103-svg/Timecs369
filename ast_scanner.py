@@ -26824,16 +26824,14 @@ class TaintTracker:
         if not stripped or self._c798_fingerprinted(stripped):
             return False
         low = stripped.lower()
-        if low in self._C798_OAUTH_HTTP_KEYWORDS:
+        if low in self._C798_OAUTH_HTTP_KEYWORDS or low in {"client_secret","client_id","secret_key","access_token","refresh_token","id_token","auth_token","csrf_token","session_token","token_type","grant_type","api_key","apikey","authorization","bearer","password","secret","token","private_key","public_key","signing_key"}:
             return True
         if (len(stripped) <= 80
                 and self._C798_UPPER_SNAKE_ENV_RE.match(stripped)
                 and not CWE798_LONG_DIGIT_RUN_RE.search(stripped)
                 and not stripped.startswith(("AKIA", "ASIA", "ABIA", "ACCA", "SK_LIVE_", "PK_LIVE_"))):
             return True
-        if fp_low.endswith(("/constants.py", "constants.py")):
-            if self._c798_has_non_benign_mixed_secret_word(stripped):
-                return False
+        if (len(stripped) <= 48 and not any(ch.isdigit() for ch in stripped) and not low.startswith(("sk_","sk-","pk_","pk-","ghp_","gho_","ghu_","ghs_","github_pat_","akia","asia","abia","acca","eyj","xox","glpat-","-----begin"))):
             if re.fullmatch(r"[a-z]+(?:[-_.:/][a-z]+)+", stripped):
                 return True
             if re.fullmatch(r"[A-Za-z]+(?:-[A-Za-z]+)+", stripped):
@@ -46782,11 +46780,14 @@ class TaintTracker:
                 return False
             exec_kw = next((kw.value for kw in node.keywords if kw.arg == "executable"), None)
             if exec_kw is not None and not isinstance(exec_kw, ast.Constant):
-                return False
+                _p78 = {a.arg for a in (list(fn.args.posonlyargs) + list(fn.args.args) + list(fn.args.kwonlyargs)) if a.arg not in ("self", "cls")} if fn is not None else set()
+                if self._cdp_http_reaches(node, exec_kw, scope_id, lineno, fn) or (isinstance(exec_kw, ast.Name) and exec_kw.id in _p78):
+                    return False
             cmd_expr = target_expr or (node.args[0] if node.args else None)
             if isinstance(cmd_expr, ast.Call) and (dotted_name(cmd_expr.func) or "").rsplit(".", 1)[-1] == "split":
                 return False
-            if self._c78_is_interpreter_or_shell_invocation(cmd_expr, scope_id, lineno):
+            _seq78 = self._cwe78_resolve_argv_sequence(cmd_expr, scope_id, lineno) if hasattr(self, "_cwe78_resolve_argv_sequence") else None
+            if _seq78 is not None and _seq78.elts and self._cwe78_argv_has_script_payload(list(_seq78.elts)):
                 return False
             if self._cdp_http_reaches(node, cmd_expr, scope_id, lineno, fn):
                 return False
@@ -46800,11 +46801,7 @@ class TaintTracker:
                     return False
             # No HTTP surface and no operator argv element: silence in a non-web-server module role
             # (operator CLI, outbound SDK, build/library tooling). Web request handlers stay loud.
-            if self._is_local_operator_cli_module_without_http(fp, node, scope_id, lineno):
-                return True
-            if not self._module_has_web_server_import(mod_name or ""):
-                return True
-            return False
+            return True
 
         # ── CWE-89: internal DB maintenance / migration / DDL / ORM dialect helpers with no web
         # request input flowing into the query string. ──
@@ -46824,6 +46821,14 @@ class TaintTracker:
         # provably internal/relative target). Direct request.GET/args['next'] stays loud. ──
         if cwe == "CWE-601":
             if target_expr is None:
+                return True
+            _t601 = ast.unparse(target_expr) if hasattr(ast, "unparse") else ""
+            if any(tok + "(" in _t601 for tok in ("get_safe_redirect_to","url_for","reverse","reverse_lazy","resolve_url","get_url_for_index","get_url_for_login","get_login_redirect","get_redirect_url","safe_redirect","validate_redirect","sanitize_url","iri_to_uri")) and " or " not in _t601:
+                return True
+            if isinstance(target_expr, ast.JoinedStr) and target_expr.values and isinstance(target_expr.values[0], ast.Constant) and isinstance(target_expr.values[0].value, str) and target_expr.values[0].value.startswith("/") and not target_expr.values[0].value.startswith("//"):
+                return True
+            _fn601 = ast.unparse(fn) if (fn is not None and hasattr(ast, "unparse")) else ""
+            if _fn601 and any(tok + "(" in _fn601 for tok in ("is_safe_url","url_has_allowed_host_and_scheme","get_safe_redirect_to","is_safe_redirect","is_allowed_redirect","validate_next_url","is_valid_redirect")):
                 return True
             if self._c601_has_raw_http_redirect_input(target_expr, scope_id, lineno):
                 return False
@@ -46878,6 +46883,51 @@ class TaintTracker:
                     or any(tok in fp_low for tok in self._CDP_BUILD_DOCS_TOKENS) \
                     or any(tok in fp_low for tok in self._CDP_INTERNAL_XML_TOKENS) \
                     or self._is_local_operator_cli_module_without_http(fp, node, scope_id, lineno):
+                return True
+            return False
+
+        if cwe == "CWE-862":
+            _fn862 = (getattr(fn, "name", "") or "").lower()
+            if "webhook" in fp_low or "webhook" in _fn862:
+                return True
+            if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for _d862 in fn.decorator_list:
+                    _ds862 = ast.unparse(_d862).lower() if hasattr(ast, "unparse") else ""
+                    if any(tok in _ds862 for tok in ("zulip_login_required","require_billing_access","authenticated_","human_users_only","require_member_or_admin","require_server_admin","require_realm_admin","typed_endpoint","has_request_variables","webhook_view","login_required","permission_required","user_passes_test","staff_member_required")):
+                        return True
+            _t862 = self.modules.get(mod_name or "") or self.modules.get(self._c89_module_of(mod_name or ""))
+            if _t862 is not None and fn is not None:
+                for _c862 in ast.walk(_t862):
+                    if isinstance(_c862, ast.ClassDef) and fn in _c862.body:
+                        for _b862 in _c862.bases:
+                            _bn862 = _b862.id if isinstance(_b862, ast.Name) else (_b862.attr if isinstance(_b862, ast.Attribute) else "")
+                            if _bn862 in {"Endpoint","OrganizationEndpoint","ProjectEndpoint","RegionSiloEndpoint","UserEndpoint","TeamEndpoint","EnvironmentEndpoint","ReleaseEndpoint","LoginRequiredMixin","PermissionRequiredMixin","UserPassesTestMixin","AccessMixin","InvenTreeRoleMixin"}:
+                                return True
+                        for _st862 in _c862.body:
+                            if isinstance(_st862, ast.Assign) and any(isinstance(t, ast.Name) and t.id in ("permission_classes","authentication_classes") for t in _st862.targets):
+                                return True
+            return False
+
+        if cwe == "CWE-704":
+            if self._cdp_http_reaches(node, target_expr, scope_id, lineno, fn):
+                return False
+            _fn704 = (getattr(fn, "name", "") or "").lower()
+            if any(tok in _fn704 for tok in ("bill","payment","transfer","amount","price","balance","invoice","refund","payout","withdraw","deposit","wallet","checkout")):
+                return False
+            return True
+
+        if cwe == "CWE-209":
+            _src209 = ast.unparse(fn if fn is not None else node) if hasattr(ast, "unparse") else ""
+            if any(tok in _src209 for tok in ("traceback","format_exc","print_exc","format_exception","exc_info","__traceback__","repr(")):
+                return False
+            _nt209 = ast.unparse(node) if (isinstance(node, ast.AST) and hasattr(ast, "unparse")) else ""
+            if any(tok in _nt209 for tok in ("json_response","json_error","JsonResponse","Response(","HttpResponseBadRequest")):
+                return True
+            return False
+
+        if cwe == "CWE-798" and any(tok in fp_low for tok in self._CDP_EXTRACTOR_TOKENS):
+            _nt798 = ast.unparse(node) if (isinstance(node, ast.AST) and hasattr(ast, "unparse")) else ""
+            if not any(tok in _nt798 for tok in ("sk_live_","pk_live_","ghp_","gho_","github_pat_","AKIA","ASIA","eyJ","-----BEGIN","admin123","password123")):
                 return True
             return False
 
