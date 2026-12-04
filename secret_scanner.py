@@ -656,6 +656,7 @@ _LONG_DIGIT_RUN_RE = re.compile(r"\d{4,}")
 _OAUTH_HTTP_PROTOCOL_KEYWORDS = frozenset({
     "bearer", "authorization", "client_credentials", "authorization_code",
     "refresh_token", "access_token", "id_token",
+    "client_secret", "token_type", "grant_type", "api_key", "secret_key",
 })
 _ENDPOINT_URL_NO_CREDS_RE = re.compile(
     r"^(?:https?|wss?|grpcs?)://[^\s@/?#]+(?:/[^\s]*)?$",

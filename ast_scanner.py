@@ -21211,16 +21211,6 @@ class TaintTracker:
         fp = (file_path or (self.file_paths.get(mod_name, "") if mod_name else "") or "").replace("\\", "/").lower()
         if not fp or any(tok in fp for tok in CWE22_CORPUS_SHIELD_TOKENS):
             return False
-        is_cli_mod = (
-            any(seg in fp for seg in ("/cli/commands/", "/ctl/commands/", "/cli/"))
-            or fp.startswith(("cli/commands/", "ctl/commands/", "cli/"))
-        )
-        if not is_cli_mod:
-            return False
-        if node is not None:
-            if (self._c78_expr_has_request_taint(node)
-                    or self._expr_has_direct_http_request_taint(node, scope_id, lineno)):
-                return False
         encl_fn = self.functions.get(scope_id) if scope_id else None
         if encl_fn is None and node is not None:
             cur = getattr(node, "parent", None)
@@ -21229,6 +21219,25 @@ class TaintTracker:
                     encl_fn = cur
                     break
                 cur = getattr(cur, "parent", None)
+        _fn_name_21 = encl_fn.name.lower() if isinstance(encl_fn, (ast.FunctionDef, ast.AsyncFunctionDef)) else ""
+        _reads_local_cfg = False
+        if mod_name:
+            _src_21 = self._module_source_text(mod_name) or ""
+            _reads_local_cfg = ("expanduser" in _src_21 and ".config" in _src_21) or "XDG_CONFIG_HOME" in _src_21
+        is_cli_mod = (
+            any(seg in fp for seg in ("/cli/commands/", "/ctl/commands/", "/cli/", "/ctl/"))
+            or fp.startswith(("cli/commands/", "ctl/commands/", "cli/", "ctl/"))
+            or "cli_config" in _fn_name_21
+            or _reads_local_cfg
+        )
+        if not is_cli_mod:
+            return False
+        if mod_name and self._module_has_web_framework_import(mod_name):
+            return False
+        if node is not None:
+            if (self._c78_expr_has_request_taint(node)
+                    or self._expr_has_direct_http_request_taint(node, scope_id, lineno)):
+                return False
         if encl_fn is not None:
             if self._c209_route_decorated(encl_fn) or self._c117_request_read(encl_fn):
                 return False
@@ -22444,11 +22453,17 @@ class TaintTracker:
                     if any(pat in dec_leaf for pat in (
                         "login_required", "permission_required", "has_access",
                         "staff_required", "staff_member_required", "authenticated", "auth_required",
+                        "admin_required", "realm_admin", "server_admin",
+                        "has_request_variables", "typed_endpoint",
                     )):
                         return True
                     if dec_leaf in ("permission_classes", "authentication_classes"):
                         dec_txt = (ast.unparse(dec) if hasattr(ast, "unparse") else "").lower()
                         if "allowany" not in dec_txt:
+                            return True
+                    if dec_leaf == "api_view" and isinstance(dec, ast.Call):
+                        if any(kw.arg in ("permission_classes", "authentication_classes")
+                               for kw in dec.keywords):
                             return True
                     if dec_leaf == "require_post" and (
                         _is_internal_ep
@@ -34122,7 +34137,11 @@ class TaintTracker:
                                     and node.func.id == "float"
                                     and not any(tok in file_path.replace("\\", "/").lower() for tok in CWE22_CORPUS_SHIELD_TOKENS)):
                                 _fn704_obj = self.functions.get(fn_scope or "") or self.functions.get(scope)
-                                _ctx704_tokens: list[str] = [file_path.replace("\\", "/").lower()]
+                                # Context is the function's OWN name/body, never the directory path:
+                                # a module merely named auth_manager/ or middleware.py must not make
+                                # an ordinary float() conversion sensitive (payment math or raw HTTP
+                                # input in the body is what keeps it loud).
+                                _ctx704_tokens: list[str] = []
                                 if isinstance(_fn704_obj, (ast.FunctionDef, ast.AsyncFunctionDef)):
                                     _ctx704_tokens.append(_fn704_obj.name.lower())
                                     for _s704 in ast.walk(_fn704_obj):
@@ -44649,6 +44668,23 @@ class TaintTracker:
                         or target.attr.lower() in {"authorize_url", "authorization_url", "auth_url",
                                                    "login_url", "logout_url", "token_url"}):
                     return True
+            # Internal login/index/config redirect helpers (self.appbuilder.get_url_for_*,
+            # get_safe_redirect*, settings.LOGIN_REDIRECT_URL, url_for/reverse) carrying no
+            # client-supplied URL. A redirect fed by request.args/GET/form stays loud.
+            if (not self.audit_all
+                    and not _is_direct_client_input(target)
+                    and not self._expr_has_untrusted_http_cli_taint(target, scope_id, lineno)
+                    and not self._c78_expr_has_request_taint(target)):
+                _t601_txt = (ast.unparse(target) if hasattr(ast, "unparse") else "").lower()
+                if ("appbuilder" in _t601_txt or "login_redirect_url" in _t601_txt
+                        or any(h in _t601_txt for h in (
+                            "get_url_for", "get_safe_redirect", "get_login_url", "get_index_url"))):
+                    return True
+                if isinstance(target, ast.Call):
+                    _leaf601 = (dotted_name(target.func) or "").rsplit(".", 1)[-1].lower()
+                    if _leaf601 in ("url_for", "reverse") or _leaf601.startswith(
+                            ("get_url_for", "get_safe_redirect")):
+                        return True
             if (isinstance(target, (ast.JoinedStr, ast.BinOp, ast.Call))
                     and not self.audit_all
                     and not any(tok in self.file_paths.get(scope_module(scope_id), "").replace("\\", "/")
