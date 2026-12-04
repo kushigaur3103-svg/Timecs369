@@ -278,7 +278,7 @@ class FunctionSummarizer:
                         or fp_sum_low == "collect_env.py"
                         or self._is_static_sys_executable_pip(sub)
                         or self._is_safe_dev_diag_cmd(sub)
-                        or self._is_static_list_non_shell_cmd(sub)
+                        or self._is_static_list_non_shell_cmd(sub, func_node=node)
                     ):
                         continue
                     if cwe == "CWE-89" and call_name in ("execute", "executemany") and isinstance(sub.func, ast.Attribute):
@@ -581,10 +581,11 @@ class FunctionSummarizer:
         return False
 
     @classmethod
-    def _is_static_list_non_shell_cmd(cls, call: ast.Call) -> bool:
-        """True for `shell=False` list/tuple subprocess calls whose executable is a static
-        non-shell string literal, `sys.executable`, or `shutil.which(...)` without HTTP taint
-        or shell `-c`/`/c` script payload."""
+    def _is_static_list_non_shell_cmd(cls, call: ast.Call, func_node: Optional[ast.AST] = None) -> bool:
+        """True for `shell=False` list/tuple subprocess calls (including local list variables
+        with `.append()`/`.extend()`/`+=`) whose executable is a static non-shell string literal,
+        `sys.executable`, `shutil.which(...)`, or config/constant lookup without HTTP taint or
+        shell `-c`/`/c` script payload."""
         for kw in call.keywords:
             if kw.arg == "shell" and not (isinstance(kw.value, ast.Constant) and kw.value.value is False):
                 return False
@@ -596,35 +597,98 @@ class FunctionSummarizer:
         cmd = call.args[0] if call.args else next(
             (kw.value for kw in call.keywords if kw.arg == "args"), None
         )
-        if not isinstance(cmd, (ast.List, ast.Tuple)) or not cmd.elts:
+        elts: Optional[list[ast.AST]] = None
+        if isinstance(cmd, (ast.List, ast.Tuple)):
+            elts = list(cmd.elts)
+        elif isinstance(cmd, ast.Name) and func_node is not None:
+            call_ln = getattr(call, "lineno", 0)
+            init_elts: Optional[list[ast.AST]] = None
+            mutations: list[ast.AST] = []
+            reassigned_bad = False
+            for sub in ast.walk(func_node):
+                sub_ln = getattr(sub, "lineno", 0)
+                if sub_ln > call_ln:
+                    continue
+                if isinstance(sub, (ast.Assign, ast.AnnAssign)) and sub.value is not None:
+                    targets = sub.targets if isinstance(sub, ast.Assign) else [sub.target]
+                    if any(isinstance(t, ast.Name) and t.id == cmd.id for t in targets):
+                        if isinstance(sub.value, (ast.List, ast.Tuple)):
+                            init_elts = list(sub.value.elts)
+                        elif (isinstance(sub.value, ast.BinOp) and isinstance(sub.value.op, ast.Add)
+                              and isinstance(sub.value.left, ast.Name) and sub.value.left.id == cmd.id):
+                            r = sub.value.right
+                            mutations.extend(list(r.elts) if isinstance(r, (ast.List, ast.Tuple)) else [r])
+                        else:
+                            reassigned_bad = True
+                            break
+                elif isinstance(sub, ast.AugAssign) and isinstance(sub.target, ast.Name) and sub.target.id == cmd.id:
+                    if not isinstance(sub.op, ast.Add):
+                        reassigned_bad = True
+                        break
+                    mutations.extend(list(sub.value.elts) if isinstance(sub.value, (ast.List, ast.Tuple)) else [sub.value])
+                elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
+                    if (isinstance(sub.func.value, ast.Name) and sub.func.value.id == cmd.id
+                            and sub.func.attr in ("append", "extend", "insert")):
+                        if sub.func.attr == "append" and sub.args:
+                            mutations.append(sub.args[0])
+                        elif sub.func.attr == "extend" and sub.args:
+                            a0_ext = sub.args[0]
+                            mutations.extend(list(a0_ext.elts) if isinstance(a0_ext, (ast.List, ast.Tuple)) else [a0_ext])
+                        elif sub.func.attr == "insert" and len(sub.args) >= 2:
+                            if not (isinstance(sub.args[0], ast.Constant) and isinstance(sub.args[0].value, int) and sub.args[0].value >= 1):
+                                reassigned_bad = True
+                                break
+                            mutations.append(sub.args[1])
+            if not reassigned_bad and init_elts:
+                elts = init_elts + mutations
+        if not elts:
             return False
-        a0 = cmd.elts[0]
-        is_valid_exe = False
-        if isinstance(a0, ast.Constant) and isinstance(a0.value, str) and a0.value.strip():
-            leaf = a0.value.replace("\\", "/").strip().lower().rsplit("/", 1)[-1]
-            if leaf not in cls._INTERPRETER_BINS:
-                is_valid_exe = True
-        elif (isinstance(a0, ast.Attribute) and isinstance(a0.value, ast.Name)
-                and a0.value.id == "sys" and a0.attr == "executable"):
-            is_valid_exe = True
-        elif isinstance(a0, ast.Call):
-            fn = a0.func
-            fn_name = (
-                f"{fn.value.id}.{fn.attr}"
-                if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name)
-                else (fn.id if isinstance(fn, ast.Name) else "")
-            )
-            if fn_name in ("shutil.which", "which") and a0.args:
-                w0 = _const_str(a0.args[0])
-                if w0:
-                    leaf = w0.replace("\\", "/").strip().lower().rsplit("/", 1)[-1]
-                    if leaf not in cls._INTERPRETER_BINS:
-                        is_valid_exe = True
-        if not is_valid_exe:
+
+        def _is_valid_exe_expr(e: ast.AST, depth: int = 0) -> bool:
+            if depth > 2 or isinstance(e, ast.Starred):
+                return False
+            if isinstance(e, ast.Constant) and isinstance(e.value, str) and e.value.strip():
+                leaf = e.value.replace("\\", "/").strip().lower().rsplit("/", 1)[-1]
+                return leaf not in cls._INTERPRETER_BINS
+            if (isinstance(e, ast.Attribute) and isinstance(e.value, ast.Name)
+                    and e.value.id == "sys" and e.attr == "executable"):
+                return True
+            if isinstance(e, ast.Call):
+                fn = e.func
+                fn_name = (
+                    f"{fn.value.id}.{fn.attr}"
+                    if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name)
+                    else (fn.id if isinstance(fn, ast.Name) else "")
+                )
+                if fn_name in ("shutil.which", "which") and e.args:
+                    w0 = _const_str(e.args[0])
+                    if w0:
+                        leaf = w0.replace("\\", "/").strip().lower().rsplit("/", 1)[-1]
+                        if leaf not in cls._INTERPRETER_BINS:
+                            return True
+                if isinstance(fn, ast.Attribute) and fn.attr == "get":
+                    return _is_valid_exe_expr(fn.value, depth + 1)
+            if isinstance(e, ast.Name):
+                return e.id.isupper() and len(e.id) >= 2 and e.id not in ("REQUEST", "REQ")
+            if isinstance(e, ast.Attribute):
+                d = cls._callee_name(e) or ""
+                if d.startswith(("request.", "req.", "os.environ", "sys.argv")):
+                    return False
+                if e.attr.isupper():
+                    return True
+                return any(p in ("config", "conf", "settings", "cfg", "constants", "consts") for p in d.split(".")[:-1])
+            if isinstance(e, ast.Subscript):
+                return _is_valid_exe_expr(e.value, depth + 1)
             return False
-        for idx, elt in enumerate(cmd.elts):
+
+        if not _is_valid_exe_expr(elts[0]):
+            return False
+        for idx, elt in enumerate(elts):
+            for sub in ast.walk(elt):
+                if isinstance(sub, ast.Name) and sub.id in ("request", "req", "flask_request", "web_request"):
+                    return False
             if isinstance(elt, ast.Constant) and isinstance(elt.value, str) and elt.value in cls._SCRIPT_PAYLOAD_FLAGS:
-                nxt = cmd.elts[idx + 1] if idx + 1 < len(cmd.elts) else None
+                nxt = elts[idx + 1] if idx + 1 < len(elts) else None
                 if not (isinstance(nxt, ast.Constant) and isinstance(nxt.value, str)):
                     return False
         return True
