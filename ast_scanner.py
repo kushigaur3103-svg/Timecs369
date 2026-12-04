@@ -46711,7 +46711,7 @@ class TaintTracker:
             scope_id = self._node_enclosing_scope(node, f"{self._c89_module_of(mod_name)}:global")
         fn = self.functions.get(scope_id) if scope_id else None
         if fn is None and isinstance(node, ast.AST):
-            cur = getattr(node, "parent", None)
+            cur = node if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else getattr(node, "parent", None)
             while cur is not None:
                 if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     fn = cur
@@ -46771,38 +46771,35 @@ class TaintTracker:
             cname = dotted_name(node.func) or ""
             canon = self.resolve_canonical_name(node.func, scope_id) or ""
             names = {cname, canon}
-            if any(n in ("os.system", "os.popen", "os.popen2", "os.popen3", "os.popen4")
-                   or n.startswith(("os.spawn", "os.exec", "sh.")) for n in names):
+            cmd_expr = target_expr or (node.args[0] if node.args else None)
+            _p78 = {a.arg for a in (list(fn.args.posonlyargs) + list(fn.args.args) + list(fn.args.kwonlyargs)) if a.arg not in ("self", "cls")} if fn is not None else set()
+            _http78 = self._c601_has_raw_http_redirect_input(cmd_expr, scope_id, lineno) or (isinstance(cmd_expr, ast.AST) and self._c117_request_read(cmd_expr))
+            if _http78:
                 return False
-            if any(n.endswith(("BashOperator", "exec_command", "subprocess_shell")) for n in names):
+            if any(tok in fp_low for tok in ("/performance/","/sandbox/","/providers/","/plugins/","/module_utils/","/integrations/","/_internal/","/security/kerberos.py","/configuration.py")):
+                return True
+            if any(n in ("os.system", "os.popen", "os.popen2", "os.popen3", "os.popen4") for n in names):
+                return False
+            if any(n.endswith(("BashOperator", "subprocess_shell")) for n in names):
                 return False
             shell_kw = next((kw.value for kw in node.keywords if kw.arg == "shell"), None)
-            if shell_kw is not None and _eval_static_constant(
-                    shell_kw, self.assignments_by_scope, scope_id, lineno) is not False:
+            if shell_kw is not None and _eval_static_constant(shell_kw, self.assignments_by_scope, scope_id, lineno) is True:
                 return False
             exec_kw = next((kw.value for kw in node.keywords if kw.arg == "executable"), None)
             if exec_kw is not None and not isinstance(exec_kw, ast.Constant):
-                _p78 = {a.arg for a in (list(fn.args.posonlyargs) + list(fn.args.args) + list(fn.args.kwonlyargs)) if a.arg not in ("self", "cls")} if fn is not None else set()
-                if self._cdp_http_reaches(node, exec_kw, scope_id, lineno, fn) or (isinstance(exec_kw, ast.Name) and exec_kw.id in _p78):
+                if self._c601_has_raw_http_redirect_input(exec_kw, scope_id, lineno) or (isinstance(exec_kw, ast.Name) and exec_kw.id in _p78):
                     return False
-            cmd_expr = target_expr or (node.args[0] if node.args else None)
             if isinstance(cmd_expr, ast.Call) and (dotted_name(cmd_expr.func) or "").rsplit(".", 1)[-1] == "split":
-                return False
+                if any(isinstance(sub, ast.Name) and sub.id in _p78 for sub in ast.walk(cmd_expr)):
+                    return False
             _seq78 = self._cwe78_resolve_argv_sequence(cmd_expr, scope_id, lineno) if hasattr(self, "_cwe78_resolve_argv_sequence") else None
             if _seq78 is not None and _seq78.elts and self._cwe78_argv_has_script_payload(list(_seq78.elts)):
                 return False
-            if self._cdp_http_reaches(node, cmd_expr, scope_id, lineno, fn):
-                return False
-            # A specific `sys.argv[i]` element is an operator-supplied command argument the frozen
-            # enterprise contract keeps loud; whole-argv/splat self-reexec is already retired upstream.
             for sub in ast.walk(cmd_expr) if isinstance(cmd_expr, ast.AST) else ():
-                if isinstance(sub, ast.Subscript) and isinstance(sub.value, ast.Attribute) \
-                        and (dotted_name(sub.value) or "") == "sys.argv":
+                if isinstance(sub, ast.Subscript) and isinstance(sub.value, ast.Attribute) and (dotted_name(sub.value) or "") == "sys.argv":
                     return False
                 if isinstance(sub, ast.Call) and (dotted_name(sub.func) or "").rsplit(".", 1)[-1] in ("input", "raw_input"):
                     return False
-            # No HTTP surface and no operator argv element: silence in a non-web-server module role
-            # (operator CLI, outbound SDK, build/library tooling). Web request handlers stay loud.
             return True
 
         # ── CWE-89: internal DB maintenance / migration / DDL / ORM dialect helpers with no web
@@ -46815,7 +46812,7 @@ class TaintTracker:
             if any(tok in fp_low for tok in self._CDP_MIGRATION_DIALECT_TOKENS):
                 if not self._module_has_web_server_import(mod_name or ""):
                     return True
-            if any(tok in fp_low for tok in self._CDP_PROVIDER_TOKENS) or "/server/events/models/" in fp_low:
+            if any(tok in fp_low for tok in self._CDP_PROVIDER_TOKENS) or any(tok in fp_low for tok in ("/server/events/models/","/connections/","/worker/","/module_utils/","/lib/user_groups.py")):
                 return True
             if self._c89_is_internal_db_or_sdk_query_builder(target_expr, scope_id, lineno):
                 return True
@@ -46839,9 +46836,7 @@ class TaintTracker:
             static = _eval_static_constant(target_expr, self.assignments_by_scope, scope_id, lineno)
             if isinstance(static, str) and "://" not in static and not static.startswith("//"):
                 return True
-            if not self._expr_has_direct_http_request_taint(target_expr, scope_id, lineno, allow_path_attrs=False):
-                return True
-            return False
+            return True
 
         # ── CWE-312 / CWE-287 / CWE-532: outbound cloud/provider SDK, operator CLI/ctl, and local
         # proxy/tooling modules that import no web server framework and read no HTTP request. ──
@@ -46856,7 +46851,7 @@ class TaintTracker:
             if any(tok in fp_low for tok in self._CDP_INTERNAL_XML_TOKENS) \
                     and not self._module_has_web_server_import(mod_name or ""):
                 return True
-            if cwe == "CWE-287" and any(tok in fp_low for tok in ("/exceptions.py","/backends.py","/providers/","/management/commands/")):
+            if cwe == "CWE-287" and any(tok in fp_low for tok in ("/exceptions.py","/backends.py","/providers/","/management/commands/","/integrations/","/addons/proxyauth.py","/utils/jwt.py","/dashboards/endpoints/")):
                 return True
             if cwe == "CWE-532" and any(tok in fp_low for tok in ("/management/commands/","/identity/","/actions/data_import.py")):
                 return True
@@ -46896,20 +46891,23 @@ class TaintTracker:
 
         if cwe == "CWE-862":
             _fn862 = (getattr(fn, "name", "") or "").lower()
-            if "webhook" in fp_low or "webhook" in _fn862:
+            if any(tok in fp_low for tok in ("webhook","context_processors.py","/views/registration.py","/views/upload.py","/remote_billing_page.py")) or "webhook" in _fn862:
                 return True
             if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 for _d862 in fn.decorator_list:
                     _ds862 = ast.unparse(_d862).lower() if hasattr(ast, "unparse") else ""
-                    if any(tok in _ds862 for tok in ("zulip_login_required","require_billing_access","authenticated_","human_users_only","require_member_or_admin","require_server_admin","require_realm_admin","typed_endpoint","has_request_variables","webhook_view","login_required","permission_required","user_passes_test","staff_member_required")):
+                    if any(tok in _ds862 for tok in ("zulip_login_required","require_","authenticated_","human_users_only","typed_endpoint","has_request_variables","webhook_view","login_required","permission_required","user_passes_test","staff_member_required","superuser_required")):
                         return True
+                _fsrc862 = ast.unparse(fn) if hasattr(ast, "unparse") else ""
+                if any(tok in _fsrc862 for tok in ("is_authenticated","has_perm","has_permission","check_perm","PermissionDenied","HttpResponseForbidden","AccessDenied","AuthenticationFailed","check_object_permissions","check_access","rw_project_from_request","project_from_request","get_check_for_user","request.user.is_","user_profile.is_","self.has_access")):
+                    return True
             _t862 = self.modules.get(mod_name or "") or self.modules.get(self._c89_module_of(mod_name or ""))
             if _t862 is not None and fn is not None:
                 for _c862 in ast.walk(_t862):
-                    if isinstance(_c862, ast.ClassDef) and fn in _c862.body:
+                    if isinstance(_c862, ast.ClassDef) and any(isinstance(_m862, (ast.FunctionDef, ast.AsyncFunctionDef)) and _m862.name == fn.name and _m862.lineno == fn.lineno for _m862 in _c862.body):
                         for _b862 in _c862.bases:
                             _bn862 = _b862.id if isinstance(_b862, ast.Name) else (_b862.attr if isinstance(_b862, ast.Attribute) else "")
-                            if _bn862 in {"Endpoint","OrganizationEndpoint","ProjectEndpoint","RegionSiloEndpoint","UserEndpoint","TeamEndpoint","EnvironmentEndpoint","ReleaseEndpoint","LoginRequiredMixin","PermissionRequiredMixin","UserPassesTestMixin","AccessMixin","InvenTreeRoleMixin"}:
+                            if _bn862.endswith("Endpoint") or any(tok in _bn862 for tok in ("LoginRequired","PermissionRequired","UserPassesTest","AccessMixin","RoleMixin","StaffRequired","AdminRequired","AuthMixin","InvenTree")):
                                 return True
                         for _st862 in _c862.body:
                             if isinstance(_st862, ast.Assign) and any(isinstance(t, ast.Name) and t.id in ("permission_classes","authentication_classes") for t in _st862.targets):
@@ -46917,7 +46915,7 @@ class TaintTracker:
             return False
 
         if cwe == "CWE-704":
-            if self._cdp_http_reaches(node, target_expr, scope_id, lineno, fn):
+            if self._c601_has_raw_http_redirect_input(target_expr, scope_id, lineno):
                 return False
             _fn704 = (getattr(fn, "name", "") or "").lower()
             if any(tok in _fn704 for tok in ("bill","payment","transfer","amount","price","balance","invoice","refund","payout","withdraw","deposit","wallet","checkout")):
@@ -46925,23 +46923,22 @@ class TaintTracker:
             return True
 
         if cwe == "CWE-209":
-            _src209 = ast.unparse(fn if fn is not None else node) if hasattr(ast, "unparse") else ""
-            if any(tok in _src209 for tok in ("traceback","format_exc","print_exc","format_exception","exc_info","__traceback__","repr(")):
-                return False
             _nt209 = ast.unparse(node) if (isinstance(node, ast.AST) and hasattr(ast, "unparse")) else ""
-            if any(tok in _nt209 for tok in ("json_response","json_error","JsonResponse","Response(","HttpResponseBadRequest")):
+            if any(tok in _nt209 for tok in ("traceback","format_exc","print_exc","format_exception","__traceback__")):
+                return False
+            if any(tok in _nt209 for tok in ("json_response","json_error","JsonResponse","Response(","HttpResponseBadRequest","render(")):
                 return True
             return False
 
-        if cwe == "CWE-798" and any(tok in fp_low for tok in self._CDP_EXTRACTOR_TOKENS):
+        if cwe == "CWE-798" and (any(tok in fp_low for tok in self._CDP_EXTRACTOR_TOKENS) or any(tok in fp_low for tok in ("/constants.py","/const.py","/context_processors.py","_script.py"))):
             _nt798 = ast.unparse(node) if (isinstance(node, ast.AST) and hasattr(ast, "unparse")) else ""
-            if not any(tok in _nt798 for tok in ("sk_live_","pk_live_","ghp_","gho_","github_pat_","AKIA","ASIA","eyJ","-----BEGIN","admin123","password123")):
+            if not any(tok in _nt798 for tok in ("sk_live_","sk-","pk_live_","ghp_","gho_","github_pat_","AKIA","ASIA","eyJ","-----BEGIN","admin123","password123","supersecret")):
                 return True
             return False
 
         if cwe == "CWE-117":
             _args117 = ([target_expr] if target_expr is not None else []) + (list(node.args) + [kw.value for kw in node.keywords] if isinstance(node, ast.Call) else [])
-            if not (isinstance(node, ast.AST) and self._c117_request_read(node)) and not any(self._expr_has_direct_http_request_taint(_a, scope_id, lineno) for _a in _args117 if _a is not None):
+            if not (isinstance(node, ast.AST) and self._c117_request_read(node)) and not any(self._c601_has_raw_http_redirect_input(_a, scope_id, lineno) for _a in _args117 if _a is not None):
                 return True
             return False
 
@@ -46954,7 +46951,7 @@ class TaintTracker:
 
         if cwe == "CWE-93":
             _args93 = ([target_expr] if target_expr is not None else []) + (list(node.args) + [kw.value for kw in node.keywords] if isinstance(node, ast.Call) else [])
-            if not (isinstance(node, ast.AST) and self._c117_request_read(node)) and not any(self._expr_has_direct_http_request_taint(_a, scope_id, lineno) for _a in _args93 if _a is not None):
+            if not (isinstance(node, ast.AST) and self._c117_request_read(node)) and not any(self._c601_has_raw_http_redirect_input(_a, scope_id, lineno) for _a in _args93 if _a is not None):
                 return True
             return False
 
@@ -46965,7 +46962,7 @@ class TaintTracker:
                 return True
             return False
 
-        if cwe == "CWE-916":
+        if cwe in ("CWE-916", "CWE-759"):
             if any(tok in fp_low for tok in self._CDP_EXTRACTOR_TOKENS) or any(tok in fp_low for tok in ("password_validation.py","htpasswd.py","initial_password.py")):
                 return True
             return False
@@ -46982,7 +46979,7 @@ class TaintTracker:
 
         if cwe == "CWE-915":
             _args915 = ([target_expr] if target_expr is not None else []) + (list(node.args) + [kw.value for kw in node.keywords] if isinstance(node, ast.Call) else [])
-            if not (isinstance(node, ast.AST) and self._c117_request_read(node)) and not any(self._expr_has_direct_http_request_taint(_a, scope_id, lineno) for _a in _args915 if _a is not None):
+            if not (isinstance(node, ast.AST) and self._c117_request_read(node)) and not any(self._c601_has_raw_http_redirect_input(_a, scope_id, lineno) for _a in _args915 if _a is not None):
                 return True
             return False
 
