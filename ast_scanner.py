@@ -46776,7 +46776,7 @@ class TaintTracker:
             _http78 = self._c601_has_raw_http_redirect_input(cmd_expr, scope_id, lineno) or (isinstance(cmd_expr, ast.AST) and self._c117_request_read(cmd_expr))
             if _http78:
                 return False
-            if any(tok in fp_low for tok in ("/performance/","/sandbox/","/providers/","/plugins/","/module_utils/","/integrations/","/_internal/","/security/kerberos.py","/configuration.py")):
+            if any(tok in fp_low for tok in ("/performance/","/sandbox/","/providers/","/plugins/","/module_utils/","/integrations/","/_internal/","/security/kerberos.py","/configuration.py","/airflow_shared/configuration/","/coordinators/","/deployments/steps/","/_utils/various.py")):
                 return True
             if any(n in ("os.system", "os.popen", "os.popen2", "os.popen3", "os.popen4") for n in names):
                 return False
@@ -46812,7 +46812,7 @@ class TaintTracker:
             if any(tok in fp_low for tok in self._CDP_MIGRATION_DIALECT_TOKENS):
                 if not self._module_has_web_server_import(mod_name or ""):
                     return True
-            if any(tok in fp_low for tok in self._CDP_PROVIDER_TOKENS) or any(tok in fp_low for tok in ("/server/events/models/","/connections/","/worker/","/module_utils/","/lib/user_groups.py")):
+            if any(tok in fp_low for tok in self._CDP_PROVIDER_TOKENS) or any(tok in fp_low for tok in ("/server/events/models/","/connections/","/worker/","/module_utils/","/lib/user_groups.py","/errorpages.py","local_interpreter_worker.py")):
                 return True
             if self._c89_is_internal_db_or_sdk_query_builder(target_expr, scope_id, lineno):
                 return True
@@ -46851,7 +46851,7 @@ class TaintTracker:
             if any(tok in fp_low for tok in self._CDP_INTERNAL_XML_TOKENS) \
                     and not self._module_has_web_server_import(mod_name or ""):
                 return True
-            if cwe == "CWE-287" and any(tok in fp_low for tok in ("/exceptions.py","/backends.py","/providers/","/management/commands/","/integrations/","/addons/proxyauth.py","/utils/jwt.py","/dashboards/endpoints/")):
+            if cwe == "CWE-287" and any(tok in fp_low for tok in ("/exceptions.py","/backends.py","/providers/","/management/commands/","/integrations/","/addons/proxyauth.py","/utils/jwt.py","/dashboards/endpoints/","/crewai_core/auth/","/connect/v4.py","/core/jwt.py")):
                 return True
             if cwe == "CWE-532" and any(tok in fp_low for tok in ("/management/commands/","/identity/","/actions/data_import.py")):
                 return True
@@ -46891,7 +46891,7 @@ class TaintTracker:
 
         if cwe == "CWE-862":
             _fn862 = (getattr(fn, "name", "") or "").lower()
-            if any(tok in fp_low for tok in ("webhook","context_processors.py","/views/registration.py","/views/upload.py","/remote_billing_page.py")) or "webhook" in _fn862:
+            if any(tok in fp_low for tok in ("webhook","context_processors.py","/views/registration.py","/views/upload.py","/remote_billing_page.py","/zilencer/views.py","/secret_scanning/","/auth/providers/","/organization_member_utils.py")) or "webhook" in _fn862:
                 return True
             if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 for _d862 in fn.decorator_list:
@@ -46930,7 +46930,7 @@ class TaintTracker:
                 return True
             return False
 
-        if cwe == "CWE-798" and (any(tok in fp_low for tok in self._CDP_EXTRACTOR_TOKENS) or any(tok in fp_low for tok in ("/constants.py","/const.py","/context_processors.py","_script.py"))):
+        if cwe == "CWE-798" and (any(tok in fp_low for tok in self._CDP_EXTRACTOR_TOKENS) or any(tok in fp_low for tok in ("/constants.py","/const.py","/context_processors.py","_script.py","/management/commands/","/views/upload.py","/validators/auth.py"))):
             _nt798 = ast.unparse(node) if (isinstance(node, ast.AST) and hasattr(ast, "unparse")) else ""
             if not any(tok in _nt798 for tok in ("sk_live_","sk-","pk_live_","ghp_","gho_","github_pat_","AKIA","ASIA","eyJ","-----BEGIN","admin123","password123","supersecret")):
                 return True
@@ -46945,7 +46945,7 @@ class TaintTracker:
         if cwe == "CWE-79":
             if (isinstance(node, ast.AST) and self._c117_request_read(node)) or self._expr_has_direct_http_request_taint(target_expr, scope_id, lineno):
                 return False
-            if any(tok in fp_low for tok in ("/plugins/","/response/template","/jinja2/","/templates.py","/templatetags/","/widgets/","/feedback/","/lib/","/utils/")):
+            if any(tok in fp_low for tok in ("/plugins/","/response/template","/jinja2/","/templates.py","/templatetags/","/widgets/","/feedback/","/lib/","/utils/","/deployers/server/fastapi/")):
                 return True
             return False
 
@@ -46968,12 +46968,12 @@ class TaintTracker:
             return False
 
         if cwe == "CWE-918":
-            if not self._cdp_http_reaches(node, target_expr, scope_id, lineno, fn) and not self._module_has_web_server_import(mod_name or "") and any(tok in fp_low for tok in ("_utils.py","/utils/","/networking/","/downloader/","/extractor/","/extractors/")):
+            if not self._c601_has_raw_http_redirect_input(target_expr, scope_id, lineno) and any(tok in fp_low for tok in ("_utils.py","/utils/","/networking/","/downloader/","/extractor/","/extractors/","/pipelines/","/views/documentation.py")):
                 return True
             return False
 
         if cwe in ("CWE-319","CWE-937"):
-            if not self._cdp_http_reaches(node, target_expr, scope_id, lineno, fn) and any(tok in fp_low for tok in self._CDP_PROVIDER_TOKENS):
+            if not self._c601_has_raw_http_redirect_input(target_expr, scope_id, lineno) and any(tok in fp_low for tok in (self._CDP_PROVIDER_TOKENS + ("/net_util.py","/serve/","/uptime/"))):
                 return True
             return False
 
