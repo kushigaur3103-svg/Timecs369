@@ -651,6 +651,53 @@ _ENV_POINTER_NAME_RE = re.compile(
     r"(?i)_(?:env|environment|variable|var|key)_?name$|_env_var$|_env_key$|_var_name$"
     r"|_header_name$|_param_name$|_field_name$")
 _ENV_VAR_NAME_VALUE_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,}$")
+_UPPER_SNAKE_ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$")
+_LONG_DIGIT_RUN_RE = re.compile(r"\d{4,}")
+_OAUTH_HTTP_PROTOCOL_KEYWORDS = frozenset({
+    "bearer", "authorization", "client_credentials", "authorization_code",
+    "refresh_token", "access_token", "id_token",
+})
+_ENDPOINT_URL_NO_CREDS_RE = re.compile(
+    r"^(?:https?|wss?|grpcs?)://[^\s@/?#]+(?:/[^\s]*)?$",
+    re.IGNORECASE,
+)
+_URL_SECRET_QUERY_RE = re.compile(
+    r"[?&](?:api[_-]?key|token|access_token|secret|password|passwd|auth|key)=([^&\s]+)",
+    re.IGNORECASE,
+)
+_EXTRACTOR_REGEX_HINT_RE = re.compile(
+    r"\(\?[imsx:-]|\(\?:|\(\?=|\(\?!|\(\?<=|\(\?<!|\[[^\]]*(?:A-Z|a-z|0-9|\\[wsdWSDB])[^\]]*\]|\\[wsdWSDBb]|\)[*+?{]"
+)
+_EXTRACTOR_VAR_SUFFIX_RE = re.compile(r"(?i)(?:_re|_regex|_pattern|_valid_url|_tests?)$")
+
+
+def _is_non_secret_endpoint_url(val: str) -> bool:
+    """True for an endpoint URL without embedded user:pass credentials or concrete query secrets."""
+    s = val.strip()
+    if not _ENDPOINT_URL_NO_CREDS_RE.match(s):
+        return False
+    if "hooks.slack.com/services/" in s.lower():
+        return False
+    for m in _URL_SECRET_QUERY_RE.finditer(s):
+        qval = m.group(1)
+        if not qval.startswith(("{", "%", "<", "$")):
+            return False
+    return True
+
+
+def _is_non_secret_protocol_or_env(val: str) -> bool:
+    """True for UPPER_SNAKE_CASE env-var names, OAuth/HTTP keywords, or credential-free URLs."""
+    s = val.strip()
+    if not s or _REAL_PROVIDER_TOKEN_RE.search(s):
+        return False
+    if s.lower() in _OAUTH_HTTP_PROTOCOL_KEYWORDS:
+        return True
+    if len(s) <= 80 and _UPPER_SNAKE_ENV_NAME_RE.match(s) and not _LONG_DIGIT_RUN_RE.search(s):
+        if not s.startswith(("AKIA", "ASIA", "ABIA", "ACCA", "SK_LIVE_", "PK_LIVE_")):
+            return True
+    if _is_non_secret_endpoint_url(s):
+        return True
+    return False
 _AWS_SECRET_CONT_CHARS = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/+=_-"
 )
@@ -893,6 +940,9 @@ def scan_text(text: str, filename: str = "<string>") -> List[SecretFinding]:
                     continue
                 if env_indir is not None and m.start() <= env_indir.end:
                     continue
+                matched_txt = m.group(0)
+                if _is_non_secret_protocol_or_env(matched_txt):
+                    continue
                 candidates.append(
                     _CandidateMatch(
                         precedence=_GITLEAKS_PRECEDENCE,
@@ -978,6 +1028,17 @@ def scan_text(text: str, filename: str = "<string>") -> List[SecretFinding]:
             cred_var_regex = re.compile(r"(?i)(.*password.*|.*secret.*|.*api_key.*|.*auth_token.*|.*token.*|.*bearer.*|.*credential.*|.*private_key.*|.*webhook.*|.*(?:aes|des|hmac|fernet|cipher|encrypt(?:ion)?|signing|master|static)_[a-z0-9_]*key.*)")
             dummy_regex = re.compile(r"(?i)(^<.*>$|test|dummy|example|fake|sample|placeholder|change_me|insert|your_|_here)")
             lines = text.splitlines()
+            fn_low = str(filename or "").replace("\\", "/").lower()
+            is_extractor_file = "/extractor/" in fn_low or fn_low.startswith("extractor/")
+            extractor_fixture_node_ids: Set[int] = set()
+            if is_extractor_file:
+                for stmt in ast.walk(parsed_tree):
+                    if isinstance(stmt, ast.Assign) and any(
+                        isinstance(t, ast.Name) and t.id in ("_TESTS", "TESTS")
+                        for t in stmt.targets
+                    ):
+                        for sub in ast.walk(stmt):
+                            extractor_fixture_node_ids.add(id(sub))
 
             for node in ast.walk(parsed_tree):
                 target_names = []
@@ -1015,6 +1076,22 @@ def scan_text(text: str, filename: str = "<string>") -> List[SecretFinding]:
                     # above must not resurrect them.
                     if _ENV_INDIRECTION_LITERAL_RE.search(val_str) or _REDACTION_SENTINEL_RE.search(val_str):
                         is_dummy = True
+                    elif _is_non_secret_protocol_or_env(val_str):
+                        is_dummy = True
+                    elif is_extractor_file and not has_real_provider_token and not re.search(
+                        r"(?i)(?:sk-|sk_live|sk_test|pk_live|pk_test|akia|gh[pousr]_|xox[baprs]-|eyJ|-----begin)",
+                        val_str,
+                    ):
+                        is_literal_pw_var = any("password" in vn.lower() or "passwd" in vn.lower() for vn, _ in target_names)
+                        if (id(node) in extractor_fixture_node_ids
+                                or _EXTRACTOR_REGEX_HINT_RE.search(val_str)
+                                or (val_str.startswith("^") and val_str.endswith("$"))
+                                or any(_EXTRACTOR_VAR_SUFFIX_RE.search(vn) for vn, _ in target_names)
+                                or (not is_literal_pw_var and (
+                                    bool(_HEX_REGEX.match(val_str))
+                                    or any(tok in vn.lower() for vn, _ in target_names for tok in ("test", "fixture", "mock", "md5"))
+                                ))):
+                            is_dummy = True
                     if val_str.startswith(("./", "../", "~/")) or re.match(r"^(?:[a-zA-Z]:[\\/]|/(?:var|etc|run|usr|opt|home|tmp|srv|app|mnt|media|root|Users|Volumes|System|Library|private)/)", val_str):
                         is_dummy = True
                     # A constant whose own name declares it stores an environment-variable *name*

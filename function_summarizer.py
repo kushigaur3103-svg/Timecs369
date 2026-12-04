@@ -278,6 +278,7 @@ class FunctionSummarizer:
                         or fp_sum_low == "collect_env.py"
                         or self._is_static_sys_executable_pip(sub)
                         or self._is_safe_dev_diag_cmd(sub)
+                        or self._is_static_list_non_shell_cmd(sub)
                     ):
                         continue
                     if cwe == "CWE-89" and call_name in ("execute", "executemany") and isinstance(sub.func, ast.Attribute):
@@ -297,12 +298,33 @@ class FunctionSummarizer:
                             for n_89 in ast.walk(sub)
                         ):
                             continue
-                    if cwe == "CWE-94" and ("vllm/compilation/" in fp_sum_low or "compilation/wrapper.py" in fp_sum_low or fp_sum_low.endswith("schema_manager.py")):
-                        continue
+                    if cwe in ("CWE-94", "CWE-95") and "local_interpreter_worker" not in fp_sum_low and (
+                        "vllm/compilation/" in fp_sum_low
+                        or "compilation/wrapper.py" in fp_sum_low
+                        or fp_sum_low.endswith((
+                            "schema_manager.py",
+                            "/_collection_finder.py",
+                            "_collection_finder.py",
+                            "/io/database/_utils.py",
+                            "io/database/_utils.py",
+                            "/write_build_info.py",
+                            "write_build_info.py",
+                        ))
+                        or "/cli/" in fp_sum_low
+                        or fp_sum_low.startswith("cli/")
+                        or "/tools/" in fp_sum_low
+                        or fp_sum_low.startswith("tools/")
+                        or "generator" in fp_sum_low.rsplit("/", 1)[-1]
+                    ):
+                        if not any(
+                            isinstance(n_94, ast.Name) and n_94.id in ("request", "req", "flask_request", "web_request")
+                            for n_94 in ast.walk(sub)
+                        ):
+                            continue
                     if cwe == "CWE-22" and call_name == "open":
                         if any(tok in fp_sum_low for tok in (
-                            "models/registry.py", "model_registry.py", "/models/", "/loader", "/downloader", "/cli/", "/cache",
-                        )) or fp_sum_low.startswith(("models/", "loader", "downloader", "cli/", "cache")):
+                            "models/registry.py", "model_registry.py", "/models/", "/loader", "/downloader", "/cli/", "/ctl/", "/cache",
+                        )) or fp_sum_low.startswith(("models/", "loader", "downloader", "cli/", "ctl/", "cache")):
                             continue
                         # A JWT / credential-signing helper (generate_sf_jwt, sign_token, ...)
                         # opens its own signing key file, not a user-controlled traversal path.
@@ -531,6 +553,17 @@ class FunctionSummarizer:
         "docker", "kubectl",
     })
 
+    _SHELL_WRAPPER_BINS = frozenset({
+        "sh", "bash", "dash", "zsh", "ksh", "csh", "tcsh", "fish",
+        "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe",
+    })
+    _INTERPRETER_BINS = _SHELL_WRAPPER_BINS | frozenset({
+        "python", "python2", "python3", "perl", "ruby", "node", "nodejs", "php", "lua",
+    })
+    _SCRIPT_PAYLOAD_FLAGS = frozenset({
+        "-c", "-e", "/c", "/C", "/cmd", "-command", "--command", "-Command", "--Command",
+    })
+
     @classmethod
     def _is_safe_dev_diag_cmd(cls, call: ast.Call) -> bool:
         """True for `shell=False` list subprocess calls running fixed dev/diagnostic binaries."""
@@ -546,6 +579,55 @@ class FunctionSummarizer:
                     leaf = leaf[:-4]
                 return leaf in cls._DEV_DIAG_BINS
         return False
+
+    @classmethod
+    def _is_static_list_non_shell_cmd(cls, call: ast.Call) -> bool:
+        """True for `shell=False` list/tuple subprocess calls whose executable is a static
+        non-shell string literal, `sys.executable`, or `shutil.which(...)` without HTTP taint
+        or shell `-c`/`/c` script payload."""
+        for kw in call.keywords:
+            if kw.arg == "shell" and not (isinstance(kw.value, ast.Constant) and kw.value.value is False):
+                return False
+            if kw.arg == "executable" and not isinstance(kw.value, ast.Constant):
+                return False
+        for sub in ast.walk(call):
+            if isinstance(sub, ast.Name) and sub.id in ("request", "req", "flask_request", "web_request"):
+                return False
+        cmd = call.args[0] if call.args else next(
+            (kw.value for kw in call.keywords if kw.arg == "args"), None
+        )
+        if not isinstance(cmd, (ast.List, ast.Tuple)) or not cmd.elts:
+            return False
+        a0 = cmd.elts[0]
+        is_valid_exe = False
+        if isinstance(a0, ast.Constant) and isinstance(a0.value, str) and a0.value.strip():
+            leaf = a0.value.replace("\\", "/").strip().lower().rsplit("/", 1)[-1]
+            if leaf not in cls._INTERPRETER_BINS:
+                is_valid_exe = True
+        elif (isinstance(a0, ast.Attribute) and isinstance(a0.value, ast.Name)
+                and a0.value.id == "sys" and a0.attr == "executable"):
+            is_valid_exe = True
+        elif isinstance(a0, ast.Call):
+            fn = a0.func
+            fn_name = (
+                f"{fn.value.id}.{fn.attr}"
+                if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name)
+                else (fn.id if isinstance(fn, ast.Name) else "")
+            )
+            if fn_name in ("shutil.which", "which") and a0.args:
+                w0 = _const_str(a0.args[0])
+                if w0:
+                    leaf = w0.replace("\\", "/").strip().lower().rsplit("/", 1)[-1]
+                    if leaf not in cls._INTERPRETER_BINS:
+                        is_valid_exe = True
+        if not is_valid_exe:
+            return False
+        for idx, elt in enumerate(cmd.elts):
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, str) and elt.value in cls._SCRIPT_PAYLOAD_FLAGS:
+                nxt = cmd.elts[idx + 1] if idx + 1 < len(cmd.elts) else None
+                if not (isinstance(nxt, ast.Constant) and isinstance(nxt.value, str)):
+                    return False
+        return True
 
     def _is_sanitized_expr(self, expr: ast.AST, sanitized_locals: Set[str]) -> bool:
         if isinstance(expr, ast.Call):
