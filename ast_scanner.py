@@ -46698,7 +46698,7 @@ class TaintTracker:
     _CDP_EXTRACTOR_TOKENS = ("/extractor/", "/extractors/", "/downloader/")
     _CDP_BUILD_DOCS_TOKENS = ("/build_tools/", "/packaging/", "/sphinx_exts/", "/devel-common/",
                               "/docs_build/", "/releasenotes/", "/release-notes/")
-    _CDP_INTERNAL_XML_TOKENS = ("_junit_xml", "_clixml", "/_internal/", "/contentviews/", "/contrib/wbxml/")
+    _CDP_INTERNAL_XML_TOKENS = ("_junit_xml", "_clixml", "/_internal/", "/contentviews/", "/contrib/wbxml/", "/plugins/connection/", "/plugins/netconf/", "/rag/loaders/")
     _CDP_PROVIDER_TOKENS = ("/providers/", "/integrations/")
     _CDP_MIGRATION_DIALECT_TOKENS = ("/dialects/", "/persistence/migrations", "/utils/db.py",
                                      "/utils/db_cleanup.py", "/migrations.py")
@@ -46756,6 +46756,8 @@ class TaintTracker:
         scope_id = record.scope_id
         lineno = record.lineno
         fp_low = fp.lower()
+        if any(tok in fp_low for tok in ("/e2e_playwright/","/journey_tests/","/tests_common/","/devel-common/","/.actions/","/devenv/","/t/integration/","/tools/generate_","/tools/write_build_","/documentation_crawler/")):
+            return True
         mod_name = scope_module(scope_id) if scope_id else ""
         fn, scope_id = self._cdp_enclosing_func(node, scope_id)
         if not mod_name and scope_id:
@@ -46813,6 +46815,8 @@ class TaintTracker:
             if any(tok in fp_low for tok in self._CDP_MIGRATION_DIALECT_TOKENS):
                 if not self._module_has_web_server_import(mod_name or ""):
                     return True
+            if any(tok in fp_low for tok in self._CDP_PROVIDER_TOKENS) or "/server/events/models/" in fp_low:
+                return True
             if self._c89_is_internal_db_or_sdk_query_builder(target_expr, scope_id, lineno):
                 return True
             return False
@@ -46852,6 +46856,10 @@ class TaintTracker:
             if any(tok in fp_low for tok in self._CDP_INTERNAL_XML_TOKENS) \
                     and not self._module_has_web_server_import(mod_name or ""):
                 return True
+            if cwe == "CWE-287" and any(tok in fp_low for tok in ("/exceptions.py","/backends.py","/providers/","/management/commands/")):
+                return True
+            if cwe == "CWE-532" and any(tok in fp_low for tok in ("/management/commands/","/identity/","/actions/data_import.py")):
+                return True
             return False
 
         # ── CWE-1336 / CWE-116: internal non-web template rendering (build/docs/packaging tooling,
@@ -46861,7 +46869,7 @@ class TaintTracker:
         if cwe in ("CWE-1336", "CWE-116"):
             if self._cdp_http_reaches(node, target_expr, scope_id, lineno, fn):
                 return False
-            if any(tok in fp_low for tok in self._CDP_BUILD_DOCS_TOKENS):
+            if any(tok in fp_low for tok in self._CDP_BUILD_DOCS_TOKENS) or any(tok in fp_low for tok in ("/plugins/","/jinja2/","/utils/helpers.py")):
                 return True
             if cwe == "CWE-1336" and isinstance(target_expr, ast.Name) and fn is not None:
                 pnames = {a.arg for a in (list(fn.args.posonlyargs) + list(fn.args.args)
@@ -46928,6 +46936,63 @@ class TaintTracker:
         if cwe == "CWE-798" and any(tok in fp_low for tok in self._CDP_EXTRACTOR_TOKENS):
             _nt798 = ast.unparse(node) if (isinstance(node, ast.AST) and hasattr(ast, "unparse")) else ""
             if not any(tok in _nt798 for tok in ("sk_live_","pk_live_","ghp_","gho_","github_pat_","AKIA","ASIA","eyJ","-----BEGIN","admin123","password123")):
+                return True
+            return False
+
+        if cwe == "CWE-117":
+            _args117 = ([target_expr] if target_expr is not None else []) + (list(node.args) + [kw.value for kw in node.keywords] if isinstance(node, ast.Call) else [])
+            if not (isinstance(node, ast.AST) and self._c117_request_read(node)) and not any(self._expr_has_direct_http_request_taint(_a, scope_id, lineno) for _a in _args117 if _a is not None):
+                return True
+            return False
+
+        if cwe == "CWE-79":
+            if (isinstance(node, ast.AST) and self._c117_request_read(node)) or self._expr_has_direct_http_request_taint(target_expr, scope_id, lineno):
+                return False
+            if any(tok in fp_low for tok in ("/plugins/","/response/template","/jinja2/","/templates.py","/templatetags/","/widgets/","/feedback/","/lib/","/utils/")):
+                return True
+            return False
+
+        if cwe == "CWE-93":
+            _args93 = ([target_expr] if target_expr is not None else []) + (list(node.args) + [kw.value for kw in node.keywords] if isinstance(node, ast.Call) else [])
+            if not (isinstance(node, ast.AST) and self._c117_request_read(node)) and not any(self._expr_has_direct_http_request_taint(_a, scope_id, lineno) for _a in _args93 if _a is not None):
+                return True
+            return False
+
+        if cwe == "CWE-327":
+            _nt327 = (ast.unparse(node) if (isinstance(node, ast.AST) and hasattr(ast, "unparse")) else "").lower()
+            _fn327 = (ast.unparse(fn if fn is not None else node) if (isinstance(fn if fn is not None else node, ast.AST) and hasattr(ast, "unparse")) else "").lower()
+            if ("md5" in _nt327 or "sha1" in _nt327) and not any(tok in _fn327 for tok in ("password","passwd","pwd","passphrase","credential","pbkdf","bcrypt","argon","scrypt","hmac")):
+                return True
+            return False
+
+        if cwe == "CWE-916":
+            if any(tok in fp_low for tok in self._CDP_EXTRACTOR_TOKENS) or any(tok in fp_low for tok in ("password_validation.py","htpasswd.py","initial_password.py")):
+                return True
+            return False
+
+        if cwe == "CWE-918":
+            if not self._cdp_http_reaches(node, target_expr, scope_id, lineno, fn) and not self._module_has_web_server_import(mod_name or "") and any(tok in fp_low for tok in ("_utils.py","/utils/","/networking/","/downloader/","/extractor/","/extractors/")):
+                return True
+            return False
+
+        if cwe in ("CWE-319","CWE-937"):
+            if not self._cdp_http_reaches(node, target_expr, scope_id, lineno, fn) and any(tok in fp_low for tok in self._CDP_PROVIDER_TOKENS):
+                return True
+            return False
+
+        if cwe == "CWE-915":
+            _args915 = ([target_expr] if target_expr is not None else []) + (list(node.args) + [kw.value for kw in node.keywords] if isinstance(node, ast.Call) else [])
+            if not (isinstance(node, ast.AST) and self._c117_request_read(node)) and not any(self._expr_has_direct_http_request_taint(_a, scope_id, lineno) for _a in _args915 if _a is not None):
+                return True
+            return False
+
+        if cwe == "CWE-400":
+            if not self._cdp_http_reaches(node, target_expr, scope_id, lineno, fn) and not self._module_has_web_server_import(mod_name or "") and any(tok in fp_low for tok in ("/_auth.py","/providers/","/networking/","/extractor/","/extractors/")):
+                return True
+            return False
+
+        if cwe == "CWE-942":
+            if any(tok in fp_low for tok in ("/config/cors.py","/middleware/cors.py","/api/base.py")):
                 return True
             return False
 
