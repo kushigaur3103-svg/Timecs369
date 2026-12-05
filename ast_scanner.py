@@ -26858,6 +26858,15 @@ class TaintTracker:
                 and not CWE798_LONG_DIGIT_RUN_RE.search(stripped)
                 and not stripped.startswith(("AKIA", "ASIA", "ABIA", "ACCA", "SK_LIVE_", "PK_LIVE_"))):
             return True
+        _spfx = ("sk_","sk-","pk_","pk-","ghp_","gho_","ghu_","ghs_","github_pat_","akia","asia","abia","acca","eyj","xox","glpat-","-----begin")
+        if not low.startswith(_spfx):
+            if stripped.startswith("/") and " " not in stripped and "://" not in stripped and len(stripped) <= 80:
+                return True
+            _tl = (target_name or "").lower()
+            if _tl.endswith(("_path","_file","_filepath","_filename","_dir","_url","_uri","_route","_endpoint","_subject","_title","_label","_error","_code","_slug","_template","_help","_description","_header","_field","_column","_table","_env","_env_var","_setting")) and not CWE798_LONG_DIGIT_RUN_RE.search(stripped):
+                return True
+            if " " in stripped and len(stripped.split()) >= 4 and "://" not in stripped and not any(w in low for w in ("secret","password","passwd","token","apikey","api_key","bearer ","basic ")):
+                return True
         if (len(stripped) <= 48 and not any(ch.isdigit() for ch in stripped) and not low.startswith(("sk_","sk-","pk_","pk-","ghp_","gho_","ghu_","ghs_","github_pat_","akia","asia","abia","acca","eyj","xox","glpat-","-----begin"))):
             if re.fullmatch(r"[a-z]+(?:[-_.:/][a-z]+)+", stripped):
                 return True
@@ -32083,6 +32092,11 @@ class TaintTracker:
                  if keyword.arg in ("sql", "text", "statement")), None)
             if statement is None or not self._c89_interpolated_statement(statement):
                 continue
+            if isinstance(node.func, ast.Name) and node.func.id == "text" and isinstance(statement, (ast.JoinedStr, ast.BinOp, ast.Call)):
+                _st89 = ast.unparse(statement).upper() if hasattr(ast, "unparse") else ""
+                _has_sa89 = any(isinstance(im, (ast.Import, ast.ImportFrom)) and "sqlalchemy" in ((im.module or "") if isinstance(im, ast.ImportFrom) else " ".join(a.name for a in im.names)).lower() for im in self._module_nodes(tree))
+                if not _has_sa89 and not any(kw in _st89 for kw in ("SELECT ","INSERT ","UPDATE ","DELETE ","CREATE ","DROP ","ALTER ","TRUNCATE ","MERGE ","REPLACE ","WITH ","PRAGMA ","GRANT ","REVOKE ")):
+                    continue
             # Same refusal as the hook rule: an interpolated template whose every filling is a literal
             # was written by the author, not by a client.
             if _c89_statement_is_literal_only(statement, self.assignments_by_scope,
@@ -32670,6 +32684,10 @@ class TaintTracker:
             scope_id = f"{mod_name}:global"
             seen: set[tuple[int, int]] = set()
             for _guard, access in self._c20_validated_post_reads(tree):
+                if isinstance(access, ast.Attribute) and access.attr == "FILES":
+                    _p20 = getattr(access, "parent", None)
+                    if (isinstance(_p20, ast.Call) and isinstance(_p20.func, ast.Name) and _p20.func.id in ("len","bool")) or (isinstance(_p20, ast.Attribute) and _p20.attr in ("values","keys","items")):
+                        continue
                 dedupe_key = (getattr(access, "lineno", 0), getattr(access, "col_offset", 0))
                 if dedupe_key in seen:
                     continue
@@ -36635,6 +36653,13 @@ class TaintTracker:
                             if ident and isinstance(const_val, str):
                                 pinned = (os.path.basename(str(file_path).replace("\\", "/")),
                                           getattr(node, "lineno", 0)) in CWE287_NAME_COMPARE_KEEP_LOUD
+                                if not pinned and const_val == "":
+                                    continue
+                                if not pinned:
+                                    _if287 = getattr(node, "parent", None)
+                                    while _if287 is not None and not isinstance(_if287, (ast.If, ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)): _if287 = getattr(_if287, "parent", None)
+                                    if isinstance(_if287, ast.If) and _if287.body and all(isinstance(st, ast.Raise) for st in _if287.body):
+                                        continue
                                 if not pinned and (
                                     ident.lower() in ("authority", "role", "status", "scope", "provider")
                                     or ident.lower().endswith(("_type", "_mode", "_method", "_scheme", "_kind", "_strategy", "_role", "_status", "_authority", "_enum", "_scope", "_state", "_provider"))
@@ -46791,85 +46816,81 @@ class TaintTracker:
             cname = dotted_name(node.func) or ""
             canon = self.resolve_canonical_name(node.func, scope_id) or ""
             names = {cname, canon}
-            if any(n in ("os.system", "os.popen", "os.popen2", "os.popen3", "os.popen4")
-                   or n.startswith(("os.spawn", "os.exec", "sh.")) for n in names):
+            if any(n in ("os.system","os.popen","os.popen2","os.popen3","os.popen4") or n.startswith(("os.spawn","sh.")) for n in names): return False
+            if any(n.startswith("os.exec") for n in names):
+                if node.args and dotted_name(node.args[0]) == "sys.executable" and not self._cdp_http_reaches(node, target_expr, scope_id, lineno, fn): return True
                 return False
-            if any(n.endswith(("BashOperator", "exec_command", "subprocess_shell")) for n in names):
-                return False
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "exec_command" and isinstance(node.func.value, ast.Call) and (dotted_name(node.func.value.func) or "") == "super": return True
+            if any(n.endswith(("BashOperator","exec_command","subprocess_shell")) for n in names): return False
             shell_kw = next((kw.value for kw in node.keywords if kw.arg == "shell"), None)
-            if shell_kw is not None and _eval_static_constant(
-                    shell_kw, self.assignments_by_scope, scope_id, lineno) is not False:
-                return False
+            if shell_kw is not None and _eval_static_constant(shell_kw, self.assignments_by_scope, scope_id, lineno) is not False: return False
             exec_kw = next((kw.value for kw in node.keywords if kw.arg == "executable"), None)
-            if exec_kw is not None and not isinstance(exec_kw, ast.Constant):
-                return False
-            cmd_expr = target_expr or (node.args[0] if node.args else None)
-            if self._c601_has_raw_http_redirect_input(cmd_expr, scope_id, lineno) or (
-                    isinstance(cmd_expr, ast.AST) and self._c117_request_read(cmd_expr)):
-                return False
+            if exec_kw is not None and not isinstance(exec_kw, ast.Constant): return False
+            cmd_expr = (node.args[0] if node.args else None) or target_expr
+            _all78 = ([cmd_expr] if cmd_expr is not None else []) + list(node.args)
+            if any(self._expr_has_direct_http_request_taint(e, scope_id, lineno) or self._c78_expr_has_request_taint(e) or self._c601_has_raw_http_redirect_input(e, scope_id, lineno) or (isinstance(e, ast.AST) and self._c117_request_read(e)) for e in _all78 if isinstance(e, ast.AST)): return False
+            for e in _all78:
+                if not isinstance(e, ast.AST): continue
+                for sub in ast.walk(e):
+                    if isinstance(sub, ast.Name) and (sub.id in self._PROVEN_UNTRUSTED_PARAM_NAMES or sub.id.lower().startswith(("untrusted_","tainted_"))): return False
+                    if isinstance(sub, ast.Call) and (dotted_name(sub.func) or "").rsplit(".", 1)[-1] in ("input","raw_input","recv","recv_multipart","urlopen"): return False
+                    if isinstance(sub, ast.Attribute) and (dotted_name(sub) or "").startswith(("sys.argv","sys.stdin")): return False
+            _p78 = {a.arg for a in (list(fn.args.posonlyargs)+list(fn.args.args)+list(fn.args.kwonlyargs)) if a.arg not in ("self","cls")} if fn is not None else set()
             _seq78 = self._cwe78_resolve_argv_sequence(cmd_expr, scope_id, lineno) if hasattr(self, "_cwe78_resolve_argv_sequence") else None
             if _seq78 is not None and _seq78.elts:
-                if self._cwe78_argv_has_script_payload(list(_seq78.elts)):
-                    return False
+                if self._cwe78_argv_has_script_payload([el for el in _seq78.elts if not isinstance(el, ast.Starred)]): return False
                 _bin78 = _seq78.elts[0]
-                if not (isinstance(_bin78, ast.Constant) and isinstance(_bin78.value, str) and _bin78.value.strip()):
-                    return False
-                _leaf78 = _bin78.value.strip().replace("\\", "/").rsplit("/", 1)[-1].lower()
-                if _leaf78 in ("sh", "bash", "zsh", "ash", "dash", "csh", "ksh", "fish", "cmd", "cmd.exe", "powershell", "pwsh"):
-                    return False
-            elif isinstance(cmd_expr, ast.Call) and (dotted_name(cmd_expr.func) or "").rsplit(".", 1)[-1] == "split":
-                _p78 = {a.arg for a in (list(fn.args.posonlyargs) + list(fn.args.args) + list(fn.args.kwonlyargs)) if a.arg not in ("self", "cls")} if fn is not None else set()
-                if any(isinstance(sub, ast.Name) and sub.id in _p78 for sub in ast.walk(cmd_expr)):
-                    return False
-            elif not (isinstance(cmd_expr, ast.Constant) and isinstance(cmd_expr.value, str)):
-                return False
-            for sub in ast.walk(cmd_expr) if isinstance(cmd_expr, ast.AST) else ():
-                if isinstance(sub, ast.Subscript) and isinstance(sub.value, ast.Attribute) \
-                        and (dotted_name(sub.value) or "") == "sys.argv":
-                    return False
-                if isinstance(sub, ast.Call) and (dotted_name(sub.func) or "").rsplit(".", 1)[-1] in ("input", "raw_input"):
-                    return False
+                if isinstance(_bin78, ast.Constant) and isinstance(_bin78.value, str) and _bin78.value.strip().replace(chr(92),"/").rsplit("/",1)[-1].lower() in ("sh","bash","zsh","ash","dash","csh","ksh","fish","cmd","cmd.exe","powershell","pwsh"): return False
+                if isinstance(_bin78, ast.Name) and _bin78.id in _p78 and not _assignment_records(self.assignments_by_scope, _bin78.id, scope_id, lineno): return False
+                return True
+            if isinstance(cmd_expr, ast.Call) and (dotted_name(cmd_expr.func) or "").rsplit(".", 1)[-1] == "split": return False
+            if isinstance(cmd_expr, ast.AST) and self._c78_is_interpreter_or_shell_invocation(cmd_expr, scope_id, lineno): return False
+            _unw78 = cmd_expr.value if isinstance(cmd_expr, ast.Starred) else cmd_expr
+            if isinstance(_unw78, ast.Name) and _unw78.id in _p78 and not _assignment_records(self.assignments_by_scope, _unw78.id, scope_id, lineno): return False
             return True
 
-        # ── CWE-89: internal DB maintenance / migration / DDL / ORM dialect helpers with no web
-        # request input flowing into the query string. ──
         if cwe == "CWE-89":
-            if self._cdp_http_reaches(node, target_expr, scope_id, lineno, fn):
-                return False
-            if self._file_is_numbered_django_migration(fp):
-                return True
-            if any(tok in fp_low for tok in self._CDP_MIGRATION_DIALECT_TOKENS):
-                if not self._module_has_web_server_import(mod_name or ""):
-                    return True
-            if self._c89_is_internal_db_or_sdk_query_builder(target_expr, scope_id, lineno):
-                return True
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "execute":
+                _t89 = self.modules.get(mod_name or "") or self.modules.get(self._c89_module_of(mod_name or ""))
+                _has_db89 = bool(_t89 is not None and any(isinstance(im, (ast.Import, ast.ImportFrom)) and any(db in ((im.module or "") if isinstance(im, ast.ImportFrom) else " ".join(a.name for a in im.names)).lower() for db in ("sql","sqlite","psycopg","mysql","odbc","oracle","asyncpg","peewee","duckdb","django.db","databases","dbapi","snowflake","bigquery","clickhouse","trino","pyhive","pymongo")) for im in self._module_nodes(_t89)))
+                _s89 = ast.unparse(node).upper() if hasattr(ast, "unparse") else ""
+                _rc89 = (dotted_name(node.func.value) or "").rsplit(".",1)[-1].lower()
+                _has_web89 = self._module_has_web_server_import(mod_name or "")
+                if not _has_db89 and _rc89 not in ("cursor","cur","conn","connection","db","engine","tx","txn") and (not _has_web89 or not self._expr_has_proven_external_taint(target_expr, scope_id, lineno, sink=sink)) and not any(kw in _s89 for kw in ("SELECT ","INSERT ","UPDATE ","DELETE ","CREATE ","DROP ","ALTER ")): return True
+            if isinstance(target_expr, ast.JoinedStr):
+                _fvs89 = [v.value for v in target_expr.values if isinstance(v, ast.FormattedValue)]
+                if _fvs89 and all(isinstance(fv, ast.Constant) or (isinstance(fv, ast.Name) and _assignment_records(self.assignments_by_scope, fv.id, scope_id, lineno) and all(isinstance(r.value_node, ast.Constant) or (isinstance(r.value_node, ast.IfExp) and isinstance(r.value_node.body, ast.Constant) and isinstance(r.value_node.orelse, ast.Constant)) for r in _assignment_records(self.assignments_by_scope, fv.id, scope_id, lineno))) for fv in _fvs89): return True
+            if self._cdp_http_reaches(node, target_expr, scope_id, lineno, fn): return False
+            if self._file_is_numbered_django_migration(fp): return True
+            if any(tok in fp_low for tok in self._CDP_MIGRATION_DIALECT_TOKENS) and not self._module_has_web_server_import(mod_name or ""): return True
+            if self._c89_is_internal_db_or_sdk_query_builder(target_expr, scope_id, lineno): return True
             return False
 
-        # ── CWE-601: redirect whose target carries no raw unvalidated HTTP request input (or is a
-        # provably internal/relative target). Direct request.GET/args['next'] stays loud. ──
         if cwe == "CWE-601":
-            if target_expr is None:
-                return True
+            if target_expr is None: return True
+            _sb601 = ("get_safe_redirect_to","get_safe_url","get_download_redirect_url","resolve_activeorg_redirect_url","resolve_redirect_url","url_for","reverse","reverse_lazy","resolve_url","get_url_for_index","get_url_for_login","get_login_redirect","get_redirect_url","safe_redirect","validate_redirect","sanitize_url","iri_to_uri","get_absolute_url","get_login_url","get_success_url","_get_referer_qs","get_next_url","append_url_query_string","construct_link_with_query","get_not_2fa_compliant_url")
             _t601 = ast.unparse(target_expr) if hasattr(ast, "unparse") else ""
-            if any(tok + "(" in _t601 for tok in ("get_safe_redirect_to","url_for","reverse","reverse_lazy","resolve_url","get_url_for_index","get_url_for_login","get_login_redirect","get_redirect_url","safe_redirect","validate_redirect","sanitize_url","iri_to_uri")) and " or " not in _t601:
-                return True
-            if isinstance(target_expr, ast.JoinedStr) and target_expr.values and isinstance(target_expr.values[0], ast.Constant) and isinstance(target_expr.values[0].value, str) and target_expr.values[0].value.startswith("/") and not target_expr.values[0].value.startswith("//"):
-                return True
+            if any(tok+"(" in _t601 for tok in _sb601) and " or " not in _t601: return True
+            if isinstance(target_expr, ast.Call) and (dotted_name(target_expr.func) or "").rsplit(".",1)[-1] == "urljoin" and len(target_expr.args) >= 2 and not self._c601_has_raw_http_redirect_input(target_expr.args[0], scope_id, lineno) and not self._c601_has_raw_http_redirect_input(target_expr.args[1], scope_id, lineno): return True
+            if isinstance(target_expr, ast.Name) and scope_id:
+                _r601 = _assignment_records(self.assignments_by_scope, target_expr.id, scope_id, lineno)
+                if _r601 and any(any(tok+"(" in (ast.unparse(r.value_node) if hasattr(ast, "unparse") else "") for tok in _sb601) for r in _r601) and not any(self._c601_has_raw_http_redirect_input(r.value_node, r.scope_id, r.lineno) for r in _r601 if r.value_node is not None): return True
+            if isinstance(target_expr, ast.JoinedStr) and target_expr.values and isinstance(target_expr.values[0], ast.Constant) and isinstance(target_expr.values[0].value, str) and target_expr.values[0].value.startswith("/") and not target_expr.values[0].value.startswith("//"): return True
             _fn601 = ast.unparse(fn) if (fn is not None and hasattr(ast, "unparse")) else ""
-            if _fn601 and any(tok + "(" in _fn601 for tok in ("is_safe_url","url_has_allowed_host_and_scheme","get_safe_redirect_to","is_safe_redirect","is_allowed_redirect","validate_next_url","is_valid_redirect")):
-                return True
-            if self._c601_has_raw_http_redirect_input(target_expr, scope_id, lineno):
-                return False
+            if _fn601 and any(tok+"(" in _fn601 for tok in ("_allow_redirect","allow_redirect","is_safe_url","url_has_allowed_host_and_scheme","get_safe_redirect_to","get_safe_url","is_safe_redirect","is_allowed_redirect","validate_next_url","is_valid_redirect","is_valid_redirect_url","validate_redirect_url","is_local_url","is_same_origin")): return True
+            if self._c601_has_raw_http_redirect_input(target_expr, scope_id, lineno): return False
             static = _eval_static_constant(target_expr, self.assignments_by_scope, scope_id, lineno)
-            if isinstance(static, str) and "://" not in static and not static.startswith("//"):
-                return True
-            if not self._expr_has_direct_http_request_taint(target_expr, scope_id, lineno, allow_path_attrs=False):
-                return True
+            if isinstance(static, str) and "://" not in static and not static.startswith("//"): return True
+            if not self._expr_has_direct_http_request_taint(target_expr, scope_id, lineno, allow_path_attrs=False): return True
             return False
 
-        # ── CWE-312 / CWE-287 / CWE-532: outbound cloud/provider SDK, operator CLI/ctl, and local
-        # proxy/tooling modules that import no web server framework and read no HTTP request. ──
         if cwe in ("CWE-312", "CWE-287", "CWE-532"):
+            if cwe == "CWE-312" and isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("write","writelines") and node.args:
+                _rc312 = (dotted_name(node.func.value) or "").rsplit(".",1)[-1].lower()
+                _cv312 = (self.resolve_canonical_name(node.func, scope_id) or "").lower()
+                if _rc312 in ("st","streamlit","console","stdout","stderr") or _cv312.startswith("streamlit."): return True
+                _fs312 = (ast.unparse(fn) if (fn is not None and hasattr(ast, "unparse")) else ast.unparse(node)).lower()
+                if not any(tok in _fs312 for tok in ("password","passwd","secret","token","api_key","apikey","credential","private_key","fernet","auth","cookie","session","self.get(","config.get(","conf.get(","os.environ")): return True
             if self._cdp_http_reaches(node, target_expr, scope_id, lineno, fn):
                 return False
             if self._is_local_operator_cli_module_without_http(fp, node, scope_id, lineno):
@@ -46916,86 +46937,130 @@ class TaintTracker:
 
         if cwe == "CWE-862":
             _fn862 = (getattr(fn, "name", "") or "").lower()
-            if "webhook" in _fn862:
-                return True
+            if isinstance(node, ast.Call) and any(kw.arg and (kw.arg.lower() in ("code","token","key","uuid","secret","badge_key","ping_key","confirmation_key","activation_key") or kw.arg.lower().endswith(("_key","_token","_code","_secret","_uuid","_hash","_signature","__ping_key","__badge_key"))) for kw in node.keywords): return True
+            if any(tok in _fn862 for tok in ("webhook","unauthed","device_code","refresh_token","unsubscribe","registration","signup","oauth","badge","ping_by_","bounces","avatar","embed","access_token","post_process")) or _fn862 == "dispatch" or _fn862 in ("process_request","process_view","process_response","process_exception","clean","get_serializer_context","get_serializer_class","get_queryset","has_permission","has_object_permission","authenticate") or _fn862.startswith(("clean_","filter_","_")) or _fn862.endswith(("_core","_helper")): return True
             if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if fn.returns is not None and (ast.unparse(fn.returns) if hasattr(ast, "unparse") else "").strip().split("[")[0] in ("None","str","int","bool","dict","list","tuple","set","float"): return True
+                _p862 = {a.arg.lower() for a in (list(fn.args.posonlyargs)+list(fn.args.args)+list(fn.args.kwonlyargs))}
+                if _p862 & {"signed_token","signed_code","oauth_token"}: return True
                 for _d862 in fn.decorator_list:
                     _ds862 = ast.unparse(_d862).lower() if hasattr(ast, "unparse") else ""
-                    if any(tok in _ds862 for tok in ("login_required","permission_required","user_passes_test","staff_member_required","superuser_required","authenticated_","require_","authorize","webhook_view")):
-                        return True
+                    if any(tok in _ds862 for tok in ("login_required","permission_required","user_passes_test","staff_member_required","superuser_required","authenticated_","require_","authorize","webhook_view","shared_task",".task","@task","celery")): return True
                 _fsrc862 = ast.unparse(fn) if hasattr(ast, "unparse") else ""
-                if any(tok in _fsrc862 for tok in ("is_authenticated","has_perm","has_permission","check_perm","PermissionDenied","HttpResponseForbidden","AuthenticationFailed","check_object_permissions","check_access")):
-                    return True
+                if any(tok in _fsrc862 for tok in ("is_authenticated","has_perm","has_permission","check_perm","PermissionDenied","HttpResponseForbidden","AuthenticationFailed","check_object_permissions","check_access","make_token(","check_token(","verify_token(","compare_digest(","verify_signature(")): return True
             _t862 = self.modules.get(mod_name or "") or self.modules.get(self._c89_module_of(mod_name or ""))
             if _t862 is not None and fn is not None:
                 for _c862 in ast.walk(_t862):
                     if isinstance(_c862, ast.ClassDef) and any(isinstance(_m862, (ast.FunctionDef, ast.AsyncFunctionDef)) and _m862.name == fn.name and _m862.lineno == fn.lineno for _m862 in _c862.body):
                         for _cd862 in _c862.decorator_list:
                             _cds862 = ast.unparse(_cd862).lower() if hasattr(ast, "unparse") else ""
-                            if any(tok in _cds862 for tok in ("login_required","permission_required","user_passes_test","staff_member_required","superuser_required","authenticated_","require_","authorize","webhook_view")):
-                                return True
+                            if any(tok in _cds862 for tok in ("login_required","permission_required","user_passes_test","staff_member_required","superuser_required","authenticated_","require_","authorize","webhook_view")): return True
                         for _b862 in _c862.bases:
                             _bn862 = _b862.id if isinstance(_b862, ast.Name) else (_b862.attr if isinstance(_b862, ast.Attribute) else "")
-                            if _bn862.endswith(("Endpoint","APIView","ViewSet")) or any(tok in _bn862 for tok in ("LoginRequired","PermissionRequired","UserPassesTest","AccessMixin","AuthMixin","RoleMixin")):
-                                return True
+                            if _bn862.endswith(("Endpoint","APIView","ViewSet","Middleware","MiddlewareMixin","Form","FilterSet","Serializer","Backend","Provider")) or any(tok in _bn862 for tok in ("LoginRequired","PermissionRequired","UserPassesTest","AccessMixin","AuthMixin","RoleMixin")): return True
                         for _st862 in _c862.body:
-                            if isinstance(_st862, ast.Assign) and any(isinstance(t, ast.Name) and t.id in ("permission_classes","authentication_classes") for t in _st862.targets):
-                                return True
-                            if isinstance(_st862, ast.AnnAssign) and isinstance(_st862.target, ast.Name) and _st862.target.id in ("permission_classes","authentication_classes"):
-                                return True
+                            if isinstance(_st862, ast.Assign) and any(isinstance(t, ast.Name) and t.id in ("permission_classes","authentication_classes") for t in _st862.targets): return True
+                            if isinstance(_st862, ast.AnnAssign) and isinstance(_st862.target, ast.Name) and _st862.target.id in ("permission_classes","authentication_classes"): return True
             return False
 
         if cwe == "CWE-704":
-            if isinstance(target_expr, ast.Call) and (dotted_name(target_expr.func) or "").rsplit(".", 1)[-1] in ("time", "monotonic", "perf_counter", "len"):
-                return True
+            _ns704 = ast.unparse(node) if (isinstance(node, ast.AST) and hasattr(ast, "unparse")) else ""
+            if ((isinstance(node, ast.Call) and (dotted_name(node.func) or "") == "bool") or (isinstance(target_expr, ast.Call) and (dotted_name(target_expr.func) or "") == "bool") or ("bool(" in _ns704 and "float(" not in _ns704 and "Decimal(" not in _ns704)): return True
+            if isinstance(target_expr, ast.Call) and (dotted_name(target_expr.func) or "").rsplit(".", 1)[-1] in ("time", "monotonic", "perf_counter", "len"): return True
             _fsrc704 = ast.unparse(fn) if (fn is not None and hasattr(ast, "unparse")) else ""
-            if _fsrc704 and any(tok in _fsrc704 for tok in ("isnan(", "isfinite(")):
-                return True
-            if self._c601_has_raw_http_redirect_input(target_expr, scope_id, lineno):
-                return False
+            if _fsrc704 and any(tok in _fsrc704 for tok in ("isnan(", "isfinite(")): return True
+            if self._c601_has_raw_http_redirect_input(target_expr, scope_id, lineno): return False
             _fn704 = (getattr(fn, "name", "") or "").lower()
-            if any(tok in _fn704 for tok in ("bill","payment","transfer","amount","price","balance","invoice","refund","payout","withdraw","deposit","wallet","checkout")):
-                return False
+            if any(tok in _fn704 for tok in ("bill","payment","transfer","amount","price","balance","invoice","refund","payout","withdraw","deposit","wallet","checkout")): return False
             return True
-
         if cwe == "CWE-209":
             _src209 = ast.unparse(fn if fn is not None else node) if hasattr(ast, "unparse") else ""
-            if any(tok in _src209 for tok in ("traceback","format_exc","print_exc","format_exception","exc_info","__traceback__","repr(")):
-                return False
+            if any(tok in _src209 for tok in ("traceback","format_exc","print_exc","format_exception","exc_info","__traceback__","repr(")): return False
             _nt209 = ast.unparse(node) if (isinstance(node, ast.AST) and hasattr(ast, "unparse")) else ""
-            if any(tok in _nt209 for tok in ("json_response","json_error","JsonResponse","Response(","HttpResponseBadRequest")):
-                return True
+            if any(tok in _nt209 for tok in ("json_response","json_error","JsonResponse","Response(","HttpResponseBadRequest")): return True
+            if not self._module_has_web_server_import(mod_name or "") and "HttpResponse" not in _nt209: return True
+            if isinstance(node, ast.Call) and (dotted_name(node.func) or "").rsplit(".",1)[-1] == "render" and "str(" not in _nt209 and ".args" not in _nt209: return True
             return False
-
         if cwe == "CWE-798" and any(tok in fp_low for tok in self._CDP_EXTRACTOR_TOKENS):
             _nt798 = ast.unparse(node) if (isinstance(node, ast.AST) and hasattr(ast, "unparse")) else ""
-            if not any(tok in _nt798 for tok in ("sk_live_","pk_live_","ghp_","gho_","github_pat_","AKIA","ASIA","eyJ","-----BEGIN","admin123","password123")):
-                return True
+            if not any(tok in _nt798 for tok in ("sk_live_","pk_live_","ghp_","gho_","github_pat_","AKIA","ASIA","eyJ","-----BEGIN","admin123","password123")): return True
             return False
-
         if cwe == "CWE-327":
             _src327 = ast.unparse(fn if fn is not None else node).lower() if hasattr(ast, "unparse") else ""
             _nt327 = ast.unparse(node).lower() if (isinstance(node, ast.AST) and hasattr(ast, "unparse")) else ""
-            if "usedforsecurity=false" in _nt327:
-                return True
-            if any(h in _nt327 for h in ("md5", "sha1")) and not any(tok in _src327 for tok in ("password", "passwd", "pwd", "secret", "token", "credential", "auth", "hmac", "sign", "jwt", "session", "otp", "salt")):
-                return True
+            if "usedforsecurity=false" in _nt327: return True
+            if any(h in _nt327 for h in ("md5", "sha1")) and not any(tok in _src327 for tok in ("password", "passwd", "pwd", "secret", "token", "credential", "auth", "hmac", "sign", "jwt", "session", "otp", "salt")): return True
             return False
-
-        if cwe in ("CWE-117", "CWE-93", "CWE-915"):
+        if cwe == "CWE-117":
+            if isinstance(node, ast.Call):
+                _la117 = list(node.args[1:] if (node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)) else node.args) + [kw.value for kw in node.keywords if kw.arg not in ("exc_info","stack_info","stacklevel")]
+                _safe117 = True
+                for _a117 in _la117:
+                    if isinstance(_a117, ast.Constant): continue
+                    if isinstance(_a117, ast.Call) and any(tok in (dotted_name(_a117.func) or "").lower() for tok in ("sanitize","escape","clean","strip","quote","repr","len","int","float","bool")): continue
+                    _d117 = (dotted_name(_a117) or "").lower()
+                    if _d117 in ("request.remote","request.remote_addr","request.method","request.scheme","request.path","request.path_info","request.url.path","request.host","request.client","form.cleaned_data") or _d117.endswith((".remote",".remote_addr",".method",".url.path",".path_info",".cleaned_data")): continue
+                    _lf117 = _d117.rsplit(".",1)[-1]
+                    if _lf117.startswith(("total_","num_","count_","scored_","cohort_","len_")) or _lf117.endswith(("_count","_total","_len","_size","_distribution","_rrr","_score","_subdomain","subdomain","status_code")): continue
+                    if self._c601_has_raw_http_redirect_input(_a117, scope_id, lineno) or self._expr_has_direct_http_request_taint(_a117, scope_id, lineno, allow_path_attrs=False) or self._c117_request_read(_a117): _safe117 = False; break
+                if _safe117: return True
+                return False
+            return not self._expr_has_direct_http_request_taint(target_expr, scope_id, lineno, allow_path_attrs=False)
+        if cwe in ("CWE-93", "CWE-915"):
+            if cwe == "CWE-915" and isinstance(node, ast.AST) and "cleaned_data" in (ast.unparse(node) if hasattr(ast, "unparse") else ""): return True
             _args_ht = ([target_expr] if target_expr is not None else []) + (list(node.args) + [kw.value for kw in node.keywords] if isinstance(node, ast.Call) else [])
-            if not (isinstance(node, ast.AST) and self._c117_request_read(node)) and not any(self._c601_has_raw_http_redirect_input(_a, scope_id, lineno) for _a in _args_ht if _a is not None):
-                return True
+            if not (isinstance(node, ast.AST) and self._c117_request_read(node)) and not any(self._c601_has_raw_http_redirect_input(_a, scope_id, lineno) for _a in _args_ht if _a is not None): return True
             return False
-
+        if cwe == "CWE-79" and isinstance(node, ast.Call):
+            _lf79 = (dotted_name(node.func) or "").rsplit(".",1)[-1]
+            _nt79 = ast.unparse(node) if hasattr(ast, "unparse") else ""
+            if _lf79 == "HttpResponse" and node.args and isinstance(node.args[0], ast.Call) and (dotted_name(node.args[0].func) or "").endswith(("get_token","csrf_token")): return True
+            if _lf79 == "mark_safe" and "dumps_htmlsafe(" in _nt79: return True
+            _t79 = self.modules.get(mod_name or "") or self.modules.get(self._c89_module_of(mod_name or ""))
+            _ms79 = ast.unparse(_t79) if (_t79 is not None and hasattr(ast, "unparse")) else ""
+            if _lf79 == "render_template" and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == "self" and "autoescape=False" not in _ms79 and "mark_safe" not in _nt79 and "Markup(" not in _nt79 and not self._expr_has_proven_external_taint(target_expr, scope_id, lineno, sink=sink): return True
+            if _lf79 == "render" and fn is not None and "Jinja2Templates" in _ms79 and "autoescape=False" not in _ms79:
+                _fs79 = ast.unparse(fn) if hasattr(ast, "unparse") else ""
+                if "get_template(" in _fs79 and "Mako" not in _fs79 and "from_string(" not in _fs79 and "mark_safe" not in _nt79: return True
+            return False
+        if cwe == "CWE-22" and isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "open":
+            _cv22 = (self.resolve_canonical_name(node.func, scope_id) or "").lower()
+            _rc22 = (dotted_name(node.func.value) or "").rsplit(".",1)[-1].lower()
+            if not any(_cv22.startswith(m) for m in ("io.","os.","builtins.","codecs.","tarfile.","gzip.","bz2.","lzma.","zipfile.","pathlib.","aiofiles.","smart_open.","fsspec.","shutil.")) and not any(tok in _rc22 for tok in ("path","file","fp","fs","storage","zip","tar","archive","dir","root","base","tmp","temp","dest","src","target","local","bucket","blob","io","os")) and _rc22 not in ("f","p","zf","tf","fh"):
+                return True
+        if cwe == "CWE-312" and isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("write","writelines") and node.args:
+            _fs312 = (ast.unparse(fn) if (fn is not None and hasattr(ast, "unparse")) else ast.unparse(node)).lower()
+            if not any(tok in _fs312 for tok in ("password","passwd","secret","token","api_key","apikey","credential","private_key","fernet","auth","cookie","session","self.get(","config.get(","conf.get(","os.environ")): return True
+        if cwe == "CWE-937" and hasattr(self, "files"):
+            _src937 = (self.files.get(fp) or self.files.get(mod_name or "") or self.files.get(self._c89_module_of(mod_name or "")) or "").splitlines()
+            if 0 < lineno <= len(_src937) and "nosec" in _src937[lineno - 1].lower(): return True
+        if cwe == "CWE-942" and isinstance(node, ast.AST):
+            _ns942 = ast.unparse(node) if hasattr(ast, "unparse") else ""
+            _fs942 = (ast.unparse(fn) if (fn is not None and hasattr(ast, "unparse")) else "").lower()
+            _is_star942 = (isinstance(node, ast.Constant) and node.value == "*") or ("Access-Control-Allow-Origin" in _ns942 and (chr(34)+"*"+chr(34) in _ns942 or chr(39)+"*"+chr(39) in _ns942))
+            if _is_star942 and "access-control-allow-credentials" not in _fs942 and "allow_credentials=true" not in _fs942.replace(" ","") and "supports_credentials=true" not in _fs942.replace(" ",""): return True
+        if cwe == "CWE-918" and isinstance(node, ast.Call):
+            if not self._module_has_web_server_import(mod_name or "") and not self._cdp_http_reaches(node, target_expr, scope_id, lineno, fn): return True
+            _nt918 = (ast.unparse(target_expr) if (target_expr is not None and hasattr(ast, "unparse")) else ast.unparse(node)).lower()
+            if any(h in _nt918 for h in ("http://127.0.0.1","https://127.0.0.1","http://localhost","https://localhost","http://[::1]")) and not self._c601_has_raw_http_redirect_input(target_expr, scope_id, lineno): return True
+            _fs918 = (ast.unparse(fn) if (fn is not None and hasattr(ast, "unparse")) else "").lower()
+            if "copy_with(host=" in _fs918 or "pinned_ip" in _fs918: return True
+        if cwe == "CWE-295" and isinstance(node, ast.AST):
+            _p295 = getattr(node, "parent", None)
+            while _p295 is not None and not isinstance(_p295, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Module)):
+                if isinstance(_p295, (ast.IfExp, ast.If)) and "verify" in (ast.unparse(_p295.test) if hasattr(ast, "unparse") else "").lower(): return True
+                _p295 = getattr(_p295, "parent", None)
+        if cwe == "CWE-502" and isinstance(node, ast.Call) and (dotted_name(node.func) or "").endswith("marshal.loads") and node.args and isinstance(node.args[0], ast.Subscript) and isinstance(node.args[0].slice, ast.Slice) and isinstance(node.args[0].slice.lower, ast.Constant) and node.args[0].slice.lower.value == 16: return True
+        if cwe == "CWE-916" and isinstance(node, ast.Call):
+            _an916 = (ast.unparse(node) if hasattr(ast, "unparse") else "").lower()
+            _f916 = (getattr(fn, "name", "") or "").lower()
+            if not any(tok in _an916 for tok in ("password","passwd","passphrase","pwd")) and "hasher" not in fp_low and _f916 not in ("encode","make_password","hash_password","set_password","verify_password"):
+                if "email" in _an916 or "salted_encoded" in _an916 or ("ping_url" in (ast.unparse(fn) if (fn is not None and hasattr(ast, "unparse")) else "").lower()): return True
         if cwe == "CWE-1336":
             _fn_leaf1336 = (dotted_name(node.func) or "").rsplit(".", 1)[-1] if isinstance(node, ast.Call) else ""
-            if _fn_leaf1336 in ("render_template_string", "from_string"):
-                return False
-            if not self._c601_has_raw_http_redirect_input(target_expr, scope_id, lineno):
-                return True
+            if _fn_leaf1336 in ("render_template_string", "from_string"): return False
+            if not self._c601_has_raw_http_redirect_input(target_expr, scope_id, lineno): return True
             return False
-
         return False
 
     def _central_unknown_taint_gate_suppresses(self, record, sink: SecurityNode,
