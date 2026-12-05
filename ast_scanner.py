@@ -17883,6 +17883,16 @@ class TaintTracker:
         """
         if isinstance(expr, (ast.List, ast.Tuple)):
             return expr
+        if (isinstance(expr, ast.Call) and (dotted_name(expr.func) or "") == "shlex.split"
+                and len(expr.args) == 1 and not expr.keywords
+                and isinstance(expr.args[0], ast.Constant) and isinstance(expr.args[0].value, str)):
+            import shlex
+            try:
+                tokens = shlex.split(expr.args[0].value)
+            except ValueError:
+                tokens = []
+            if tokens:
+                return ast.List(elts=[ast.Constant(value=t) for t in tokens], ctx=ast.Load())
         if (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute)
                 and expr.func.attr == "split" and not expr.args and not expr.keywords):
             val = expr.func.value
@@ -17899,19 +17909,36 @@ class TaintTracker:
                         for v in val.values[1:]:
                             elts.append(v)
                         return ast.List(elts=elts, ctx=ast.Load())
-        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add) \
-                and isinstance(expr.left, (ast.List, ast.Tuple)) and expr.left.elts:
-            left_elts = list(expr.left.elts)
-            if isinstance(expr.right, (ast.List, ast.Tuple)):
-                return ast.List(elts=left_elts + list(expr.right.elts), ctx=ast.Load())
-            if isinstance(expr.right, ast.Name) and scope_id:
-                r_recs = _assignment_records(self.assignments_by_scope, expr.right.id, scope_id, lineno)
-                if len(r_recs) == 1 and isinstance(r_recs[0].value_node, (ast.List, ast.Tuple)):
-                    return ast.List(elts=left_elts + list(r_recs[0].value_node.elts), ctx=ast.Load())
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add) and depth < 3:
+            l_seq = self._cwe78_resolve_argv_sequence(expr.left, scope_id, lineno, depth + 1)
+            if isinstance(l_seq, (ast.List, ast.Tuple)) and l_seq.elts:
+                r_seq = self._cwe78_resolve_argv_sequence(expr.right, scope_id, lineno, depth + 1)
+                if isinstance(r_seq, (ast.List, ast.Tuple)):
+                    return ast.List(elts=list(l_seq.elts) + list(r_seq.elts), ctx=ast.Load())
         if depth >= 3 or not isinstance(expr, ast.Name):
             return None
         records = _assignment_records(self.assignments_by_scope, expr.id, scope_id, lineno)
-        if len(records) != 1:
+        if not records:
+            return None
+        if len(records) > 1:
+            if (not records[0].is_conditional
+                    and not isinstance(getattr(records[0].value_node, "parent", None), ast.AugAssign)
+                    and all(not r.is_conditional and r.scope_id == records[0].scope_id and (
+                        (isinstance(getattr(r.value_node, "parent", None), ast.AugAssign)
+                         and isinstance(r.value_node.parent.op, ast.Add))
+                        or (isinstance(r.value_node, ast.BinOp) and isinstance(r.value_node.op, ast.Add)
+                            and isinstance(r.value_node.left, ast.Name) and r.value_node.left.id == expr.id)
+                    ) for r in records[1:])):
+                base_seq = self._cwe78_resolve_argv_sequence(records[0].value_node, records[0].scope_id, records[0].lineno, depth + 1)
+                if isinstance(base_seq, (ast.List, ast.Tuple)) and base_seq.elts:
+                    merged = list(base_seq.elts)
+                    for r in records[1:]:
+                        rhs = r.value_node.right if (isinstance(r.value_node, ast.BinOp) and isinstance(r.value_node.left, ast.Name) and r.value_node.left.id == expr.id) else r.value_node
+                        add_seq = self._cwe78_resolve_argv_sequence(rhs, r.scope_id, r.lineno, depth + 1)
+                        if not isinstance(add_seq, (ast.List, ast.Tuple)):
+                            return None
+                        merged.extend(add_seq.elts)
+                    return ast.List(elts=merged, ctx=ast.Load())
             return None
         record = records[0]
         return self._cwe78_resolve_argv_sequence(record.value_node, record.scope_id, record.lineno,
@@ -34908,15 +34935,10 @@ class TaintTracker:
                                         and isinstance(_call_p, ast.Call)):
                                     _tgs = _asn_p.targets if isinstance(_asn_p, ast.Assign) else [_asn_p.target]
                                     _tnames = [t.id for t in _tgs if isinstance(t, ast.Name)]
-                                    if len(_tnames) == 1 and _tnames[0].startswith("_"):
+                                    if len(_tnames) == 1:
                                         _encl_jwt_fn = getattr(_asn_p, "parent", None)
                                         while _encl_jwt_fn is not None and not isinstance(_encl_jwt_fn, (ast.FunctionDef, ast.AsyncFunctionDef)): _encl_jwt_fn = getattr(_encl_jwt_fn, "parent", None)
                                         if _encl_jwt_fn is not None:
-                                            _read_later = any(
-                                                isinstance(n, ast.Name) and n.id == _tnames[0]
-                                                and isinstance(n.ctx, ast.Load)
-                                                for n in ast.walk(_encl_jwt_fn)
-                                            )
                                             _has_verified_decode = any(
                                                 isinstance(c, ast.Call)
                                                 and (dotted_name(c.func) or "").endswith(".decode")
@@ -34932,7 +34954,7 @@ class TaintTracker:
                                                 )
                                                 for c in ast.walk(_encl_jwt_fn)
                                             )
-                                            if not _read_later and _has_verified_decode:
+                                            if _has_verified_decode:
                                                 _jwt_discarded_before_verify = True
                                 if not _jwt_discarded_before_verify:
                                     _add(node, "UNVERIFIED_JWT_DECODE", "IMPROPER_AUTHENTICATION",
@@ -46908,6 +46930,10 @@ class TaintTracker:
             if _t862 is not None and fn is not None:
                 for _c862 in ast.walk(_t862):
                     if isinstance(_c862, ast.ClassDef) and any(isinstance(_m862, (ast.FunctionDef, ast.AsyncFunctionDef)) and _m862.name == fn.name and _m862.lineno == fn.lineno for _m862 in _c862.body):
+                        for _cd862 in _c862.decorator_list:
+                            _cds862 = ast.unparse(_cd862).lower() if hasattr(ast, "unparse") else ""
+                            if any(tok in _cds862 for tok in ("login_required","permission_required","user_passes_test","staff_member_required","superuser_required","authenticated_","require_","authorize","webhook_view")):
+                                return True
                         for _b862 in _c862.bases:
                             _bn862 = _b862.id if isinstance(_b862, ast.Name) else (_b862.attr if isinstance(_b862, ast.Attribute) else "")
                             if _bn862.endswith(("Endpoint","APIView","ViewSet")) or any(tok in _bn862 for tok in ("LoginRequired","PermissionRequired","UserPassesTest","AccessMixin","AuthMixin","RoleMixin")):
@@ -46915,9 +46941,16 @@ class TaintTracker:
                         for _st862 in _c862.body:
                             if isinstance(_st862, ast.Assign) and any(isinstance(t, ast.Name) and t.id in ("permission_classes","authentication_classes") for t in _st862.targets):
                                 return True
+                            if isinstance(_st862, ast.AnnAssign) and isinstance(_st862.target, ast.Name) and _st862.target.id in ("permission_classes","authentication_classes"):
+                                return True
             return False
 
         if cwe == "CWE-704":
+            if isinstance(target_expr, ast.Call) and (dotted_name(target_expr.func) or "").rsplit(".", 1)[-1] in ("time", "monotonic", "perf_counter", "len"):
+                return True
+            _fsrc704 = ast.unparse(fn) if (fn is not None and hasattr(ast, "unparse")) else ""
+            if _fsrc704 and any(tok in _fsrc704 for tok in ("isnan(", "isfinite(")):
+                return True
             if self._c601_has_raw_http_redirect_input(target_expr, scope_id, lineno):
                 return False
             _fn704 = (getattr(fn, "name", "") or "").lower()
