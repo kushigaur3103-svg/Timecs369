@@ -9622,11 +9622,11 @@ class TaintTracker:
                             break
                 if isinstance(kw.value, ast.Attribute):
                     attr_name = kw.value.attr
-                    for (sc, target_attr), recs in self.class_field_assignments.items():
-                        if target_attr == attr_name:
-                            for r in recs:
-                                if isinstance(r.value_node, ast.Constant) and r.value_node.value is False:
-                                    return True
+                    _enclosing_cls295 = scope_id.rsplit(".", 1)[0] if "." in scope_id else ""
+                    if isinstance(kw.value.value, ast.Name) and kw.value.value.id in ("self", "cls") and _enclosing_cls295:
+                        for r in self.class_field_assignments.get((_enclosing_cls295, attr_name), []):
+                            if isinstance(r.value_node, ast.Constant) and r.value_node.value is False:
+                                return True
                     curr_scope = scope_id
                     _walk_seen = set()
                     while curr_scope and curr_scope not in _walk_seen:
@@ -38821,7 +38821,7 @@ class TaintTracker:
                             "UNSAFE_DESERIALIZATION", "CWE-502",
                         )
                 elif "yaml.load" in names or "yaml.load_all" in names:
-                    loader = next((kw.value for kw in node.keywords if kw.arg == "Loader"), None)
+                    loader = next((kw.value for kw in node.keywords if kw.arg == "Loader"), node.args[1] if len(node.args) > 1 else None)
                     loader_name = ""
                     if isinstance(loader, ast.AST):
                         loader_name = self.resolve_canonical_name(loader, scope_id) or dotted_name(loader) or ""
@@ -38830,8 +38830,10 @@ class TaintTracker:
                     # module declares over one of those bases keeps it too, provided nothing in the
                     # file registers a constructor back onto it.
                     loader_leaf = loader_name.rsplit(".", 1)[-1]
+                    _loader_def_mod = loader_name.rsplit(".", 1)[0] if "." in loader_name else ""
                     if (loader_leaf not in CWE502_SAFE_LOADER_BASES
                             and not self._c502_local_safe_loader_class(loader_leaf, mod_name)
+                            and not (_loader_def_mod and self._c502_local_safe_loader_class(loader_leaf, _loader_def_mod))
                             and not owns_document):
                         _add_finding(node, mod_name, scope_id, "DESERIALIZATION", "UNSAFE_DESERIALIZATION", "CWE-502")
                 elif names & deserialization_sinks and not owns_document and not self._is_safe_cwe502_sink(node, "deserialization", scope_id):
@@ -42848,13 +42850,17 @@ class TaintTracker:
                 elif callee_name.startswith("yaml.") and callee_seg in yaml_unsafe_funcs:
                     # Check if SafeLoader/SafeDumper is explicitly passed
                     has_safe_loader = False
-                    for kw in node.keywords:
-                        if kw.arg == "Loader" and isinstance(kw.value, ast.AST):
-                            loader_name = dotted_name(kw.value) or ""
-                            loader_seg = _seg(kw.value).lower()
-                            if loader_name.lower() in safe_yaml_loaders or loader_seg in safe_yaml_loaders:
-                                has_safe_loader = True
-                                break
+                    _yl_node = next((kw.value for kw in node.keywords if kw.arg == "Loader"), node.args[1] if len(node.args) > 1 else None)
+                    if isinstance(_yl_node, ast.AST):
+                        loader_name = self.resolve_canonical_name(_yl_node, scope_id) or dotted_name(_yl_node) or ""
+                        loader_leaf = loader_name.rsplit(".", 1)[-1]
+                        _yl_mod = loader_name.rsplit(".", 1)[0] if "." in loader_name else ""
+                        if (loader_name.lower() in safe_yaml_loaders
+                                or loader_leaf.lower() in safe_yaml_loaders
+                                or loader_leaf in CWE502_SAFE_LOADER_BASES
+                                or self._c502_local_safe_loader_class(loader_leaf, mod_name)
+                                or (_yl_mod and self._c502_local_safe_loader_class(loader_leaf, _yl_mod))):
+                            has_safe_loader = True
                     
                     # yaml.safe_load dispatches to SafeLoader by name (different function)
                     if callee_name == "yaml.safe_load":
@@ -46433,7 +46439,12 @@ class TaintTracker:
                     mod_imports = getattr(self, "imports", {}).get(mod_name, {})
                     target_mod = mod_imports.get("render_template", "") if isinstance(mod_imports, dict) else ""
                     not_flask = bool(target_mod and not target_mod.startswith("flask"))
-                    if not not_flask and not self._cwe79_is_airflow_or_non_web_render_template(node, mod_name, target_mod):
+                    _is_custom_engine_attr = (
+                        isinstance(node.func, ast.Attribute)
+                        and isinstance(node.func.value, ast.Attribute)
+                        and not any("flask" in str(v).lower() for v in (mod_imports.values() if isinstance(mod_imports, dict) else ()))
+                    )
+                    if not not_flask and not _is_custom_engine_attr and not self._cwe79_is_airflow_or_non_web_render_template(node, mod_name, target_mod):
                         t_arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg in {"template_name_or_list", "template"}), None)
                         if t_arg is not None:
                             is_html = False
@@ -46512,8 +46523,8 @@ class TaintTracker:
                             return False
                         tail = rn.rsplit(".", 1)[-1]
                         if tail == "Template":
-                            origin = mod_imports.get("Template", "")
-                            if origin.startswith(("django.", "string.")):
+                            origin = mod_imports.get(rn.split(".", 1)[0], "") or mod_imports.get("Template", "")
+                            if origin and "jinja" not in origin.lower():
                                 return False
                             if has_django_tpl_import and not has_jinja2_import:
                                 return False
@@ -46947,7 +46958,7 @@ class TaintTracker:
                     _ds862 = ast.unparse(_d862).lower() if hasattr(ast, "unparse") else ""
                     if any(tok in _ds862 for tok in ("login_required","permission_required","user_passes_test","staff_member_required","superuser_required","authenticated_","require_","authorize","webhook_view","shared_task",".task","@task","celery")): return True
                 _fsrc862 = ast.unparse(fn) if hasattr(ast, "unparse") else ""
-                if any(tok in _fsrc862 for tok in ("is_authenticated","has_perm","has_permission","check_perm","PermissionDenied","HttpResponseForbidden","AuthenticationFailed","check_object_permissions","check_access","make_token(","check_token(","verify_token(","compare_digest(","verify_signature(")): return True
+                if any(tok in _fsrc862 for tok in ("is_authenticated","has_perm","has_permission","check_perm","PermissionDenied","HttpResponseForbidden","AuthenticationFailed","check_object_permissions","check_access","make_token(","check_token(","verify_token(","compare_digest(","verify_signature(","get_integration_from_jwt(","decode_jwt(","verify_jwt(","validate_token(","authenticate_request(","verify_webhook(")): return True
             _t862 = self.modules.get(mod_name or "") or self.modules.get(self._c89_module_of(mod_name or ""))
             if _t862 is not None and fn is not None:
                 for _c862 in ast.walk(_t862):
@@ -46962,6 +46973,12 @@ class TaintTracker:
                             if isinstance(_st862, ast.Assign) and any(isinstance(t, ast.Name) and t.id in ("permission_classes","authentication_classes") for t in _st862.targets): return True
                             if isinstance(_st862, ast.AnnAssign) and isinstance(_st862.target, ast.Name) and _st862.target.id in ("permission_classes","authentication_classes"): return True
             return False
+
+        if cwe == "CWE-601" and isinstance(node, ast.Call):
+            _lf601 = (dotted_name(node.func) or "").rsplit(".", 1)[-1]
+            if _lf601 in ("HttpResponseRedirect", "redirect") and target_expr is not None:
+                if not self._expr_has_direct_http_request_taint(target_expr, scope_id, lineno, allow_path_attrs=False):
+                    return True
 
         if cwe == "CWE-704":
             _ns704 = ast.unparse(node) if (isinstance(node, ast.AST) and hasattr(ast, "unparse")) else ""
@@ -47146,6 +47163,11 @@ class TaintTracker:
             return True
 
         if cwe == "CWE-78":
+            if (not self._module_has_web_framework_import(mod_name)
+                    and any(tok in fp_low for tok in ("/tools/", "/scripts/", "/script/", "/devel-common/", "/performance_dags/"))
+                    and not self._expr_has_proven_external_taint(target_expr, scope_id, lineno, sink=sink)
+                    and not (isinstance(node, ast.Call) and self._c78_expr_has_request_taint(node))):
+                return True
             if isinstance(node, ast.Call):
                 if (self._c78_is_build_or_install_script(mod_name, node, scope_id, lineno)
                         or self._c78_is_static_sys_executable_pip_call(node, scope_id, lineno)
