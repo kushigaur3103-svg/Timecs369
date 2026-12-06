@@ -75,3 +75,8 @@ Save policy options in the repository root `.tcs.yaml` under a `policy:` block (
 - Quality Gate: timecs scan . --fail-on high or timecs scan . --fail-on critical:0,high:5 (also in .tcs.yaml policy.fail_on)
 - SCA & Wheels: Grouped SCA UPGRADE PLAN in output; binary wheels support Python 3.11-3.15
 - Built-in Offline Guide: run timecs guide (or timecs guide --section baseline) anytime in your terminal.
+
+## CLI Version, Exposure Triage & SARIF CodeFlows (v4.2.2+)
+- `timecs --version` / `timecs -V`: Print the installed `timecs` package version and exit `0`.
+- **Route-Exposure Triage (`exposure`)**: JSON and SARIF outputs classify findings as `EXPOSED_PUBLIC_ROUTE`, `AUTH_PROTECTED_ROUTE`, or `INTERNAL_NON_WEB`.
+- **SARIF 2.1.0 `codeFlows`**: `timecs scan <path> --sarif out.sarif` emits source-to-sink `codeFlows` traces alongside exact sink `locations`.
