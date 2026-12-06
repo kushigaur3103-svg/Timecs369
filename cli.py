@@ -46,7 +46,7 @@ from suppression_resolver import (
 import tcs_config
 from tcs_config import load_config
 from remediation.patch_engine import RemediationEngine, validate_autofix_splice
-from sarif_adapter import bound_sarif_document
+from sarif_adapter import _build_code_flows, bound_sarif_document
 from sarif_exporter import atomic_write_text
 
 try:
@@ -997,7 +997,7 @@ def _merge_exact_site(group):
         key=lambda m: (
             SEVERITY_RANK.get(m.get("severity", "LOW"), 0),
             CONFIDENCE_ORDER.get(m.get("confidence", "MEDIUM"), 0),
-            1 if m.get("flow_trace") else 0,
+            1 if (m.get("proof_graph") or m.get("flow_trace")) else 0,
         ),
     )
     merged = dict(best)
@@ -1005,8 +1005,14 @@ def _merge_exact_site(group):
     merged["severity"] = max((m.get("severity", "LOW") for m in group), key=lambda v: SEVERITY_RANK.get(v, 0))
     merged["confidence"] = max((m.get("confidence", "MEDIUM") for m in group), key=lambda v: CONFIDENCE_ORDER.get(v, 0))
     for member in group:
+        if not merged.get("proof_graph") and member.get("proof_graph"):
+            merged["proof_graph"] = member["proof_graph"]
         if not merged.get("flow_trace") and member.get("flow_trace"):
             merged["flow_trace"] = member["flow_trace"]
+        if not merged.get("source_line") and member.get("source_line"):
+            for k in ("source_file", "source_line", "source_symbol", "sink_symbol"):
+                if k in member:
+                    merged[k] = member[k]
         if not merged.get("xml_input") and member.get("xml_input"):
             merged["xml_input"] = member["xml_input"]
         if member.get("exposure"):
@@ -1045,8 +1051,14 @@ def consolidate_findings(findings):
             item = _consolidate_family(family, buckets[key])
             item["file"] = norm_file
             for member in buckets[key]:
+                if not item.get("proof_graph") and member.get("proof_graph"):
+                    item["proof_graph"] = member["proof_graph"]
                 if not item.get("flow_trace") and member.get("flow_trace"):
                     item["flow_trace"] = member["flow_trace"]
+                if not item.get("source_line") and member.get("source_line"):
+                    for k in ("source_file", "source_line", "source_symbol", "sink_symbol"):
+                        if k in member:
+                            item[k] = member[k]
                 if not item.get("xml_input") and member.get("xml_input"):
                     item["xml_input"] = member["xml_input"]
                 if member.get("exposure"):
@@ -1059,8 +1071,47 @@ def consolidate_findings(findings):
     return sorted(consolidated, key=lambda item: (item["file"], item["line"], item["cwe"]))
 
 
+_GENERIC_SOURCE_SYMBOLS = {
+    "User Input", "USER_INPUT", "Untrusted Input Origin", "STATIC_PATTERN",
+}
+_STRUCTURAL_RULE_TRANSFORM_RE = re.compile(
+    r"^(?:cwe-\d+(?:_[a-z0-9]+)*|.*_phase\d+)_(?:structural_)?violation$"
+)
+_KNOWN_DATAFLOW_SOURCE_RE = re.compile(
+    r"SQL|OS_COMMAND|COMMAND_INJECTION|CODE_INJECTION|INJECTION|"
+    r"SSRF|SERVER_SIDE_REQUEST|DYNAMIC_URL|URL_FETCH|PATH_TRAVERSAL|"
+    r"SEND_FILE|DESERIALIZ|PICKLE|YAML_LOAD|XML_ENTITY|TEMPLATE|XSS"
+)
+
+
+def _nearest_source_for_finding(sources_by_id, edge, sink_location):
+    """Resolve concrete source node for an edge without a proof_graph when it represents dataflow."""
+    source_node = sources_by_id.get(edge.source_id)
+    if (
+        source_node is not None
+        and getattr(source_node, "location", None) is not None
+        and getattr(source_node, "symbol", "") not in _GENERIC_SOURCE_SYMBOLS
+    ):
+        return source_node
+    transform = str(getattr(edge, "transform", "") or "")
+    if _STRUCTURAL_RULE_TRANSFORM_RE.match(transform.lower()):
+        return None
+    source_id = str(getattr(edge, "source_id", "") or "")
+    if not (source_id.startswith("SRC-") or _KNOWN_DATAFLOW_SOURCE_RE.search(f"{source_id} {transform}")):
+        return None
+    candidates = [
+        src for src in sources_by_id.values()
+        if getattr(src, "location", None) is not None
+        and src.location.file == sink_location.file
+        and getattr(src, "symbol", "") not in _GENERIC_SOURCE_SYMBOLS
+        and src.location.line_start <= sink_location.line_start
+    ]
+    return max(candidates, key=lambda src: src.location.line_start) if candidates else None
+
+
 def _findings_for(tracker, edges):
     sinks = {sink.id: sink for sink in tracker.sinks}
+    sources = {src.id: src for src in tracker.sources}
     by_identity = {}
     for edge in edges:
         sink = sinks.get(edge.target_id)
@@ -1097,6 +1148,15 @@ def _findings_for(tracker, edges):
                 f"{cwe}: {sink.metadata.get('operation') or sanitize_symbol_display(sink.symbol)}",
             "exposure": sink.metadata.get("exposure", "INTERNAL_NON_WEB"),
         }
+        if edge.proof_graph is not None and getattr(edge.proof_graph, "nodes", None):
+            finding["proof_graph"] = edge.proof_graph.to_dict()
+        else:
+            source_node = _nearest_source_for_finding(sources, edge, location)
+            if source_node is not None:
+                finding["source_file"] = source_node.location.file.replace("\\", "/")
+                finding["source_line"] = source_node.location.line_start
+                finding["source_symbol"] = source_node.symbol
+                finding["sink_symbol"] = sink.symbol
         # Triage-only shape label (CWE-611 today). It rides beside the message, never inside it,
         # so the canonical keys the baselines compare cannot move because of it.
         xml_input = sink.metadata.get("xml_input")
@@ -1106,10 +1166,18 @@ def _findings_for(tracker, edges):
         existing = by_identity.get(identity)
         if existing is None:
             by_identity[identity] = finding
-        elif CONFIDENCE_ORDER[confidence] > CONFIDENCE_ORDER[existing["confidence"]]:
-            # One site can be reached by several edges; the loudest label wins so a
-            # confidence filter can never hide a confirmed flow behind a weaker edge.
-            existing["confidence"] = confidence
+        else:
+            if CONFIDENCE_ORDER[confidence] > CONFIDENCE_ORDER[existing["confidence"]]:
+                # One site can be reached by several edges; the loudest label wins so a
+                # confidence filter can never hide a confirmed flow behind a weaker edge.
+                existing["confidence"] = confidence
+            if finding.get("proof_graph") and not existing.get("proof_graph"):
+                existing["proof_graph"] = finding["proof_graph"]
+            if finding.get("source_line") and not existing.get("source_line"):
+                existing["source_file"] = finding["source_file"]
+                existing["source_line"] = finding["source_line"]
+                existing["source_symbol"] = finding["source_symbol"]
+                existing["sink_symbol"] = finding["sink_symbol"]
     return sorted(by_identity.values(),
                   key=lambda item: (item["file"], item["line"], item["cwe"]))
 
@@ -1737,24 +1805,14 @@ def _sarif_uri(path, cwd):
 
 
 def _sarif_code_flows(flow_trace, cwd):
-    """Wrap a cross-file trace in SARIF codeFlows/threadFlows for GHAS and VS Code viewers."""
-    locations = []
-    for step, hop in enumerate(flow_trace, 1):
-        locations.append({
-            "location": {
-                "message": {"text": f"{hop['role']} : {hop['label']}"},
-                "physicalLocation": {
-                    "artifactLocation": {"uri": _sarif_uri(hop["file"], cwd)},
-                    "region": {"startLine": max(1, hop["line"]), "startColumn": 1},
-                },
-            },
-            "executionOrder": step,
-            "importance": "essential",
-        })
-    return [{
-        "message": {"text": "Cross-file taint execution path"},
-        "threadFlows": [{"locations": locations}],
-    }]
+    """Wrap a trace in SARIF codeFlows/threadFlows via sarif_adapter._build_code_flows."""
+    return _build_code_flows(
+        {"flow_trace": flow_trace, "category": "cross_file"},
+        "CWE-0",
+        "",
+        1,
+        uri_normalizer=lambda p: _sarif_uri(p, cwd),
+    )
 
 
 def _sarif_document(findings, cwd, execution_successful=True):
@@ -1786,6 +1844,8 @@ def _sarif_document(findings, cwd, execution_successful=True):
     level_by_severity = {"CRITICAL": "error", "HIGH": "error", "MEDIUM": "warning", "LOW": "note", "UNKNOWN": "note"}
     results = []
     for finding in findings:
+        file_uri = _sarif_uri(finding["file"], cwd)
+        line_num = max(1, finding["line"])
         result = {
             "ruleId": finding["cwe"],
             "ruleIndex": rule_indexes[finding["cwe"]],
@@ -1793,8 +1853,8 @@ def _sarif_document(findings, cwd, execution_successful=True):
             "message": {"text": finding["message"]},
             "locations": [{
                 "physicalLocation": {
-                    "artifactLocation": {"uri": _sarif_uri(finding["file"], cwd)},
-                    "region": {"startLine": max(1, finding["line"]), "startColumn": 1},
+                    "artifactLocation": {"uri": file_uri},
+                    "region": {"startLine": line_num, "startColumn": 1},
                 }
             }],
         }
@@ -1815,9 +1875,15 @@ def _sarif_document(findings, cwd, execution_successful=True):
             properties["exposure"] = exposure
         if properties:
             result["properties"] = properties
-        flow_trace = finding.get("flow_trace")
-        if flow_trace:
-            result["codeFlows"] = _sarif_code_flows(flow_trace, cwd)
+        code_flows = _build_code_flows(
+            finding,
+            finding["cwe"],
+            file_uri,
+            line_num,
+            uri_normalizer=lambda p: _sarif_uri(p, cwd),
+        )
+        if code_flows:
+            result["codeFlows"] = code_flows
         results.append(result)
 
     return {
@@ -3031,8 +3097,39 @@ def _compare(args):
     return 0
 
 
+def _resolve_cli_version() -> str:
+    """Resolve CLI version from package metadata, falling back to pyproject.toml or '4.2.2'."""
+    try:
+        import importlib.metadata
+        ver = importlib.metadata.version("timecs")
+        if ver:
+            return str(ver)
+    except Exception:
+        pass
+    try:
+        try:
+            import tomllib
+        except ModuleNotFoundError:
+            import tomli as tomllib
+        pyproject = Path(__file__).resolve().parent / "pyproject.toml"
+        if pyproject.is_file():
+            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+            ver = data.get("project", {}).get("version")
+            if ver:
+                return str(ver)
+    except Exception:
+        pass
+    return "4.2.2"
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="cli.py", description="Standalone TimeCodeSecurity scanner")
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"timecs {_resolve_cli_version()}",
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     scan_parser = commands.add_parser("scan", help="Scan a Python file or directory", epilog="Persistent policy: save defaults under a policy: block in root .tcs.yaml (CLI flags always override).")
     scan_parser.add_argument("path", type=Path, help="Python file or directory to scan")

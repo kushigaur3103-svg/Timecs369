@@ -3221,6 +3221,73 @@ class TestV422Step4ApiAndWheelReadiness(unittest.TestCase):
             p = ROOT / extra
             compile(p.read_text(encoding="utf-8"), str(p), "exec")
 
+    def test_cli_version_flag_and_sarif_codeflows_with_exposure(self):
+        import contextlib
+        import io
+        import subprocess
+        import cli
+
+        expected_ver = cli._resolve_cli_version()
+        self.assertTrue(expected_ver)
+
+        # 1. Verify top-level -V / --version via cli.main (timecs entry point) and subprocess
+        for flag in ("-V", "--version"):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                with self.assertRaises(SystemExit) as cm:
+                    cli.main([flag])
+            self.assertEqual(cm.exception.code, 0)
+            self.assertIn(expected_ver, buf.getvalue())
+
+            proc = subprocess.run(
+                [sys.executable, "cli.py", flag],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn(expected_ver, proc.stdout + proc.stderr)
+
+        # 2. Verify cli.py scan --sarif emits valid codeFlows + properties.exposure while keeping exact sink locations
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            app_py = tmp / "routes_app.py"
+            sarif_out = tmp / "out.sarif"
+            app_py.write_text(
+                "import sqlite3\n"
+                "from flask import Flask, request\n"
+                "app = Flask(__name__)\n"
+                "@app.get('/public')\n"
+                "def public_ep():\n"
+                "    uid = request.args.get('uid')\n"
+                "    q = f'SELECT * FROM users WHERE id = {uid}'\n"
+                "    return sqlite3.connect(':memory:').cursor().execute(q)\n",
+                encoding="utf-8",
+            )
+            scan_proc = subprocess.run(
+                [sys.executable, "cli.py", "scan", str(app_py), "--format", "json", "--sarif", str(sarif_out)],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(scan_proc.returncode, 1, scan_proc.stderr)
+            self.assertTrue(sarif_out.is_file())
+            doc = json.loads(sarif_out.read_text(encoding="utf-8"))
+            self.assertEqual(doc["version"], "2.1.0")
+            results = doc["runs"][0]["results"]
+            self.assertEqual(len(results), 1)
+            res = results[0]
+            self.assertEqual(res["ruleId"], "CWE-89")
+            self.assertEqual(res["locations"][0]["physicalLocation"]["region"]["startLine"], 8)
+            self.assertEqual(res["properties"]["exposure"], "EXPOSED_PUBLIC_ROUTE")
+            code_flows = res.get("codeFlows", [])
+            self.assertTrue(code_flows, "Expected SARIF codeFlows from cli.py --sarif")
+            thread_locs = code_flows[0]["threadFlows"][0]["locations"]
+            self.assertGreaterEqual(len(thread_locs), 2)
+            self.assertEqual(thread_locs[-1]["location"]["physicalLocation"]["region"]["startLine"], 8)
+
 
 if __name__ == "__main__":
     unittest.main()

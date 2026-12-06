@@ -6,7 +6,7 @@ compatible with GitHub Advanced Security / Code Scanning.
 
 import json
 import re
-from typing import Dict, Any, List, Optional, Set, FrozenSet, Union
+from typing import Dict, Any, List, Optional, Set, FrozenSet, Union, Callable
 from rule_engine import GLOBAL_RULE_REGISTRY, get_rule
 
 SARIF_SCHEMA_URI = "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json"
@@ -225,6 +225,158 @@ def _parse_step_location(step_text: str, default_file: str, default_line: int) -
     return default_file, default_line
 
 
+def _build_code_flows(
+    finding: Dict[str, Any],
+    cwe: str,
+    file_uri: str,
+    line_num: int,
+    uri_normalizer: Optional[Callable[[str], str]] = None,
+) -> List[Dict[str, Any]]:
+    """Build SARIF 2.1.0 codeFlows from proof_graph, flow_trace, or source/sink metadata."""
+    norm_uri = uri_normalizer or (lambda p: str(p).replace("\\", "/"))
+    proof_graph = finding.get("proof_graph")
+    flow_steps = finding.get("flow_trace", [])
+    pg_nodes = []
+    if proof_graph is not None:
+        pg_nodes = (
+            proof_graph.nodes
+            if hasattr(proof_graph, "nodes")
+            else (proof_graph.get("nodes", []) if isinstance(proof_graph, dict) else [])
+        )
+
+    thread_flow_locations: List[Dict[str, Any]] = []
+
+    if pg_nodes:
+        for step_idx, node in enumerate(pg_nodes):
+            is_obj = hasattr(node, "node_type")
+            node_type = (
+                node.node_type.value
+                if (is_obj and hasattr(node.node_type, "value"))
+                else (node.node_type if is_obj else node.get("node_type", "FLOW"))
+            )
+            raw_step_file = node.file_path if is_obj else node.get("file_path")
+            step_file = norm_uri(raw_step_file) if raw_step_file else file_uri
+
+            raw_start = getattr(node, "start_line", None) if is_obj else node.get("start_line")
+            try:
+                start_line = max(1, int(raw_start) if raw_start is not None else line_num)
+            except (ValueError, TypeError):
+                start_line = line_num
+
+            raw_end = getattr(node, "end_line", None) if is_obj else node.get("end_line")
+            try:
+                end_line = max(start_line, int(raw_end) if raw_end is not None else start_line)
+            except (ValueError, TypeError):
+                end_line = start_line
+
+            symbol = (getattr(node, "symbol", None) if is_obj else node.get("symbol")) or ""
+            snippet_text = (getattr(node, "expression_snippet", None) if is_obj else node.get("expression_snippet")) or ""
+            scope_id = (getattr(node, "scope_id", None) if is_obj else node.get("scope_id")) or ""
+            is_essential = (step_idx == 0 or step_idx == len(pg_nodes) - 1)
+
+            msg_text = f"[{step_idx}. {node_type}] {symbol}" + (f" in {scope_id}" if scope_id else "")
+            loc_entry: Dict[str, Any] = {
+                "location": {
+                    "message": {"text": msg_text},
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": step_file, "uriBaseId": "%SRCROOT%"},
+                        "region": {"startLine": start_line, "endLine": end_line, "startColumn": 1},
+                    },
+                },
+                "importance": "essential" if is_essential else "important",
+                "executionOrder": step_idx + 1,
+            }
+            if snippet_text:
+                loc_entry["location"]["physicalLocation"]["region"]["snippet"] = {"text": snippet_text}
+            thread_flow_locations.append(loc_entry)
+    elif isinstance(flow_steps, list) and flow_steps:
+        for step_idx, step in enumerate(flow_steps):
+            if isinstance(step, dict):
+                role = step.get("role") or step.get("node_type") or "FLOW"
+                label = step.get("label") or step.get("symbol") or step.get("message") or ""
+                step_msg = f"{role} : {label}" if label else str(role)
+                raw_step_file = step.get("file") or step.get("file_path")
+                step_file = norm_uri(raw_step_file) if raw_step_file else file_uri
+                raw_line = step.get("line") if step.get("line") is not None else step.get("start_line")
+                try:
+                    step_line = max(1, int(raw_line) if raw_line is not None else line_num)
+                except (ValueError, TypeError):
+                    step_line = line_num
+                is_essential = (
+                    step_idx == 0
+                    or step_idx == len(flow_steps) - 1
+                    or str(role).upper() in ("SOURCE", "SINK")
+                )
+            else:
+                step_msg = str(step)
+                parsed_file, parsed_line = _parse_step_location(step_msg, file_uri, line_num)
+                step_file = file_uri if parsed_file == file_uri else norm_uri(parsed_file)
+                try:
+                    step_line = max(1, int(parsed_line) if parsed_line is not None else 1)
+                except (ValueError, TypeError):
+                    step_line = 1
+                is_essential = (step_idx == 0 or step_idx == len(flow_steps) - 1)
+
+            thread_flow_locations.append({
+                "location": {
+                    "message": {"text": step_msg},
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": step_file, "uriBaseId": "%SRCROOT%"},
+                        "region": {"startLine": step_line, "startColumn": 1},
+                    },
+                },
+                "importance": "essential" if is_essential else "important",
+                "executionOrder": step_idx + 1,
+            })
+    else:
+        source_line = finding.get("source_line")
+        source_symbol = finding.get("source_symbol")
+        if source_line is not None and source_symbol not in (None, "", "STATIC_PATTERN"):
+            try:
+                src_line = max(1, int(source_line))
+            except (ValueError, TypeError):
+                src_line = line_num
+            raw_src_file = finding.get("source_file")
+            src_file = norm_uri(raw_src_file) if raw_src_file else file_uri
+            sink_sym = finding.get("sink_symbol") or "sink"
+            thread_flow_locations = [
+                {
+                    "location": {
+                        "message": {"text": f"Source: {source_symbol}"},
+                        "physicalLocation": {
+                            "artifactLocation": {"uri": src_file, "uriBaseId": "%SRCROOT%"},
+                            "region": {"startLine": src_line, "startColumn": 1},
+                        },
+                    },
+                    "importance": "essential",
+                    "executionOrder": 1,
+                },
+                {
+                    "location": {
+                        "message": {"text": f"Sink: {sink_sym}"},
+                        "physicalLocation": {
+                            "artifactLocation": {"uri": file_uri, "uriBaseId": "%SRCROOT%"},
+                            "region": {"startLine": line_num, "startColumn": 1},
+                        },
+                    },
+                    "importance": "essential",
+                    "executionOrder": 2,
+                },
+            ]
+
+    if not thread_flow_locations:
+        return []
+    default_msg = (
+        "Cross-file taint execution path"
+        if finding.get("category") == "cross_file"
+        else f"Data-flow trace from source to sink for {cwe}"
+    )
+    return [{
+        "message": {"text": finding.get("flow_trace_summary") or default_msg},
+        "threadFlows": [{"locations": thread_flow_locations}],
+    }]
+
+
 def to_sarif(
     tcs_scan_result: Dict[str, Any],
     enabled_rule_ids: Optional[Union[Set[str], FrozenSet[str], List[str]]] = None
@@ -334,102 +486,8 @@ def to_sarif(
                 "text": code_snippet
             }
 
-        # Build threadFlowLocations from proof_graph (preferred) or flow_trace (fallback)
-        thread_flow_locations: List[Dict[str, Any]] = []
-
-        if pg_nodes:
-            for step_idx, node in enumerate(pg_nodes):
-                is_obj = hasattr(node, "node_type")
-                node_type = node.node_type.value if (is_obj and hasattr(node.node_type, "value")) else (node.node_type if is_obj else node.get("node_type", "FLOW"))
-                raw_step_file = node.file_path if is_obj else node.get("file_path", file_uri)
-                step_file = str(raw_step_file or file_uri).replace("\\", "/")
-
-                raw_start = getattr(node, "start_line", None) if is_obj else node.get("start_line")
-                try:
-                    start_line = max(1, int(raw_start) if raw_start is not None else line_num)
-                except (ValueError, TypeError):
-                    start_line = line_num
-
-                raw_end = getattr(node, "end_line", None) if is_obj else node.get("end_line")
-                try:
-                    end_line = max(start_line, int(raw_end) if raw_end is not None else start_line)
-                except (ValueError, TypeError):
-                    end_line = start_line
-
-                symbol = (getattr(node, "symbol", None) if is_obj else node.get("symbol")) or ""
-                snippet_text = (getattr(node, "expression_snippet", None) if is_obj else node.get("expression_snippet")) or ""
-                scope_id = (getattr(node, "scope_id", None) if is_obj else node.get("scope_id")) or ""
-                is_essential = (step_idx == 0 or step_idx == len(pg_nodes) - 1)
-
-                msg_text = f"[{step_idx}. {node_type}] {symbol}" + (f" in {scope_id}" if scope_id else "")
-                loc_entry: Dict[str, Any] = {
-                    "location": {
-                        "message": {
-                            "text": msg_text
-                        },
-                        "physicalLocation": {
-                            "artifactLocation": {
-                                "uri": step_file,
-                                "uriBaseId": "%SRCROOT%"
-                            },
-                            "region": {
-                                "startLine": start_line,
-                                "endLine": end_line,
-                                "startColumn": 1
-                            }
-                        }
-                    },
-                    "importance": "essential" if is_essential else "important",
-                    "executionOrder": step_idx + 1
-                }
-                if snippet_text:
-                    loc_entry["location"]["physicalLocation"]["region"]["snippet"] = {
-                        "text": snippet_text
-                    }
-                thread_flow_locations.append(loc_entry)
-        elif isinstance(flow_steps, list) and flow_steps:
-            for step_idx, step in enumerate(flow_steps):
-                step_str = str(step)
-                step_file, step_line = _parse_step_location(step_str, file_uri, line_num)
-                step_file = str(step_file).replace("\\", "/")
-                try:
-                    step_line = max(1, int(step_line) if step_line is not None else 1)
-                except (ValueError, TypeError):
-                    step_line = 1
-                is_essential = (step_idx == 0 or step_idx == len(flow_steps) - 1)
-
-                thread_flow_locations.append({
-                    "location": {
-                        "message": {
-                            "text": step_str
-                        },
-                        "physicalLocation": {
-                            "artifactLocation": {
-                                "uri": step_file,
-                                "uriBaseId": "%SRCROOT%"
-                            },
-                            "region": {
-                                "startLine": step_line,
-                                "startColumn": 1
-                            }
-                        }
-                    },
-                    "importance": "essential" if is_essential else "important",
-                    "executionOrder": step_idx + 1
-                })
-
-        code_flows: List[Dict[str, Any]] = []
-        if thread_flow_locations:
-            code_flows.append({
-                "message": {
-                    "text": f.get("flow_trace_summary") or f"Data-flow trace from source to sink for {cwe}"
-                },
-                "threadFlows": [
-                    {
-                        "locations": thread_flow_locations
-                    }
-                ]
-            })
+        # Build codeFlows from proof_graph (preferred), flow_trace, or source/sink metadata
+        code_flows = _build_code_flows(f, cwe, file_uri, line_num)
 
         result_obj: Dict[str, Any] = {
             "ruleId": cwe,
