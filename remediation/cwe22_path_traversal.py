@@ -302,7 +302,7 @@ class Cwe22PathTraversalTransformer(BaseRemediationTransformer):
                 patched_lines.insert(insert_idx, import_stmt)
 
             patched_source = "".join(patched_lines)
-            patched_snippet = "".join(guard_lines).strip()
+            patched_snippet = "".join(guard_lines).rstrip("\r\n")
             return (PatchStatus.SUCCESS, patched_source, patched_snippet, ())
 
         else:
@@ -344,5 +344,5 @@ class Cwe22PathTraversalTransformer(BaseRemediationTransformer):
                 patched_lines.insert(insert_idx, import_stmt)
 
             patched_source = "".join(patched_lines)
-            patched_snippet = "".join(guard_lines).strip()
+            patched_snippet = "".join(guard_lines + [replaced_sink]).rstrip("\r\n")
             return (PatchStatus.SUCCESS, patched_source, patched_snippet, ())

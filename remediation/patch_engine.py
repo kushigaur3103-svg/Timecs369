@@ -13,6 +13,7 @@ Orchestrates:
 from typing import Any, Dict, List, Optional, Tuple
 import ast
 import difflib
+import textwrap
 
 from remediation.contracts import (
     PatchStatus,
@@ -21,6 +22,58 @@ from remediation.contracts import (
 )
 from remediation.dispatcher import RuleDispatcher
 from remediation.verification import RemediationVerifier
+
+
+def validate_autofix_splice(
+    source_code: str,
+    start_line: int,
+    end_line: int,
+    replacement_text: str,
+) -> Optional[str]:
+    """Validate an autofix patch by applying it in memory and running `ast.parse()`.
+
+    Replaces lines `[start_line..end_line]` (1-based inclusive) in `source_code` with
+    `replacement_text` (aligning leading indentation when the transformer emitted an
+    unindented snippet for an indented statement) and checks both the dedented snippet
+    and the resulting full source via `ast.parse()`.
+
+    Returns the validated replacement text, or `None` if empty or if `ast.parse()` fails.
+    """
+    if not isinstance(source_code, str) or not isinstance(replacement_text, str):
+        return None
+    if not replacement_text.strip():
+        return None
+
+    source_lines = source_code.splitlines(keepends=True)
+    if not source_lines or start_line < 1 or end_line < start_line or end_line > len(source_lines):
+        return None
+
+    orig_first = source_lines[start_line - 1]
+    indent = orig_first[: len(orig_first) - len(orig_first.lstrip(" \t"))]
+    line_ending = "\r\n" if orig_first.endswith("\r\n") else "\n"
+
+    candidate = replacement_text.rstrip("\r\n")
+    if indent and candidate and not candidate[0].isspace():
+        candidate = "\n".join(
+            f"{indent}{ln}" if ln.strip() else ln
+            for ln in candidate.split("\n")
+        )
+
+    try:
+        ast.parse(textwrap.dedent(candidate))
+    except (SyntaxError, ValueError, IndentationError):
+        return None
+
+    trailing = line_ending if (orig_first.endswith(("\n", "\r\n")) or end_line < len(source_lines)) else ""
+    spliced_lines = list(source_lines)
+    spliced_lines[start_line - 1 : end_line] = [candidate + trailing]
+    spliced_source = "".join(spliced_lines)
+    try:
+        ast.parse(spliced_source)
+    except (SyntaxError, ValueError, IndentationError):
+        return None
+
+    return candidate
 
 
 class RemediationEngine:
@@ -81,6 +134,8 @@ class RemediationEngine:
             default_rule = RemediationRule.EVAL_LITERAL_REPLACE
         elif cwe == "CWE-1188":
             default_rule = RemediationRule.NETWORK_BINDING_LOCALHOST
+        elif cwe == "CWE-79":
+            default_rule = RemediationRule.XSS_HTML_ESCAPE
 
         # 1. Syntax check on original input source
         try:
@@ -138,7 +193,9 @@ class RemediationEngine:
         try:
             patched_tree = ast.parse(patched_source, filename=original_file)
             compile(patched_tree, original_file, "exec")
-        except (SyntaxError, ValueError) as se:
+            if patched_snippet and patched_snippet.strip():
+                ast.parse(textwrap.dedent(patched_snippet), filename=original_file)
+        except (SyntaxError, ValueError, IndentationError) as se:
             return RemediationRecord(
                 finding_id=finding_id,
                 cwe=cwe,

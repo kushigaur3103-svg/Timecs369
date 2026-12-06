@@ -72,8 +72,8 @@ class Cwe295SslVerificationTransformer(BaseRemediationTransformer):
                 is_requests_call = False
                 
                 if isinstance(func, ast.Attribute):
-                    if isinstance(func.value, ast.Name) and func.value.id == "requests":
-                        if func.attr in ("get", "post", "put", "delete", "patch", "head", "options"):
+                    if isinstance(func.value, ast.Name) and func.value.id in ("requests", "httpx", "session"):
+                        if func.attr in ("get", "post", "put", "delete", "patch", "head", "options", "request"):
                             is_requests_call = True
                 
                 if is_requests_call:

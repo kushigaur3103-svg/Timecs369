@@ -2608,5 +2608,173 @@ class TestV422SurgicalUpgrades(unittest.TestCase):
         self.assertEqual(fp_with, fp_without)
 
 
+class TestV422Step2ComplianceAndAutofix(unittest.TestCase):
+    """v4.2.2 Step 2: ComplianceAuditor hardening and AST-validated --with-autofix patches."""
+
+    def tearDown(self):
+        import gc
+        gc.collect()
+
+    def test_compliance_engine_zero_findings_unknown_cwe_exposure_and_determinism(self):
+        import json
+        from compliance_engine.auditor import ComplianceAuditor
+
+        auditor = ComplianceAuditor(starting_score=100)
+
+        # 0 findings -> 100.0 score, AUDIT READY, zero ZeroDivisionError
+        empty_report = auditor.analyze_scan_results([])
+        self.assertEqual(empty_report["company_compliance_score"], 100.0)
+        self.assertIsInstance(empty_report["company_compliance_score"], float)
+        self.assertEqual(empty_report["audit_readiness_status"], "AUDIT READY")
+        self.assertEqual(empty_report["total_vulnerabilities_processed"], 0)
+        self.assertEqual(empty_report["executive_summary"]["internet_exposed_count"], 0)
+
+        # Unknown CWEs, missing optional keys, malformed elements, and 0 starting_score never crash
+        zero_start = ComplianceAuditor(starting_score=0).analyze_scan_results(None)
+        self.assertEqual(zero_start["company_compliance_score"], 0.0)
+        unknown_report = auditor.analyze_scan_results([
+            {"cwe": "CWE-99999", "description": "Unmapped edge finding"},
+            "not-a-dict",
+        ])
+        self.assertEqual(unknown_report["total_vulnerabilities_processed"], 1)
+        self.assertEqual(unknown_report["compliance_violations"][0]["exposure"], "INTERNAL_NON_WEB")
+        self.assertEqual(unknown_report["compliance_violations"][0]["confidence"], "UNKNOWN")
+
+        # Exposure prioritization & deterministic byte-identical output regardless of input ordering
+        f_exposed = {
+            "cwe": "CWE-89",
+            "file": "api/routes.py",
+            "line": 12,
+            "message": "Public route SQLi",
+            "exposure": "EXPOSED_PUBLIC_ROUTE",
+            "confidence": "HIGH",
+        }
+        f_internal = {
+            "cwe": "CWE-89",
+            "file": "jobs/cleanup.py",
+            "line": 44,
+            "message": "Internal SQLi",
+            "exposure": "INTERNAL_NON_WEB",
+        }
+        r1 = auditor.analyze_scan_results([f_internal, f_exposed])
+        r2 = auditor.analyze_scan_results([f_exposed, f_internal])
+        self.assertEqual(json.dumps(r1), json.dumps(r2))
+        self.assertEqual(r1["executive_summary"]["internet_exposed_count"], 1)
+        self.assertEqual(r1["compliance_violations"][0]["exposure"], "EXPOSED_PUBLIC_ROUTE")
+        self.assertGreater(
+            r1["compliance_violations"][0]["score_penalty"],
+            r1["compliance_violations"][1]["score_penalty"],
+        )
+
+    def test_autofix_ast_validation_across_core_cwes_and_multiline_suppression(self):
+        import ast
+        import textwrap
+        import cli
+        from remediation.patch_engine import RemediationEngine, validate_autofix_splice
+
+        cases = [
+            (
+                "CWE-89",
+                4,
+                "import sqlite3\n"
+                "def get_u(uid):\n"
+                "    cur = sqlite3.connect(':memory:').cursor()\n"
+                "    return cur.execute(f'SELECT * FROM users WHERE id = {uid}')\n",
+                "?",
+            ),
+            (
+                "CWE-78",
+                3,
+                "import subprocess\n"
+                "def ping(host):\n"
+                "    return subprocess.run(f'ping -c 1 {host}', shell=True)\n",
+                "shell=False",
+            ),
+            (
+                "CWE-22",
+                3,
+                "def read_f(name):\n"
+                "    base_dir = '/var/data'\n"
+                "    return open(base_dir + '/' + name).read()\n",
+                "is_relative_to",
+            ),
+            (
+                "CWE-502",
+                3,
+                "import yaml\n"
+                "def load_cfg(raw):\n"
+                "    return yaml.load(raw, Loader=yaml.Loader)\n",
+                "yaml.safe_load",
+            ),
+            (
+                "CWE-295",
+                3,
+                "import requests\n"
+                "def fetch(url):\n"
+                "    return requests.get(url, verify=False)\n",
+                "verify=True",
+            ),
+            (
+                "CWE-327",
+                3,
+                "import hashlib\n"
+                "def digest(data):\n"
+                "    return hashlib.md5(data).hexdigest()\n",
+                "hashlib.sha256",
+            ),
+            (
+                "CWE-79",
+                6,
+                "from flask import Flask, request\n"
+                "app = Flask(__name__)\n"
+                "@app.get('/hello')\n"
+                "def hello():\n"
+                "    name = request.args.get('name', '')\n"
+                "    return f'<div>{name}</div>'\n",
+                "html.escape",
+            ),
+        ]
+
+        engine = RemediationEngine()
+        for cwe, line_no, code, expected_token in cases:
+            autofix = cli._generate_autofix(
+                {"file": "sample.py", "line": line_no, "cwe": cwe},
+                code,
+                "sample.py",
+                engine=engine,
+            )
+            self.assertIsNotNone(autofix, f"Expected autofix for {cwe}")
+            self.assertEqual(autofix["type"], "ast_patch")
+            self.assertTrue(autofix["verification_passed"])
+            self.assertIn(expected_token, autofix["replacement_text"])
+            self.assertIn("range", autofix)
+            self.assertIn("diff", autofix)
+            # Replacement snippet must be ast.parse()-valid
+            ast.parse(textwrap.dedent(autofix["replacement_text"]))
+
+        # Unsafe/broken multiline splice MUST be suppressed instead of emitting invalid syntax
+        multiline_src = (
+            "def f(a):\n"
+            "    x = (\n"
+            "        a + 1\n"
+            "    )\n"
+            "    return x\n"
+        )
+        self.assertIsNone(validate_autofix_splice(multiline_src, 2, 3, "    x = ("))
+        self.assertIsNone(validate_autofix_splice(multiline_src, 2, 4, ""))
+
+        # Malformed/unpatchable multiline CWE case in _generate_autofix suppresses cleanly without crashing
+        unpatchable = (
+            "def f(uid):\n"
+            "    if (\n"
+            "        uid\n"
+            "    ):\n"
+            "        pass\n"
+        )
+        self.assertIsNone(
+            cli._generate_autofix({"file": "bad.py", "line": 2, "cwe": "CWE-89"}, unpatchable, "bad.py", engine=engine)
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

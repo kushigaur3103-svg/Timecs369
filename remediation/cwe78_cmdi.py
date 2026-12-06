@@ -376,7 +376,7 @@ class Cwe78CmdInjectionTransformer(BaseRemediationTransformer):
             patched_lines[assign_start:assign_end] = [assign_line_repl]
 
             patched_source = "".join(patched_lines)
-            patched_snippet = f"{new_assign}\n{new_call}"
+            patched_snippet = f"{assign_line_repl.rstrip(chr(10) + chr(13))}\n{call_line_repl.rstrip(chr(10) + chr(13))}"
             return (PatchStatus.SUCCESS, patched_source, patched_snippet, ())
 
         elif isinstance(cmd_arg, (ast.JoinedStr, ast.BinOp, ast.Constant)):
@@ -405,7 +405,7 @@ class Cwe78CmdInjectionTransformer(BaseRemediationTransformer):
             patched_lines = list(lines)
             patched_lines[start_l:end_l] = [replacement_line]
             patched_source = "".join(patched_lines)
-            return (PatchStatus.SUCCESS, patched_source, new_call, ())
+            return (PatchStatus.SUCCESS, patched_source, replacement_line.rstrip("\r\n"), ())
 
         return (
             PatchStatus.UNSUPPORTED_CWE,

@@ -45,7 +45,7 @@ from suppression_resolver import (
 )
 import tcs_config
 from tcs_config import load_config
-from remediation.patch_engine import RemediationEngine
+from remediation.patch_engine import RemediationEngine, validate_autofix_splice
 from sarif_adapter import bound_sarif_document
 from sarif_exporter import atomic_write_text
 
@@ -1604,10 +1604,19 @@ def _generate_autofix(finding, source_code, file_path, engine=None):
     else:
         end_col = 0
 
+    validated_replacement = validate_autofix_splice(
+        source_code=source_code,
+        start_line=start_line,
+        end_line=end_line,
+        replacement_text=record.patched_code_snippet,
+    )
+    if validated_replacement is None:
+        return None
+
     autofix = {
         "type": "ast_patch",
         "description": f"Apply {record.remediation_rule.value} transformation for {record.cwe}",
-        "replacement_text": record.patched_code_snippet,
+        "replacement_text": validated_replacement,
         "range": {
             "start_line": start_line,
             "start_col": 0,

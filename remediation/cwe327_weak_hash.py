@@ -44,9 +44,12 @@ class Cwe327WeakHashTransformer(BaseRemediationTransformer):
         if not call_node:
             return (PatchStatus.UNSUPPORTED_CWE, None, None, ("Weak hash call not found",))
 
-        # Replace the function attribute with sha256
+        # Replace weak hash function or hashlib.new("md5"/"sha1", ...) with sha256
         if isinstance(call_node.func, ast.Attribute):
-            call_node.func.attr = "sha256"
+            if call_node.func.attr == "new" and call_node.args and isinstance(call_node.args[0], ast.Constant):
+                call_node.args[0] = ast.Constant(value="sha256")
+            else:
+                call_node.func.attr = "sha256"
         else:
             return (PatchStatus.UNSUPPORTED_CWE, None, None, ("Unexpected AST structure",))
 
@@ -68,8 +71,16 @@ class Cwe327WeakHashTransformer(BaseRemediationTransformer):
             if isinstance(node, ast.Call):
                 func = node.func
                 if isinstance(func, ast.Attribute):
-                    if func.attr in ("md5", "sha1"):
-                        # Verify it's hashlib.md5 or hashlib.sha1
+                    is_weak_direct = func.attr in ("md5", "sha1")
+                    is_weak_new = (
+                        func.attr == "new"
+                        and bool(node.args)
+                        and isinstance(node.args[0], ast.Constant)
+                        and isinstance(node.args[0].value, str)
+                        and node.args[0].value.lower() in ("md5", "sha1")
+                    )
+                    if is_weak_direct or is_weak_new:
+                        # Verify it's hashlib.md5 / hashlib.sha1 / hashlib.new(...)
                         if isinstance(func.value, ast.Name) and func.value.id == "hashlib":
                             node_lineno = getattr(node, "lineno", 0)
                             node_end = getattr(node, "end_lineno", node_lineno)

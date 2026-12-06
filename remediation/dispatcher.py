@@ -21,6 +21,7 @@ from remediation.cwe295_ssl import Cwe295SslVerificationTransformer
 from remediation.cwe377_tempfile import Cwe377TempfileTransformer
 from remediation.cwe95_eval import Cwe95EvalTransformer
 from remediation.cwe1188_binding import Cwe1188NetworkBindingTransformer
+from remediation.cwe79_xss import Cwe79HtmlEscapeTransformer
 
 
 class RuleDispatcher:
@@ -45,6 +46,7 @@ class RuleDispatcher:
         self._cwe377_transformer = Cwe377TempfileTransformer()
         self._cwe95_transformer = Cwe95EvalTransformer()
         self._cwe1188_transformer = Cwe1188NetworkBindingTransformer()
+        self._cwe79_transformer = Cwe79HtmlEscapeTransformer()
         
         self._rule_map: Dict[RemediationRule, BaseRemediationTransformer] = {
             RemediationRule.SQLI_PARAMETERIZE: self._cwe89_transformer,
@@ -61,11 +63,13 @@ class RuleDispatcher:
             RemediationRule.TEMPFILE_SECURE: self._cwe377_transformer,
             RemediationRule.EVAL_LITERAL_REPLACE: self._cwe95_transformer,
             RemediationRule.NETWORK_BINDING_LOCALHOST: self._cwe1188_transformer,
+            RemediationRule.XSS_HTML_ESCAPE: self._cwe79_transformer,
         }
         self._cwe_map: Dict[str, BaseRemediationTransformer] = {
             "CWE-89": self._cwe89_transformer,
             "CWE-78": self._cwe78_transformer,
             "CWE-22": self._cwe22_transformer,
+            "CWE-79": self._cwe79_transformer,
             "CWE-614": self._cwe614_transformer,
             "CWE-1275": self._cwe614_transformer,
             # Alias: CWE-668 (Exposure of Resource to Wrong Sphere) shares the

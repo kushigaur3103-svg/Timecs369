@@ -317,12 +317,19 @@ class Cwe89ParameterizeTransformer(BaseRemediationTransformer):
             orig_line = lines[start_l]
             indent = orig_line[:len(orig_line) - len(orig_line.lstrip())]
             line_ending = "\r\n" if orig_line.endswith("\r\n") else "\n"
-            replacement_line = f"{indent}{new_call}{line_ending}"
+            if isinstance(parent_stmt, ast.Return):
+                stmt_text = f"return {new_call}"
+            elif isinstance(parent_stmt, ast.Assign):
+                targets_str = " = ".join(ast.unparse(t) for t in parent_stmt.targets)
+                stmt_text = f"{targets_str} = {new_call}"
+            else:
+                stmt_text = new_call
+            replacement_line = f"{indent}{stmt_text}{line_ending}"
 
             patched_lines = list(lines)
             patched_lines[start_l:end_l] = [replacement_line]
             patched_source = "".join(patched_lines)
-            return (PatchStatus.SUCCESS, patched_source, new_call, ())
+            return (PatchStatus.SUCCESS, patched_source, f"{indent}{stmt_text}", ())
 
         elif isinstance(arg0, ast.BinOp) and isinstance(arg0.op, ast.Add):
             ok, param_sql, params, limitations = self._decompose_binop(arg0)
@@ -340,12 +347,19 @@ class Cwe89ParameterizeTransformer(BaseRemediationTransformer):
             orig_line = lines[start_l]
             indent = orig_line[:len(orig_line) - len(orig_line.lstrip())]
             line_ending = "\r\n" if orig_line.endswith("\r\n") else "\n"
-            replacement_line = f"{indent}{new_call}{line_ending}"
+            if isinstance(parent_stmt, ast.Return):
+                stmt_text = f"return {new_call}"
+            elif isinstance(parent_stmt, ast.Assign):
+                targets_str = " = ".join(ast.unparse(t) for t in parent_stmt.targets)
+                stmt_text = f"{targets_str} = {new_call}"
+            else:
+                stmt_text = new_call
+            replacement_line = f"{indent}{stmt_text}{line_ending}"
 
             patched_lines = list(lines)
             patched_lines[start_l:end_l] = [replacement_line]
             patched_source = "".join(patched_lines)
-            return (PatchStatus.SUCCESS, patched_source, new_call, ())
+            return (PatchStatus.SUCCESS, patched_source, f"{indent}{stmt_text}", ())
 
         elif isinstance(arg0, ast.Name):
             var_name = arg0.id
@@ -403,7 +417,14 @@ class Cwe89ParameterizeTransformer(BaseRemediationTransformer):
             call_orig = lines[call_start]
             call_indent = call_orig[:len(call_orig) - len(call_orig.lstrip())]
             call_ending = "\r\n" if call_orig.endswith("\r\n") else "\n"
-            call_repl = f"{call_indent}{new_call}{call_ending}"
+            if isinstance(parent_stmt, ast.Return):
+                call_stmt_text = f"return {new_call}"
+            elif isinstance(parent_stmt, ast.Assign):
+                c_targets = " = ".join(ast.unparse(t) for t in parent_stmt.targets)
+                call_stmt_text = f"{c_targets} = {new_call}"
+            else:
+                call_stmt_text = new_call
+            call_repl = f"{call_indent}{call_stmt_text}{call_ending}"
             patched_lines[call_start:call_end] = [call_repl]
 
             # Splicing assign statement
@@ -414,7 +435,7 @@ class Cwe89ParameterizeTransformer(BaseRemediationTransformer):
             patched_lines[assign_start:assign_end] = [assign_repl]
 
             patched_source = "".join(patched_lines)
-            patched_snippet = f"{new_assign}\n{new_call}"
+            patched_snippet = f"{assign_indent}{new_assign}\n{call_indent}{call_stmt_text}"
             return (PatchStatus.SUCCESS, patched_source, patched_snippet, ())
 
         return (
