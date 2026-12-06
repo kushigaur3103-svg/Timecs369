@@ -53,6 +53,8 @@ from db_auth import (
 from suppression_resolver import resolve_suppressions
 import secret_scanner
 from secret_scanner import SecretVault, VaultRestorationError
+import posixpath
+import shutil
 import tempfile
 from pathlib import Path
 from sca_reachability.engine import analyze_dependency_reachability
@@ -153,9 +155,22 @@ def check_rate_limit(identifier: str, is_premium: bool, endpoint_name: str = "re
     queue.append(current_time)
 
 MAX_CODE_LENGTH = 500_000
+_EXPOSURE_PRIORITY = {
+    "EXPOSED_PUBLIC_ROUTE": 0,
+    "AUTH_PROTECTED_ROUTE": 1,
+    "INTERNAL_NON_WEB": 2,
+}
+_SEVERITY_PRIORITY = {
+    "CRITICAL": 0,
+    "HIGH": 1,
+    "MEDIUM": 2,
+    "LOW": 3,
+    "INFO": 4,
+}
+
 
 def validate_code_payload(code: str) -> str:
-    if not code or not code.strip():
+    if not isinstance(code, str) or not code.strip():
         raise HTTPException(status_code=400, detail="Target source code cannot be empty.")
     if len(code) > MAX_CODE_LENGTH:
         raise HTTPException(
@@ -163,6 +178,138 @@ def validate_code_payload(code: str) -> str:
             detail=f"Code payload too large ({len(code):,} characters). Maximum allowable length is {MAX_CODE_LENGTH:,} characters (500KB limit)."
         )
     return code
+
+
+def validate_api_relative_path(raw_path: Optional[str], default: str = "target.py") -> str:
+    """Validate and normalize API file paths; reject absolute/drive/traversal inputs with HTTP 400."""
+    if raw_path is None:
+        return default
+    if not isinstance(raw_path, str):
+        raise HTTPException(status_code=400, detail="Invalid file path.")
+    candidate = raw_path.strip()
+    if not candidate or "\x00" in candidate:
+        raise HTTPException(status_code=400, detail="Invalid file path.")
+    if candidate.startswith(("/", "\\")):
+        raise HTTPException(status_code=400, detail="Invalid file path: traversal or out-of-root paths are forbidden.")
+    normalized = candidate.replace("\\", "/")
+    if (len(normalized) >= 2 and normalized[1] == ":" and normalized[0].isalpha()) or normalized.startswith("//"):
+        raise HTTPException(status_code=400, detail="Invalid file path: traversal or out-of-root paths are forbidden.")
+    parts = [p for p in normalized.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        raise HTTPException(status_code=400, detail="Invalid file path: traversal or out-of-root paths are forbidden.")
+    posix_norm = posixpath.normpath("/".join(parts))
+    if posix_norm in ("", ".", "..") or posix_norm.startswith(("/", "../")):
+        raise HTTPException(status_code=400, detail="Invalid file path: traversal or out-of-root paths are forbidden.")
+    return posix_norm
+
+
+def run_isolated_scan_with_exposure_and_autofix(
+    files_map: Dict[str, str],
+    primary_filename: str = "target.py",
+    manifest: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Validate file paths, materialize in an isolated temporary directory cleaned up
+    via try/finally, run execute_tcs_ast_scan, sort by exposure, and attach AST autofixes.
+    """
+    validated_files: Dict[str, str] = {}
+    for raw_k, raw_v in files_map.items():
+        safe_k = validate_api_relative_path(str(raw_k), default=primary_filename)
+        validated_files[safe_k] = raw_v if isinstance(raw_v, str) else str(raw_v)
+
+    safe_primary = validate_api_relative_path(primary_filename)
+    tmp_dir = tempfile.mkdtemp(prefix="tcs_api_")
+    try:
+        root_resolved = Path(tmp_dir).resolve()
+        for rel_path, content in sorted(validated_files.items()):
+            target = (root_resolved / rel_path).resolve()
+            if not target.is_relative_to(root_resolved):
+                raise HTTPException(status_code=400, detail="Invalid file path: traversal or out-of-root paths are forbidden.")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+
+        scan_result = execute_tcs_ast_scan(validated_files, filename=safe_primary, audit_all=True, manifest=manifest)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    raw_findings = scan_result.get("findings", []) if isinstance(scan_result, dict) else []
+    active_findings: List[Dict[str, Any]] = []
+    autofix_patches: List[Dict[str, Any]] = []
+    exposure_counts = {
+        "EXPOSED_PUBLIC_ROUTE": 0,
+        "AUTH_PROTECTED_ROUTE": 0,
+        "INTERNAL_NON_WEB": 0,
+    }
+
+    from cli import _generate_autofix
+    autofix_engine = remediation.RemediationEngine()
+
+    for f in raw_findings:
+        if not isinstance(f, dict) or f.get("suppressed", False):
+            continue
+        f_copy = dict(f)
+        exposure = str(f_copy.get("exposure") or "INTERNAL_NON_WEB").upper()
+        if exposure not in exposure_counts:
+            exposure = "INTERNAL_NON_WEB"
+        f_copy["exposure"] = exposure
+        exposure_counts[exposure] += 1
+
+        f_file = str(f_copy.get("file") or safe_primary)
+        f_line = int(f_copy.get("line") or f_copy.get("line_number") or 0)
+        f_copy["line"] = f_line
+        f_copy["line_number"] = f_line
+
+        src = validated_files.get(f_file, "")
+        if src and f_line > 0 and f_copy.get("cwe"):
+            patch = _generate_autofix(
+                {"file": f_file, "cwe": str(f_copy["cwe"]), "line": f_line},
+                src,
+                f_file,
+                autofix_engine,
+            )
+            if patch:
+                f_copy["autofix"] = patch
+                autofix_patches.append({
+                    "file": f_file,
+                    "line": f_line,
+                    "cwe": str(f_copy["cwe"]),
+                    "exposure": exposure,
+                    "autofix": patch,
+                })
+        active_findings.append(f_copy)
+
+    active_findings.sort(
+        key=lambda item: (
+            _EXPOSURE_PRIORITY.get(item.get("exposure", "INTERNAL_NON_WEB"), 2),
+            _SEVERITY_PRIORITY.get(str(item.get("severity", "LOW")).upper(), 4),
+            str(item.get("file", "")),
+            int(item.get("line", 0)),
+            str(item.get("cwe", "")),
+        )
+    )
+    autofix_patches.sort(
+        key=lambda item: (
+            _EXPOSURE_PRIORITY.get(item.get("exposure", "INTERNAL_NON_WEB"), 2),
+            str(item.get("file", "")),
+            int(item.get("line", 0)),
+            str(item.get("cwe", "")),
+        )
+    )
+
+    if exposure_counts["EXPOSED_PUBLIC_ROUTE"] > 0:
+        top_exposure = "EXPOSED_PUBLIC_ROUTE"
+    elif exposure_counts["AUTH_PROTECTED_ROUTE"] > 0:
+        top_exposure = "AUTH_PROTECTED_ROUTE"
+    elif active_findings:
+        top_exposure = "INTERNAL_NON_WEB"
+    else:
+        top_exposure = "NONE"
+
+    scan_result["active_findings"] = active_findings
+    scan_result["autofix_patches"] = autofix_patches
+    scan_result["exposure_summary"] = exposure_counts
+    scan_result["top_exposure"] = top_exposure
+    return scan_result
 
 def apply_zero_leak_redaction(code: str):
     if not code:
@@ -641,6 +788,7 @@ async def login(payload: AuthPayload):
 
 class CodePayload(BaseModel):
     code: str
+    filename: Optional[str] = "target.py"
 
 class ReportPayload(BaseModel):
     report_text: str
@@ -2479,15 +2627,21 @@ async def scan_code(request: Request, authorization: str = Header(None)):
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON payload.")
         
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON payload.")
+
     code = data.get("code")
     files = data.get("files")
     
     if not code and not files:
         raise HTTPException(status_code=400, detail="Target source code cannot be empty.")
         
-    scan_filename = data.get("filename") or "target.py"
+    scan_filename = validate_api_relative_path(data.get("filename"), default="target.py")
     if files and isinstance(files, dict):
-        normalized_files = {str(k): str(v) for k, v in files.items()}
+        normalized_files = {
+            validate_api_relative_path(str(k), default="target.py"): str(v)
+            for k, v in files.items()
+        }
     elif code and isinstance(code, str):
         normalized_files = {scan_filename: code}
     else:
@@ -2613,6 +2767,7 @@ async def get_scan_status(job_id: str, authorization: str = Header(None)):
 @app.post("/api/fix-code")
 async def fix_code(payload: CodePayload, request: Request, authorization: str = Header(None)):
     email = await get_current_user_email(authorization)
+    safe_filename = validate_api_relative_path(getattr(payload, "filename", None), default="target.py")
     valid_code = validate_code_payload(payload.code)
     db = SessionLocal()
     master_key = request.headers.get("X-Master-Key")
@@ -2629,6 +2784,14 @@ async def fix_code(payload: CodePayload, request: Request, authorization: str = 
             raise HTTPException(status_code=403, detail="PRO Feature Only")
 
         try:
+            ast_pre_scan = run_isolated_scan_with_exposure_and_autofix(
+                {safe_filename: valid_code},
+                primary_filename=safe_filename,
+            )
+            top_exposure = ast_pre_scan.get("top_exposure", "NONE")
+            exposure_summary = ast_pre_scan.get("exposure_summary", {})
+            ast_patches = ast_pre_scan.get("autofix_patches", [])
+
             # Reversible Secret Vault (TruffleHog / GitGuardian standard)
             vaulted_code, vault_map = SecretVault.redact(valid_code)
             
@@ -2763,6 +2926,44 @@ async def fix_code(payload: CodePayload, request: Request, authorization: str = 
             residual_findings = [f for f in roundtrip_findings if not f.get('suppressed', False)]
             syntax_errors = list((roundtrip or {}).get('syntax_errors', []))
             roundtrip_score = (roundtrip or {}).get('summary', {}).get('security_score', 0)
+
+            # Deterministic AST remediation fallback when AI output could not heal all flaws
+            if (not final_code or residual_findings or syntax_errors or roundtrip_score != 100) and ast_pre_scan.get("active_findings"):
+                try:
+                    ast_engine = remediation.RemediationEngine()
+                    candidate_ast_code = valid_code
+                    sorted_for_apply = sorted(
+                        ast_pre_scan["active_findings"],
+                        key=lambda item: int(item.get("line_number") or item.get("line") or 0),
+                        reverse=True,
+                    )
+                    for fnd in sorted_for_apply:
+                        rem_fnd = {
+                            "id": fnd.get("id", "TimeCodeSecurity-REM-000"),
+                            "cwe": fnd.get("cwe", ""),
+                            "line_number": int(fnd.get("line_number") or fnd.get("line") or 0),
+                            "file": safe_filename,
+                            "code_snippet": fnd.get("code_snippet", ""),
+                        }
+                        rec = ast_engine.remediate(rem_fnd, candidate_ast_code, file_path=safe_filename)
+                        if rec.patch_status == remediation.PatchStatus.SUCCESS and isinstance(rec.patched_source, str) and rec.patched_source.strip():
+                            candidate_ast_code = rec.patched_source
+                    if candidate_ast_code != valid_code:
+                        ast_rt = execute_tcs_ast_scan({'fixed_target.py': candidate_ast_code})
+                        ast_rt_findings = list((ast_rt or {}).get('findings', []))
+                        ast_residual = [f for f in ast_rt_findings if not f.get('suppressed', False)]
+                        ast_syntax = list((ast_rt or {}).get('syntax_errors', []))
+                        ast_score = (ast_rt or {}).get('summary', {}).get('security_score', 0)
+                        if not ast_residual and not ast_syntax and ast_score == 100:
+                            current_code = f"```python\n{candidate_ast_code.strip()}\n```"
+                            final_code = candidate_ast_code
+                            roundtrip_findings = ast_rt_findings
+                            residual_findings = ast_residual
+                            syntax_errors = ast_syntax
+                            roundtrip_score = ast_score
+                except Exception:
+                    logger.debug("Deterministic AST fallback in /api/fix-code did not apply cleanly.")
+
             roundtrip_stats = {
                 "total_flaws": len(roundtrip_findings),
                 "active_flaws": len(residual_findings),
@@ -2787,6 +2988,9 @@ async def fix_code(payload: CodePayload, request: Request, authorization: str = 
                 return {
                     "roundtrip_validated": False,
                     "roundtrip": roundtrip_stats,
+                    "exposure": top_exposure,
+                    "exposure_summary": exposure_summary,
+                    "autofix_patches": ast_patches,
                     "error": f"Generated fix REJECTED: {reason}",
                 }
 
@@ -2829,11 +3033,15 @@ async def fix_code(payload: CodePayload, request: Request, authorization: str = 
                     "roundtrip_validated": True,
                     "roundtrip": roundtrip_stats,
                     "security_score": roundtrip_score,
-                    "total_flaws": roundtrip_stats["total_flaws"]}
+                    "total_flaws": roundtrip_stats["total_flaws"],
+                    "exposure": top_exposure,
+                    "exposure_summary": exposure_summary,
+                    "autofix_patches": ast_patches}
         except HTTPException as he:
             raise he
-        except Exception as e:
-            return {"error": f"API Error: {str(e)}"}
+        except Exception:
+            logger.exception("Unhandled error in /api/fix-code")
+            raise HTTPException(status_code=500, detail="Automated remediation failed due to an internal error.")
     finally:
         db.close()
 
@@ -2862,7 +3070,7 @@ async def get_vault(authorization: str = Header(None)):
 
 class CICDScanPayload(BaseModel):
     code: str
-    filename: str
+    filename: str = "target.py"
 
 from typing import List, Dict
 class RAGIngestPayload(BaseModel):
@@ -2889,7 +3097,8 @@ async def rag_ingest(payload: RAGIngestPayload, x_api_key: str = Header(None)):
 async def cicd_scan(payload: CICDScanPayload, x_api_key: str = Header(None)):
     if not x_api_key:
         raise HTTPException(status_code=401, detail="X-API-Key header missing")
-        
+
+    safe_filename = validate_api_relative_path(payload.filename, default="target.py")
     valid_code = validate_code_payload(payload.code)
     db = SessionLocal()
     try:
@@ -2900,7 +3109,16 @@ async def cicd_scan(payload: CICDScanPayload, x_api_key: str = Header(None)):
                 user = api_entry.user
         if not user:
             raise HTTPException(status_code=401, detail="Invalid API Key")
-            
+
+        ast_bundle = run_isolated_scan_with_exposure_and_autofix(
+            {safe_filename: valid_code},
+            primary_filename=safe_filename,
+        )
+        active_findings = ast_bundle.get("active_findings", [])
+        autofix_patches = ast_bundle.get("autofix_patches", [])
+        exposure_summary = ast_bundle.get("exposure_summary", {})
+        top_exposure = ast_bundle.get("top_exposure", "NONE")
+
         system_prompt = ENTERPRISE_DEVSECOPS_SYSTEM_PROMPT
 
         redacted_code, secrets_found = apply_zero_leak_redaction(valid_code)
@@ -2922,33 +3140,51 @@ async def cicd_scan(payload: CICDScanPayload, x_api_key: str = Header(None)):
                         f"Consider the following related files from the codebase to detect cross-file vulnerabilities:\n{context_str}"
                     )
             except Exception as e:
-                print(f"[RAG WARNING] {e}")
+                logger.warning("RAG context retrieval skipped in /api/cicd/scan: %s", e)
 
         ai_reply = get_cached_or_generate_ai(redacted_code, system_prompt, is_fix=False, db=db)
-        
+
         warning_str = "🚨 **CRITICAL SECURITY VIOLATION:** Hardcoded secrets/passwords were detected and successfully redacted before AI analysis to prevent data leakage. \n\n"
-        if secrets_found:
+        if secrets_found and ai_reply:
             if warning_str not in ai_reply:
                 ai_reply = warning_str + ai_reply
 
-        user.scan_count += 1
+        user.scan_count = (user.scan_count or 0) + 1
         db.commit()
-        
-        vulnerabilities_found = "vulnerabilities" in ai_reply.lower() or secrets_found or "CRITICAL" in ai_reply or "HIGH" in ai_reply
+
+        ast_severities = [str(f.get("severity", "LOW")).upper() for f in active_findings]
+        vulnerabilities_found = (
+            bool(active_findings)
+            or secrets_found
+            or "vulnerabilities" in (ai_reply or "").lower()
+            or "CRITICAL" in (ai_reply or "")
+            or "HIGH" in (ai_reply or "")
+        )
         severity_level = "LOW"
-        if "CRITICAL" in ai_reply or secrets_found:
+        if "CRITICAL" in ast_severities or secrets_found or "CRITICAL" in (ai_reply or ""):
             severity_level = "CRITICAL"
-        elif "HIGH" in ai_reply:
+        elif "HIGH" in ast_severities or "HIGH" in (ai_reply or ""):
             severity_level = "HIGH"
-        elif "MEDIUM" in ai_reply:
+        elif "MEDIUM" in ast_severities or "MEDIUM" in (ai_reply or ""):
             severity_level = "MEDIUM"
 
         return {
-            "status": "success", 
-            "vulnerabilities_found": vulnerabilities_found, 
-            "report": ai_reply, 
-            "severity_level": severity_level
+            "status": "success",
+            "filename": safe_filename,
+            "vulnerabilities_found": vulnerabilities_found,
+            "findings_count": len(active_findings),
+            "top_exposure": top_exposure,
+            "exposure_summary": exposure_summary,
+            "findings": active_findings,
+            "autofix_patches": autofix_patches,
+            "report": ai_reply or "",
+            "severity_level": severity_level,
         }
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Unhandled error in /api/cicd/scan")
+        raise HTTPException(status_code=500, detail="Scan processing failed due to an internal error.")
     finally:
         db.close()
 

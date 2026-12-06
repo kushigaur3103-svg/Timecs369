@@ -2998,5 +2998,229 @@ class TestV422Step3GitHubPrBot(unittest.TestCase):
         self.assertIn("yaml.safe_load", comment_body)
 
 
+class TestV422Step4ApiAndWheelReadiness(unittest.TestCase):
+    """v4.2.2 Step 4: FastAPI TestClient security & Cython closed-wheel readiness tests."""
+
+    def setUp(self):
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from sqlalchemy.pool import StaticPool
+        import app as tcs_app
+
+        self.tcs_app = tcs_app
+        self.mem_engine = create_engine(
+            "sqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        tcs_app.Base.metadata.create_all(bind=self.mem_engine)
+        self.MemSession = sessionmaker(autocommit=False, autoflush=False, bind=self.mem_engine)
+
+        db = self.MemSession()
+        try:
+            u = tcs_app.User(
+                email="sec_test@example.org",
+                password_hash="not-a-real-hash",
+                is_premium=True,
+                api_key="tcs_test_api_key_step4",
+                scan_count=0,
+            )
+            db.add(u)
+            db.commit()
+        finally:
+            db.close()
+
+        self._patches = [
+            patch.object(tcs_app, "SessionLocal", self.MemSession),
+            patch.object(
+                tcs_app,
+                "get_cached_or_generate_ai",
+                lambda code, prompt, is_fix=False, db=None, user_id=None, existing_job_id=None: (
+                    "Mocked deterministic offline analysis"
+                ),
+            ),
+        ]
+        for p in self._patches:
+            p.start()
+
+        async def _fake_user_email(authorization=None):
+            return "sec_test@example.org"
+
+        self._orig_get_email = tcs_app.get_current_user_email
+        tcs_app.get_current_user_email = _fake_user_email
+        self.client = TestClient(tcs_app.app, raise_server_exceptions=False)
+
+    def tearDown(self):
+        self.tcs_app.get_current_user_email = self._orig_get_email
+        for p in reversed(self._patches):
+            p.stop()
+        self.mem_engine.dispose()
+        gc.collect()
+
+    def test_cicd_scan_exposure_autofix_traversal_and_error_redaction(self):
+        # 0. /dashboard returns HTTP 200
+        self.assertEqual(self.client.get("/dashboard").status_code, 200)
+
+        # 1. Path traversal / out-of-root filenames MUST return 400
+        for bad_path in ("../../etc/passwd", "/etc/shadow", r"C:\Windows\win.ini", "src/../../evil.py"):
+            r_bad = self.client.post(
+                "/api/cicd/scan",
+                headers={"X-API-Key": "tcs_test_api_key_step4"},
+                json={"code": "x = 1\n", "filename": bad_path},
+            )
+            self.assertEqual(r_bad.status_code, 400, f"Expected 400 for {bad_path}")
+
+        # 2. Malformed / empty input -> 400 without traceback leak
+        r_empty = self.client.post(
+            "/api/cicd/scan",
+            headers={"X-API-Key": "tcs_test_api_key_step4"},
+            json={"code": "   ", "filename": "ok.py"},
+        )
+        self.assertEqual(r_empty.status_code, 400)
+        self.assertNotIn("Traceback", r_empty.text)
+
+        # 3. Valid public-route scan includes exposure & AST-validated autofix + temp cleanup
+        created_dirs = []
+        orig_mkdtemp = tempfile.mkdtemp
+
+        def _tracking_mkdtemp(*args, **kwargs):
+            d = orig_mkdtemp(*args, **kwargs)
+            created_dirs.append(Path(d))
+            return d
+
+        orig_app_mkdtemp = self.tcs_app.tempfile.mkdtemp
+        self.tcs_app.tempfile.mkdtemp = _tracking_mkdtemp
+        try:
+            vuln_src = (
+                "import yaml\n"
+                "from flask import Flask, request\n"
+                "app = Flask(__name__)\n"
+                "@app.post('/import')\n"
+                "def import_cfg():\n"
+                "    cfg = request.args.get('cfg')\n"
+                "    return str(yaml.load(cfg))\n"
+            )
+            r_ok = self.client.post(
+                "/api/cicd/scan",
+                headers={"X-API-Key": "tcs_test_api_key_step4"},
+                json={"code": vuln_src, "filename": "api/routes.py"},
+            )
+        finally:
+            self.tcs_app.tempfile.mkdtemp = orig_app_mkdtemp
+
+        self.assertEqual(r_ok.status_code, 200)
+        body = r_ok.json()
+        self.assertTrue(body["vulnerabilities_found"])
+        self.assertEqual(body["top_exposure"], "EXPOSED_PUBLIC_ROUTE")
+        self.assertGreaterEqual(len(body["autofix_patches"]), 1)
+        self.assertIn("yaml.safe_load", body["autofix_patches"][0]["autofix"]["replacement_text"])
+        self.assertTrue(created_dirs and all(not d.exists() for d in created_dirs))
+
+        # 4. Internal exception must NOT leak internal error string or stack trace
+        from unittest.mock import patch
+
+        with patch.object(self.tcs_app, "execute_tcs_ast_scan", side_effect=RuntimeError("SENSITIVE_INTERNAL_DSN_SECRET")):
+            r_500 = self.client.post(
+                "/api/cicd/scan",
+                headers={"X-API-Key": "tcs_test_api_key_step4"},
+                json={"code": "x = 1\n", "filename": "ok.py"},
+            )
+        self.assertEqual(r_500.status_code, 500)
+        self.assertNotIn("SENSITIVE_INTERNAL_DSN_SECRET", r_500.text)
+        self.assertNotIn("Traceback", r_500.text)
+
+    def test_fix_code_exposure_traversal_deterministic_fallback_and_500_redaction(self):
+        # 1. Path traversal in filename -> 400
+        r_trav = self.client.post(
+            "/api/fix-code",
+            headers={"Authorization": "Bearer dummy_jwt", "X-Master-Key": "AYUSH-ADMIN-666"},
+            json={"code": "x = 1\n", "filename": "../outside.py"},
+        )
+        self.assertEqual(r_trav.status_code, 400)
+
+        # 2. Empty code -> 400
+        r_empty = self.client.post(
+            "/api/fix-code",
+            headers={"Authorization": "Bearer dummy_jwt", "X-Master-Key": "AYUSH-ADMIN-666"},
+            json={"code": "  ", "filename": "app.py"},
+        )
+        self.assertEqual(r_empty.status_code, 400)
+
+        # 3. Deterministic AST fallback heals public-route CWE-502 & returns exposure + patches
+        vuln_src = (
+            "import yaml\n"
+            "from flask import Flask, request\n"
+            "app = Flask(__name__)\n"
+            "@app.post('/import')\n"
+            "def import_cfg():\n"
+            "    cfg = request.args.get('cfg')\n"
+            "    return str(yaml.load(cfg))\n"
+        )
+        r_fix = self.client.post(
+            "/api/fix-code",
+            headers={"Authorization": "Bearer dummy_jwt", "X-Master-Key": "AYUSH-ADMIN-666"},
+            json={"code": vuln_src, "filename": "routes.py"},
+        )
+        self.assertEqual(r_fix.status_code, 200)
+        fix_json = r_fix.json()
+        self.assertTrue(fix_json["roundtrip_validated"])
+        self.assertEqual(fix_json["exposure"], "EXPOSED_PUBLIC_ROUTE")
+        self.assertIn("yaml.safe_load", fix_json["fixed_code"])
+        self.assertGreaterEqual(len(fix_json["autofix_patches"]), 1)
+
+        # 4. Internal exception must return 500 without leaking raw exception message
+        from unittest.mock import patch
+
+        with patch.object(self.tcs_app.SecretVault, "redact", side_effect=RuntimeError("RAW_INTERNAL_TOKEN_LEAK")):
+            r_err = self.client.post(
+                "/api/fix-code",
+                headers={"Authorization": "Bearer dummy_jwt", "X-Master-Key": "AYUSH-ADMIN-666"},
+                json={"code": "x = 1\n", "filename": "ok.py"},
+            )
+        self.assertEqual(r_err.status_code, 500)
+        self.assertNotIn("RAW_INTERNAL_TOKEN_LEAK", r_err.text)
+        self.assertNotIn("Traceback", r_err.text)
+
+    def test_cython_closed_wheel_readiness_dryrun(self):
+        import ast
+        try:
+            import tomllib
+        except ModuleNotFoundError:
+            import tomli as tomllib
+
+        meta = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        py_modules = list(meta["tool"]["setuptools"]["py-modules"])
+        packages = list(meta["tool"]["setuptools"]["packages"])
+        self.assertIn("sarif_adapter", py_modules)
+        self.assertIn("remediation", packages)
+        self.assertNotIn("compliance_engine", packages)
+        self.assertNotIn("github_app_integration", packages)
+
+        checked = []
+        for mod in py_modules:
+            src_path = ROOT / f"{mod}.py"
+            self.assertTrue(src_path.is_file(), f"Missing py-module {src_path}")
+            code = src_path.read_text(encoding="utf-8")
+            ast.parse(code, filename=str(src_path))
+            compile(code, str(src_path), "exec")
+            checked.append(src_path.name)
+
+        for pkg in packages:
+            pkg_dir = ROOT / Path(*pkg.split("."))
+            for pyf in sorted(pkg_dir.glob("*.py")):
+                code = pyf.read_text(encoding="utf-8")
+                ast.parse(code, filename=str(pyf))
+                compile(code, str(pyf), "exec")
+                checked.append(pyf.relative_to(ROOT).as_posix())
+
+        self.assertIn("sarif_adapter.py", checked)
+        self.assertIn("remediation/cwe79_xss.py", checked)
+        for extra in ("compliance_engine/auditor.py", "github_app_integration/pr_bot.py"):
+            p = ROOT / extra
+            compile(p.read_text(encoding="utf-8"), str(p), "exec")
+
+
 if __name__ == "__main__":
     unittest.main()

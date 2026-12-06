@@ -9,76 +9,116 @@ import { TCSScanResult, TCSFinding } from "./types";
 
 export class ScannerRunner {
   private readonly outputChannel: vscode.OutputChannel;
+  private warnedMissingCli = false;
 
   constructor() {
     this.outputChannel = vscode.window.createOutputChannel("TCS Security");
   }
 
   /**
-   * Resolve the path to cli.py using multiple fallback strategies.
-   * Checks in order:
-   * 1. Explicit setting tcs.cliPath (absolute or relative)
-   * 2. Workspace root: workspaceRoot/cli.py
-   * 3. One directory up from workspace root: workspaceRoot/../cli.py
-   * 4. Extension parent directory: __dirname/../../cli.py
+   * Resolve either a local cli.py script or an installed `timecs` CLI binary
+   * without invoking a shell.
    */
-  private async resolveCliPath(): Promise<string | null> {
+  private async resolveScannerInvocation(): Promise<{
+    command: string;
+    prefixArgs: string[];
+    cwd: string;
+  } | null> {
     const fs = require("fs");
     const path = require("path");
     const config = vscode.workspace.getConfiguration("tcs");
+    const pythonPath = config.get<string>("pythonPath", "python").trim() || "python";
     const configuredPath = config.get<string>("cliPath", "").trim();
 
-    const candidates: string[] = [];
+    const cliCandidates: string[] = [];
 
-    // Strategy 1: Explicit user configuration
+    // Strategy 1: Explicit user configuration (script or standalone timecs binary)
     if (configuredPath) {
-      if (configuredPath.startsWith("/") || /^[A-Za-z]:/.test(configuredPath)) {
-        // Absolute path - use directly
-        candidates.push(configuredPath);
-      } else {
-        // Relative path - resolve against workspace root
+      let resolvedExplicit = configuredPath;
+      if (!path.isAbsolute(configuredPath)) {
         const workspaceFolders = vscode.workspace.workspaceFolders;
         if (workspaceFolders && workspaceFolders.length > 0) {
-          const workspaceRoot = workspaceFolders[0].uri.fsPath;
-          candidates.push(path.join(workspaceRoot, configuredPath));
+          resolvedExplicit = path.join(workspaceFolders[0].uri.fsPath, configuredPath);
         }
+      }
+      const normalizedExplicit = path.normalize(resolvedExplicit);
+      try {
+        if (fs.existsSync(normalizedExplicit)) {
+          if (normalizedExplicit.toLowerCase().endsWith(".py")) {
+            this.log(`Found configured cli.py at: ${normalizedExplicit}`);
+            return {
+              command: pythonPath,
+              prefixArgs: [normalizedExplicit],
+              cwd: path.dirname(normalizedExplicit),
+            };
+          }
+          this.log(`Found configured timecs binary at: ${normalizedExplicit}`);
+          return {
+            command: normalizedExplicit,
+            prefixArgs: [],
+            cwd:
+              vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ??
+              path.dirname(normalizedExplicit),
+          };
+        }
+      } catch {
+        // Continue to fallback strategies
       }
     }
 
-    // Strategy 2: Workspace root
+    // Strategy 2 & 3: Workspace root / parent / extension dir cli.py
     const workspaceFolders = vscode.workspace.workspaceFolders;
-    if (workspaceFolders && workspaceFolders.length > 0) {
-      const workspaceRoot = workspaceFolders[0].uri.fsPath;
-      candidates.push(path.join(workspaceRoot, "cli.py"));
-      
-      // Strategy 3: One directory up from workspace root
-      candidates.push(path.join(workspaceRoot, "..", "cli.py"));
+    const workspaceCwd = workspaceFolders?.[0]?.uri.fsPath;
+    if (workspaceCwd) {
+      cliCandidates.push(path.join(workspaceCwd, "cli.py"));
+      cliCandidates.push(path.join(workspaceCwd, "..", "cli.py"));
     }
+    cliCandidates.push(path.join(__dirname, "..", "..", "cli.py"));
 
-    // Strategy 4: Extension parent directory (for development/debugging)
-    const extensionParentPath = path.join(__dirname, "..", "..", "cli.py");
-    candidates.push(extensionParentPath);
-
-    // Verify each candidate and return first existing file
-    for (const candidate of candidates) {
+    for (const candidate of cliCandidates) {
       try {
         const normalized = path.normalize(candidate);
         if (fs.existsSync(normalized)) {
+          this.warnedMissingCli = false;
           this.log(`Found cli.py at: ${normalized}`);
-          return normalized;
+          return {
+            command: pythonPath,
+            prefixArgs: [normalized],
+            cwd: path.dirname(normalized),
+          };
         }
-      } catch (error) {
+      } catch {
         // Silently skip invalid paths
       }
     }
 
-    // All strategies failed - log detailed diagnostics
-    this.log("ERROR: Could not locate cli.py using any resolution strategy");
-    this.log("Checked paths:");
-    for (const candidate of candidates) {
-      this.log(`  - ${candidate} (not found)`);
+    // Strategy 4: Search PATH directly for timecs/tcsec binary without shell expansion
+    const pathEntries = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+    const binNames =
+      process.platform === "win32"
+        ? ["timecs.exe", "tcsec.exe", "timecs.cmd", "timecs"]
+        : ["timecs", "tcsec"];
+
+    for (const dir of pathEntries) {
+      for (const binName of binNames) {
+        const fullBin = path.join(dir, binName);
+        try {
+          if (fs.existsSync(fullBin) && fs.statSync(fullBin).isFile()) {
+            this.warnedMissingCli = false;
+            this.log(`Found timecs binary on PATH: ${fullBin}`);
+            return {
+              command: fullBin,
+              prefixArgs: [],
+              cwd: workspaceCwd ?? dir,
+            };
+          }
+        } catch {
+          // Skip unreadable PATH directories
+        }
+      }
     }
 
+    this.log("ERROR: Could not locate cli.py or timecs CLI binary.");
     return null;
   }
 
@@ -93,15 +133,14 @@ export class ScannerRunner {
     filePath: string,
     options: { lines?: string; content?: string } = {}
   ): Promise<TCSScanResult | null> {
-    const pythonPath = vscode.workspace
-      .getConfiguration("tcs")
-      .get<string>("pythonPath", "python");
-
-    const cliPath = await this.resolveCliPath();
-    if (!cliPath) {
-      vscode.window.showErrorMessage(
-        "TCS: Could not locate cli.py. Please set tcs.cliPath in settings or ensure cli.py is in workspace root."
-      );
+    const invocation = await this.resolveScannerInvocation();
+    if (!invocation) {
+      if (!this.warnedMissingCli) {
+        this.warnedMissingCli = true;
+        vscode.window.showWarningMessage(
+          "TCS: Could not locate `timecs` CLI or `cli.py`. Configure `tcs.cliPath` in settings to enable scanning."
+        );
+      }
       return null;
     }
 
@@ -120,7 +159,13 @@ export class ScannerRunner {
       return null;
     }
 
-    const args = ["-m", "cli", "scan", scanTarget, "--format", "json"];
+    const args = [
+      ...invocation.prefixArgs,
+      "scan",
+      scanTarget,
+      "--format",
+      "json",
+    ];
     if (options.lines) {
       args.push("--lines", options.lines);
     }
@@ -129,17 +174,26 @@ export class ScannerRunner {
     }
 
     this.log(`Scanning: ${filePath}${options.lines ? ` [lines ${options.lines}]` : ""}`);
-    this.log(`Command: ${pythonPath} ${args.join(" ")}`);
+    this.log(`Executable: ${invocation.command} (${args.length} args, shell=false)`);
 
-    const result = await this.runProcess(pythonPath, args, cliPath, timeoutMs);
-    this.cleanupStagedFile(scanTarget, options.content);
-    if (result && options.content) {
-      result.findings = result.findings.map((finding) => ({
-        ...finding,
-        file: filePath,
-      }));
+    try {
+      const result = await this.runProcess(
+        invocation.command,
+        args,
+        invocation.cwd,
+        timeoutMs
+      );
+      if (result) {
+        result.findings = (result.findings ?? []).map((finding) => ({
+          ...finding,
+          file: options.content ? filePath : finding.file || filePath,
+          line: finding.line || finding.line_number || 1,
+        }));
+      }
+      return result;
+    } finally {
+      this.cleanupStagedFile(scanTarget, options.content);
     }
-    return result;
   }
 
   /** Temp file map keyed by staged path -> original path. */
@@ -192,22 +246,27 @@ export class ScannerRunner {
   }
 
   private runProcess(
-    pythonPath: string,
+    command: string,
     args: string[],
-    cliPath: string,
+    cwd: string,
     timeoutMs: number
   ): Promise<TCSScanResult | null> {
     return new Promise((resolve) => {
-      const path = require("path");
-      const child = spawn(pythonPath, args, {
-        cwd: path.dirname(cliPath),
-        stdio: ["pipe", "pipe", "pipe"],
+      const child = spawn(command, args, {
+        cwd,
+        shell: false,
+        stdio: ["ignore", "pipe", "pipe"],
       });
 
       let stdout = "";
       let stderr = "";
+      let settled = false;
 
       const timeout = setTimeout(() => {
+        if (settled) {
+          return;
+        }
+        settled = true;
         child.kill();
         vscode.window.showWarningMessage(
           `TCS scan timed out after ${timeoutMs}ms`
@@ -225,44 +284,65 @@ export class ScannerRunner {
       });
 
       child.on("close", (code: number | null) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
         clearTimeout(timeout);
 
         if (stderr.trim()) {
           this.log(`STDERR: ${stderr}`);
         }
 
+        // Exit code 1 means findings found (acceptable), 0 means clean
         if (code !== 0 && code !== 1) {
-          // Exit code 1 means findings found (acceptable), 0 means clean
           this.log(`ERROR: Process exited with code ${code}`);
-          vscode.window.showErrorMessage(
-            `TCS scan failed with exit code ${code}. Check Output panel for details.`
+          vscode.window.showWarningMessage(
+            `TCS scan exited with code ${code}. Check the TCS Security output panel for details.`
           );
           resolve(null);
           return;
         }
 
         try {
-          const result: TCSScanResult = JSON.parse(stdout);
+          const trimmed = stdout.trim();
+          const jsonStart = trimmed.indexOf("{");
+          const payloadText = jsonStart >= 0 ? trimmed.slice(jsonStart) : trimmed;
+          const result: TCSScanResult = JSON.parse(payloadText);
           this.log(
-            `SUCCESS: Found ${result.findings.length} finding(s) in ${result.duration_ms}ms`
+            `SUCCESS (exit ${code}): Found ${(result.findings ?? []).length} finding(s) in ${result.duration_ms}ms`
           );
           resolve(result);
-        } catch (error) {
+        } catch {
           this.log(`PARSE ERROR: Failed to parse JSON output`);
           this.log(`STDOUT: ${stdout.substring(0, 500)}`);
-          vscode.window.showErrorMessage(
-            "Failed to parse TCS scan results. Check Output panel."
+          vscode.window.showWarningMessage(
+            "Failed to parse TCS scan JSON output. Check the TCS Security output panel."
           );
           resolve(null);
         }
       });
 
-      child.on("error", (error: Error) => {
+      child.on("error", (error: NodeJS.ErrnoException) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
         clearTimeout(timeout);
-        this.log(`SPAWN ERROR: ${error.message}`);
-        vscode.window.showErrorMessage(
-          `Failed to launch TCS scanner: ${error.message}`
-        );
+        if (error.code === "ENOENT") {
+          this.log(`MISSING BINARY (ENOENT): ${command}`);
+          if (!this.warnedMissingCli) {
+            this.warnedMissingCli = true;
+            vscode.window.showWarningMessage(
+              `TCS: Could not execute '${command}'. Check \`tcs.pythonPath\` or \`tcs.cliPath\` in settings.`
+            );
+          }
+        } else {
+          this.log(`SPAWN ERROR: ${error.message}`);
+          vscode.window.showWarningMessage(
+            `TCS scanner failed to start: ${error.message}`
+          );
+        }
         resolve(null);
       });
     });

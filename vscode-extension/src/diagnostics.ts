@@ -7,6 +7,12 @@ import * as vscode from "vscode";
 import { TCSFinding, TCSAutofix, HIGH_SEVERITY_CWES, CONFIGURATION_CWES } from "./types";
 import { LineRange } from "./incremental";
 
+const EXPOSURE_RANK: Record<string, number> = {
+  EXPOSED_PUBLIC_ROUTE: 0,
+  AUTH_PROTECTED_ROUTE: 1,
+  INTERNAL_NON_WEB: 2,
+};
+
 export class DiagnosticsProvider {
   private readonly diagnosticCollection: vscode.DiagnosticCollection;
   private readonly findingCache: Map<string, Map<string, TCSFinding>>;
@@ -74,10 +80,22 @@ export class DiagnosticsProvider {
       fileFindings.set(`${finding.line}:${finding.cwe}`, finding);
     }
 
-    // Diagnostics are regenerated from the merged cache so every retained and
-    // refreshed finding is represented exactly once.
+    // Diagnostics are regenerated in deterministic exposure-first order so
+    // EXPOSED_PUBLIC_ROUTE findings appear before internal ones.
+    const sortedCached = Array.from(fileFindings.values()).sort((a, b) => {
+      const expA = EXPOSURE_RANK[(a.exposure || "INTERNAL_NON_WEB").toUpperCase()] ?? 2;
+      const expB = EXPOSURE_RANK[(b.exposure || "INTERNAL_NON_WEB").toUpperCase()] ?? 2;
+      if (expA !== expB) {
+        return expA - expB;
+      }
+      if (a.line !== b.line) {
+        return a.line - b.line;
+      }
+      return a.cwe.localeCompare(b.cwe);
+    });
+
     const diagnostics: vscode.Diagnostic[] = [];
-    for (const cached of fileFindings.values()) {
+    for (const cached of sortedCached) {
       const diagnostic = this.convertFindingToDiagnostic(cached);
       if (diagnostic) {
         diagnostics.push(diagnostic);
@@ -91,8 +109,13 @@ export class DiagnosticsProvider {
     this.findingCache.set(filePath, fileFindings);
 
     if (announce) {
+      const exposedCount = sortedCached.filter(
+        (f) => (f.exposure || "").toUpperCase() === "EXPOSED_PUBLIC_ROUTE"
+      ).length;
+      const exposureNote =
+        exposedCount > 0 ? ` (${exposedCount} EXPOSED_PUBLIC_ROUTE)` : "";
       vscode.window.showInformationMessage(
-        `TCS: ${fileFindings.size} finding(s) reported for ${this.getFileName(filePath)}`
+        `TCS: ${fileFindings.size} finding(s) reported for ${this.getFileName(filePath)}${exposureNote}`
       );
     }
   }
@@ -126,13 +149,24 @@ export class DiagnosticsProvider {
   }
 
   /**
-   * Convert a single TCS finding to a VS Code Diagnostic.
+   * Convert a single TCS finding to a VS Code Diagnostic with exposure priority.
    */
   private convertFindingToDiagnostic(finding: TCSFinding): vscode.Diagnostic | null {
-    const severity = this.mapSeverity(finding.severity, finding.cwe);
-    const range = this.determineRange(finding);
+    const exposure = (finding.exposure || "").toUpperCase();
+    let severity = this.mapSeverity(finding.severity, finding.cwe);
+    if (
+      exposure === "EXPOSED_PUBLIC_ROUTE" &&
+      severity > vscode.DiagnosticSeverity.Warning
+    ) {
+      severity = vscode.DiagnosticSeverity.Warning;
+    }
 
-    const diagnostic = new vscode.Diagnostic(range, finding.message, severity);
+    const range = this.determineRange(finding);
+    const formattedMessage = exposure
+      ? `[${exposure}${exposure === "EXPOSED_PUBLIC_ROUTE" ? " · PRIORITY" : ""}] ${finding.message}`
+      : finding.message;
+
+    const diagnostic = new vscode.Diagnostic(range, formattedMessage, severity);
     diagnostic.source = "TCS";
     diagnostic.code = finding.cwe;
 
@@ -175,15 +209,15 @@ export class DiagnosticsProvider {
     if (finding.autofix && finding.autofix.range) {
       const range = finding.autofix.range;
       return new vscode.Range(
-        range.start_line - 1, // VS Code uses 0-indexed lines
-        range.start_col,
-        range.end_line - 1,
-        range.end_col
+        Math.max(0, range.start_line - 1), // VS Code uses 0-indexed lines
+        Math.max(0, range.start_col),
+        Math.max(0, range.end_line - 1),
+        Math.max(0, range.end_col)
       );
     }
 
     // Fallback: use finding line with default column range
-    const line = finding.line - 1; // Convert to 0-indexed
+    const line = Math.max(0, (finding.line || finding.line_number || 1) - 1);
     const startCol = 0;
     const endCol = 10; // Default width if no autofix range
 

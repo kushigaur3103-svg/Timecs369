@@ -19,13 +19,20 @@ export interface TCSAutofix {
   verification_passed: boolean;
 }
 
+export type TCSExposure =
+  | "EXPOSED_PUBLIC_ROUTE"
+  | "AUTH_PROTECTED_ROUTE"
+  | "INTERNAL_NON_WEB";
+
 export interface TCSFinding {
   file: string;
   line: number;
+  line_number?: number;
   cwe: string;
   severity: "CRITICAL" | "HIGH" | "MEDIUM" | "LOW" | "UNKNOWN";
   category: string;
   message: string;
+  exposure?: TCSExposure | string;
   autofix?: TCSAutofix;
 }
 
