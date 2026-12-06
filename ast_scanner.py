@@ -23601,6 +23601,80 @@ class TaintTracker:
                 return True
         return False
 
+    @staticmethod
+    def _is_constant_literal_collection(node: Optional[ast.AST]) -> bool:
+        """True only for non-empty tuple/list/set literals containing solely scalar constants."""
+        if not isinstance(node, (ast.Tuple, ast.List, ast.Set)) or not node.elts:
+            return False
+        return all(
+            isinstance(elt, ast.Constant)
+            and isinstance(elt.value, (str, int, float, bool))
+            for elt in node.elts
+        )
+
+    @staticmethod
+    def _startswith_call_info(expr: ast.AST) -> tuple[Optional[str], tuple[str, ...]]:
+        """Extract (target_name, string_prefixes) from `<var>.startswith(<const|tuple>)`."""
+        if not isinstance(expr, ast.Call) or not isinstance(expr.func, ast.Attribute):
+            return None, ()
+        if expr.func.attr != "startswith" or not expr.args:
+            return None, ()
+        recv = expr.func.value
+        target_name = dotted_name(recv) or (recv.id if isinstance(recv, ast.Name) else None)
+        if not target_name:
+            return None, ()
+        arg = expr.args[0]
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            return target_name, (arg.value,)
+        if isinstance(arg, (ast.Tuple, ast.List, ast.Set)):
+            prefixes = []
+            for elt in arg.elts:
+                if not (isinstance(elt, ast.Constant) and isinstance(elt.value, str)):
+                    return None, ()
+                prefixes.append(elt.value)
+            return target_name, tuple(prefixes)
+        return None, ()
+
+    @classmethod
+    def _is_safe_relative_redirect_test(cls, test_node: ast.AST) -> Optional[str]:
+        """Match `url.startswith('/') and not url.startswith(('//', ...))`."""
+        if not isinstance(test_node, ast.BoolOp) or not isinstance(test_node.op, ast.And):
+            return None
+        pos_targets: set[str] = set()
+        neg_double_slash: set[str] = set()
+        for val in test_node.values:
+            if isinstance(val, ast.UnaryOp) and isinstance(val.op, ast.Not):
+                tname, prefixes = cls._startswith_call_info(val.operand)
+                if tname and "//" in prefixes:
+                    neg_double_slash.add(tname)
+            else:
+                tname, prefixes = cls._startswith_call_info(val)
+                if tname and "/" in prefixes:
+                    pos_targets.add(tname)
+        matched = sorted(pos_targets & neg_double_slash)
+        return matched[0] if matched else None
+
+    @classmethod
+    def _is_negated_safe_relative_redirect_test(cls, test_node: ast.AST) -> Optional[str]:
+        """Match `not url.startswith('/') or url.startswith('//')` (or negated `and`)."""
+        if isinstance(test_node, ast.UnaryOp) and isinstance(test_node.op, ast.Not):
+            return cls._is_safe_relative_redirect_test(test_node.operand)
+        if isinstance(test_node, ast.BoolOp) and isinstance(test_node.op, ast.Or):
+            neg_slash: set[str] = set()
+            pos_double_slash: set[str] = set()
+            for val in test_node.values:
+                if isinstance(val, ast.UnaryOp) and isinstance(val.op, ast.Not):
+                    tname, prefixes = cls._startswith_call_info(val.operand)
+                    if tname and "/" in prefixes:
+                        neg_slash.add(tname)
+                else:
+                    tname, prefixes = cls._startswith_call_info(val)
+                    if tname and "//" in prefixes:
+                        pos_double_slash.add(tname)
+            matched = sorted(neg_slash & pos_double_slash)
+            return matched[0] if matched else None
+        return None
+
     def _extract_positive_validation_guard(self, expr: ast.AST) -> list[tuple[str, tuple[str, ...]]]:
         """Extract `(var_name, allowed_cwes)` from a positive validation predicate that, when
         negated inside an early-exit `if` barrier, proves the variable safe afterwards."""
@@ -23890,11 +23964,30 @@ class TaintTracker:
                 test_dead = self._is_unreachable_test(stmt.test)
                 test_live = not test_dead and self._is_tautology_test(stmt.test)
                 pairs = [] if test_dead else self._extract_containment_pairs(stmt.test)
+                early_exits = not test_dead and block_end and any(self._stmt_always_exits(s) for s in stmt.body)
                 early_guards = (
                     self._extract_early_exit_guards(stmt.test)
-                    if (not test_dead and block_end and any(self._stmt_always_exits(s) for s in stmt.body))
+                    if early_exits
                     else []
                 )
+                if not test_dead:
+                    redir_var = self._is_safe_relative_redirect_test(stmt.test)
+                    if redir_var and stmt.body:
+                        body_start = stmt.body[0].lineno
+                        body_end = max(getattr(s, "end_lineno", s.lineno) for s in stmt.body)
+                        self.containment_guards.append({
+                            "var_name": redir_var,
+                            "base_node": None,
+                            "scope_id": scope_id,
+                            "check_line": stmt.lineno,
+                            "start_line": body_start,
+                            "end_line": body_end,
+                            "allowed_cwes": ("CWE-601",),
+                            "guard_kind": "early_exit",
+                        })
+                    neg_redir_var = self._is_negated_safe_relative_redirect_test(stmt.test) if early_exits else None
+                    if neg_redir_var:
+                        early_guards.append((neg_redir_var, ("CWE-601",)))
                 if early_guards:
                     guard_start = (getattr(stmt, "end_lineno", None) or stmt.lineno) + 1
                     for var_name, allowed_cwes in early_guards:
@@ -23914,7 +24007,10 @@ class TaintTracker:
                         (isinstance(stmt.test, ast.UnaryOp) and isinstance(stmt.test.op, ast.Not)) or
                         (isinstance(stmt.test, ast.Compare) and any(isinstance(op, (ast.NotIn, ast.NotEq)) for op in stmt.test.ops))
                     )
-                    body_terminates = any(isinstance(s, (ast.Raise, ast.Return)) for s in stmt.body)
+                    body_terminates = any(self._stmt_always_exits(s) for s in stmt.body)
+                    allow_inverted_constant_early_exit = not (
+                        isinstance(stmt.test, ast.BoolOp) and isinstance(stmt.test.op, ast.And)
+                    )
 
                     def _expand_root_url_vars(t_name: str) -> list[str]:
                         expanded = [t_name]
@@ -23956,42 +24052,62 @@ class TaintTracker:
                         # When `if host not in ALLOWED:` terminates unconditionally
                         # via raise or return, all subsequent statements in the scope are guaranteed
                         # to execute only if containment was satisfied.
+                        guard_start = (getattr(stmt, "end_lineno", None) or stmt.lineno) + 1
+                        guard_end = block_end if block_end and block_end >= guard_start else 999999
                         for target_name, base_node in pairs:
+                            is_const_allowlist = (
+                                allow_inverted_constant_early_exit
+                                and self._is_constant_literal_collection(base_node)
+                            )
                             for var_target in _expand_root_url_vars(target_name):
-                                self.containment_guards.append({
+                                entry = {
                                     "var_name": var_target,
                                     "base_node": base_node,
                                     "scope_id": scope_id,
                                     "check_line": stmt.lineno,
-                                    "start_line": stmt.lineno + 1,
-                                    "end_line": 999999,
-                                })
+                                    "start_line": guard_start if is_const_allowlist else stmt.lineno + 1,
+                                    "end_line": guard_end if is_const_allowlist else 999999,
+                                }
+                                if is_const_allowlist:
+                                    entry["guard_kind"] = "early_exit"
+                                    entry["allowed_cwes"] = EARLY_EXIT_ALL_INJECTION_CWES
+                                self.containment_guards.append(entry)
                     elif not is_inverted and stmt.body:
                         body_start = stmt.body[0].lineno
                         body_end = max(getattr(s, "end_lineno", s.lineno) for s in stmt.body)
                         for target_name, base_node in pairs:
+                            is_const_allowlist = self._is_constant_literal_collection(base_node)
                             for var_target in _expand_root_url_vars(target_name):
-                                self.containment_guards.append({
+                                entry = {
                                     "var_name": var_target,
                                     "base_node": base_node,
                                     "scope_id": scope_id,
                                     "check_line": stmt.lineno,
                                     "start_line": body_start,
                                     "end_line": body_end,
-                                })
+                                }
+                                if is_const_allowlist:
+                                    entry["guard_kind"] = "early_exit"
+                                    entry["allowed_cwes"] = EARLY_EXIT_ALL_INJECTION_CWES
+                                self.containment_guards.append(entry)
                     elif is_inverted and stmt.orelse:
                         orelse_start = stmt.orelse[0].lineno
                         orelse_end = max(getattr(s, "end_lineno", s.lineno) for s in stmt.orelse)
                         for target_name, base_node in pairs:
+                            is_const_allowlist = self._is_constant_literal_collection(base_node)
                             for var_target in _expand_root_url_vars(target_name):
-                                self.containment_guards.append({
+                                entry = {
                                     "var_name": var_target,
                                     "base_node": base_node,
                                     "scope_id": scope_id,
                                     "check_line": stmt.lineno,
                                     "start_line": orelse_start,
                                     "end_line": orelse_end,
-                                })
+                                }
+                                if is_const_allowlist:
+                                    entry["guard_kind"] = "early_exit"
+                                    entry["allowed_cwes"] = EARLY_EXIT_ALL_INJECTION_CWES
+                                self.containment_guards.append(entry)
                 if not test_dead:
                     self.collect_statements(stmt.body, scope_id=scope_id, is_conditional=True)
                 if not test_live:

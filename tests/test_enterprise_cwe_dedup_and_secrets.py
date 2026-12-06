@@ -3289,5 +3289,268 @@ class TestV422Step4ApiAndWheelReadiness(unittest.TestCase):
             self.assertEqual(thread_locs[-1]["location"]["physicalLocation"]["region"]["startLine"], 8)
 
 
+class TestV423Step1ScanCacheAndFpPruning(unittest.TestCase):
+    """v4.2.3 Step 1: Deterministic scan cache, literal allowlist, relative redirect, and placeholder entropy pruning."""
+
+    def tearDown(self):
+        gc.collect()
+
+    def test_scan_cache_hit_speedup_parity_and_flags(self):
+        import contextlib
+        import io
+        import time
+        import cli
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            target = tmp / "app.py"
+            target.write_text(
+                "import sqlite3\n"
+                "from flask import Flask, request\n"
+                "app = Flask(__name__)\n"
+                "@app.get('/public')\n"
+                "def public_ep():\n"
+                "    uid = request.args.get('uid')\n"
+                "    q = f'SELECT * FROM users WHERE id = {uid}'\n"
+                "    return sqlite3.connect(':memory:').cursor().execute(q)\n",
+                encoding="utf-8",
+            )
+            orig_cwd = Path.cwd()
+            try:
+                os.chdir(tmp)
+                # Verify --no-cache and --clear-cache appear in scan --help
+                help_buf = io.StringIO()
+                with contextlib.redirect_stdout(help_buf):
+                    with self.assertRaises(SystemExit) as cm:
+                        cli.main(["scan", "--help"])
+                self.assertEqual(cm.exception.code, 0)
+                self.assertIn("--no-cache", help_buf.getvalue())
+                self.assertIn("--clear-cache", help_buf.getvalue())
+
+                # Cold scan populates .tcs_cache.json
+                t0 = time.perf_counter()
+                out1 = io.StringIO()
+                with contextlib.redirect_stdout(out1):
+                    rc1 = cli.main(["scan", "app.py", "--format", "json"])
+                cold_s = time.perf_counter() - t0
+                payload1 = json.loads(out1.getvalue())
+
+                cache_file = tmp / ".tcs_cache.json"
+                self.assertTrue(cache_file.is_file())
+                self.assertEqual(rc1, 1)
+
+                # Warm cache hit produces identical findings & exposure faster
+                t1 = time.perf_counter()
+                out2 = io.StringIO()
+                with contextlib.redirect_stdout(out2):
+                    rc2 = cli.main(["scan", "app.py", "--format", "json"])
+                warm_s = time.perf_counter() - t1
+                payload2 = json.loads(out2.getvalue())
+
+                self.assertEqual(rc2, rc1)
+                self.assertEqual(payload2["execution_mode"], "cached")
+                self.assertEqual(payload2["findings"], payload1["findings"])
+                self.assertLess(warm_s, cold_s, f"Expected cache hit ({warm_s:.4f}s) < cold ({cold_s:.4f}s)")
+
+                # --no-cache bypasses cache
+                out3 = io.StringIO()
+                with contextlib.redirect_stdout(out3):
+                    rc3 = cli.main(["scan", "app.py", "--format", "json", "--no-cache"])
+                payload3 = json.loads(out3.getvalue())
+                self.assertEqual(rc3, rc1)
+                self.assertNotEqual(payload3["execution_mode"], "cached")
+                self.assertEqual(payload3["findings"], payload1["findings"])
+
+                # --clear-cache clears prior cache before scanning
+                out4 = io.StringIO()
+                with contextlib.redirect_stdout(out4):
+                    rc4 = cli.main(["scan", "app.py", "--format", "json", "--clear-cache"])
+                payload4 = json.loads(out4.getvalue())
+                self.assertEqual(rc4, rc1)
+                self.assertNotEqual(payload4["execution_mode"], "cached")
+                self.assertEqual(payload4["findings"], payload1["findings"])
+            finally:
+                os.chdir(orig_cwd)
+
+    def test_constant_literal_allowlist_guard_and_zero_fn_dynamic_list(self):
+        # 1. Safe constant literal allowlist in `if role in ("user", "guest"):` suppresses FP
+        safe_if = (
+            "import sqlite3\n"
+            "from flask import Flask, request\n"
+            "app = Flask(__name__)\n"
+            "@app.get('/users')\n"
+            "def list_users():\n"
+            "    role = request.args.get('role')\n"
+            "    if role in ('user', 'guest'):\n"
+            "        return sqlite3.connect(':memory:').cursor().execute(f\"SELECT * FROM u WHERE role = '{role}'\")\n"
+            "    return 'denied', 403\n"
+        )
+        self.assertNotIn("CWE-89", _cwes_in_tracker(safe_if, "allow_if.py"))
+
+        # 2. Safe constant literal set + early-exit `if role not in {"user", "guest"}: raise` suppresses FP
+        safe_early = (
+            "import sqlite3\n"
+            "from flask import Flask, request\n"
+            "app = Flask(__name__)\n"
+            "@app.get('/users')\n"
+            "def list_users_early():\n"
+            "    role = request.args.get('role')\n"
+            "    if role not in {'user', 'guest'}:\n"
+            "        raise ValueError('invalid role')\n"
+            "    return sqlite3.connect(':memory:').cursor().execute(f\"SELECT * FROM u WHERE role = '{role}'\")\n"
+        )
+        self.assertNotIn("CWE-89", _cwes_in_tracker(safe_early, "allow_early.py"))
+
+        # 3. 0-FN Lock: non-literal dynamic collection MUST still catch CWE-89
+        vuln_dynamic = (
+            "import sqlite3\n"
+            "from flask import Flask, request\n"
+            "app = Flask(__name__)\n"
+            "@app.get('/users')\n"
+            "def list_users_dyn(dynamic_roles):\n"
+            "    role = request.args.get('role')\n"
+            "    if role in dynamic_roles:\n"
+            "        return sqlite3.connect(':memory:').cursor().execute(f\"SELECT * FROM u WHERE role = '{role}'\")\n"
+            "    return 'denied', 403\n"
+        )
+        self.assertIn("CWE-89", _cwes_in_tracker(vuln_dynamic, "dyn_list.py"))
+
+    def test_safe_relative_redirect_guard_and_zero_fn_unguarded(self):
+        # 1. `if url.startswith("/") and not url.startswith("//"):` suppresses CWE-601
+        safe_if = (
+            "from flask import Flask, request, redirect\n"
+            "app = Flask(__name__)\n"
+            "@app.get('/go')\n"
+            "def go():\n"
+            "    url = request.args.get('next', '/')\n"
+            "    if url.startswith('/') and not url.startswith('//'):\n"
+            "        return redirect(url)\n"
+            "    return redirect('/')\n"
+        )
+        self.assertNotIn("CWE-601", _cwes_in_tracker(safe_if, "redir_safe.py"))
+
+        # 2. Early-exit `if not url.startswith("/") or url.startswith(("//", "/\\")): abort(400)` suppresses CWE-601
+        safe_early = (
+            "from flask import Flask, request, redirect, abort\n"
+            "app = Flask(__name__)\n"
+            "@app.get('/go2')\n"
+            "def go2():\n"
+            "    url = request.args.get('next', '/')\n"
+            "    if not url.startswith('/') or url.startswith(('//', '/\\\\')):\n"
+            "        abort(400)\n"
+            "    return redirect(url)\n"
+        )
+        self.assertNotIn("CWE-601", _cwes_in_tracker(safe_early, "redir_early.py"))
+
+        # 3. 0-FN Lock: unguarded redirect(url) stays caught
+        vuln_redir = (
+            "from flask import Flask, request, redirect\n"
+            "app = Flask(__name__)\n"
+            "@app.get('/go3')\n"
+            "def go3():\n"
+            "    url = request.args.get('next', '/')\n"
+            "    return redirect(url)\n"
+        )
+        self.assertIn("CWE-601", _cwes_in_tracker(vuln_redir, "redir_vuln.py"))
+
+    def test_secret_placeholder_entropy_filter_preserves_real_tokens(self):
+        from secret_filters import FilterConfig, filter_findings
+        from secret_scanner import SecretFinding
+
+        cfg = FilterConfig()
+        placeholders = [
+            SecretFinding(
+                secret_type="hardcoded_credential_variable",
+                masked_value="your_api_key_placeholder_12345",
+                file="src/settings.py",
+                line_number=10,
+                column_start=1,
+                column_end=35,
+                confidence="HIGH",
+                detector="ast_heuristic",
+                context='API_KEY = "your_api_key_placeholder_12345"',
+                proof_type="ENTROPY",
+            ),
+            SecretFinding(
+                secret_type="generic_secret",
+                masked_value="changeme_token_987654",
+                file="src/settings.py",
+                line_number=11,
+                column_start=1,
+                column_end=25,
+                confidence="HIGH",
+                detector="entropy",
+                context='TOKEN = "changeme_token_987654"',
+                proof_type="ENTROPY",
+            ),
+            SecretFinding(
+                secret_type="generic_secret",
+                masked_value="aaaaaaaaaaaaaaaaaaaa",
+                file="src/settings.py",
+                line_number=12,
+                column_start=1,
+                column_end=25,
+                confidence="HIGH",
+                detector="entropy",
+                context='KEY = "aaaaaaaaaaaaaaaaaaaa"',
+                proof_type="ENTROPY",
+            ),
+        ]
+        self.assertEqual(filter_findings(placeholders, file_path="src/settings.py", config=cfg), [])
+
+        real_findings = [
+            SecretFinding(
+                secret_type="aws_access_key",
+                masked_value="AKIA************PROD",
+                file="src/settings.py",
+                line_number=20,
+                column_start=1,
+                column_end=25,
+                confidence="HIGH",
+                detector="aws_access_key",
+                context='AWS_KEY = "AKIA************PROD"',
+                proof_type="PATTERN_MATCH",
+            ),
+            SecretFinding(
+                secret_type="github_token",
+                masked_value="ghp_********************************1234",
+                file="src/settings.py",
+                line_number=21,
+                column_start=1,
+                column_end=45,
+                confidence="HIGH",
+                detector="github_token",
+                context='GH_TOKEN = "ghp_********************************1234"',
+                proof_type="PATTERN_MATCH",
+            ),
+            SecretFinding(
+                secret_type="openai_api_key",
+                masked_value="sk-proj-****************************abcd",
+                file="src/settings.py",
+                line_number=22,
+                column_start=1,
+                column_end=45,
+                confidence="HIGH",
+                detector="openai_api_key",
+                context='OPENAI = "sk-proj-****************************abcd"',
+                proof_type="PATTERN_MATCH",
+            ),
+            SecretFinding(
+                secret_type="private_key",
+                masked_value="-----BEGIN RSA PRIVATE KEY-----****",
+                file="src/settings.py",
+                line_number=23,
+                column_start=1,
+                column_end=40,
+                confidence="HIGH",
+                detector="private_key",
+                context='PRIV = "-----BEGIN RSA PRIVATE KEY-----****"',
+                proof_type="PATTERN_MATCH",
+            ),
+        ]
+        retained = filter_findings(real_findings, file_path="src/settings.py", config=cfg)
+        self.assertEqual([f.secret_type for f in retained], ["aws_access_key", "github_token", "openai_api_key", "private_key"])
+
+
 if __name__ == "__main__":
     unittest.main()

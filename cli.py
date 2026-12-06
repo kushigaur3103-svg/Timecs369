@@ -48,6 +48,7 @@ from tcs_config import load_config
 from remediation.patch_engine import RemediationEngine, validate_autofix_splice
 from sarif_adapter import _build_code_flows, bound_sarif_document
 from sarif_exporter import atomic_write_text
+from scan_cache import ScanCache, canonical_options_hash, compute_cache_key
 
 try:
     from js_scanner import (
@@ -839,7 +840,7 @@ def _collect_auxiliary_files(scan_path, exclude_patterns=None, config_excludes=N
     return templates, iac, manifests, secrets, aux_scopes
 
 
-def _imported_root_index(tracker):
+def _imported_root_index(tracker, files=None):
     """One import walk -> (first-wins roots map, every importer per root sorted by file, line).
 
     Reuses the ``tracker.modules`` trees instead of re-reading or re-parsing anything, so the
@@ -852,18 +853,22 @@ def _imported_root_index(tracker):
     roots = {}
     hits = {}
     if tracker is None:
-        return roots, hits
-    paths = getattr(tracker, "file_paths", {}) or {}
-    sources = getattr(tracker, "files", {}) or {}
-    modules = getattr(tracker, "modules", {}) or {}
-    if modules:
-        trees = modules.items()
+        if not files:
+            return roots, hits
+        paths = {fpath: fpath for fpath in files}
+        trees = files.items()
     else:
-        trees = (
-            (module, sources.get(path))
-            for module, path in paths.items()
-            if sources.get(path)
-        )
+        paths = getattr(tracker, "file_paths", {}) or {}
+        sources = getattr(tracker, "files", {}) or {}
+        modules = getattr(tracker, "modules", {}) or {}
+        if modules:
+            trees = modules.items()
+        else:
+            trees = (
+                (module, sources.get(path))
+                for module, path in paths.items()
+                if sources.get(path)
+            )
     for module, tree_or_source in trees:
         tree = tree_or_source
         if not isinstance(tree, ast.AST):
@@ -2373,6 +2378,42 @@ def _maybe_warn_js_ts(args):
     warn_js_ts_unavailable()
 
 
+def _run_cached_aux_scope(cache, use_cache, items, scope_kind, options_hash, engine_version, scanner_fn):
+    """Run an auxiliary per-file scanner with content-hash caching."""
+    if not items:
+        return []
+    if not use_cache:
+        return scanner_fn(items)
+    cached_findings = []
+    misses = {}
+    miss_keys = {}
+    for fpath, source in items.items():
+        key = compute_cache_key(
+            source.encode("utf-8", errors="replace"),
+            options_hash,
+            engine_version,
+            scope_kind=scope_kind,
+            file_key=fpath,
+        )
+        entry = cache.get(key)
+        if entry is not None:
+            cached_findings.extend(entry.get("findings", []))
+        else:
+            misses[fpath] = source
+            miss_keys[fpath] = key
+    if not misses:
+        return cached_findings
+    fresh = scanner_fn(misses)
+    by_file = {}
+    for row in fresh:
+        rf = str(row.get("file", "")).replace("\\", "/")
+        by_file.setdefault(rf, []).append(row)
+    for fpath, key in miss_keys.items():
+        norm_path = str(fpath).replace("\\", "/")
+        cache.set(key, {"findings": by_file.get(norm_path, [])})
+    return [*cached_findings, *fresh]
+
+
 def _scan(args):
     scope = args.scope
     # The quality-gate spec is validated before any work happens: a malformed gate is a CLI usage
@@ -2405,6 +2446,31 @@ def _scan(args):
         # Root configuration is optional and read from the working directory only, so a
         # checkout without `.tcs.yaml` keeps the byte-identical default scan.
         config = load_config()
+        _parser_mode = _parse_parser_arg(getattr(args, "parser", None))
+        cache = ScanCache()
+        if getattr(args, "clear_cache", False):
+            cache.clear()
+        use_cache = (
+            not bool(getattr(args, "no_cache", False))
+            and line_ranges is None
+            and not getattr(args, "diff", None)
+        )
+        policy_digest = ""
+        if config is not None:
+            raw_cfg = getattr(config, "raw", None) or getattr(config, "__dict__", {})
+            try:
+                policy_digest = hashlib.sha256(
+                    json.dumps(raw_cfg, sort_keys=True, default=str).encode("utf-8")
+                ).hexdigest()
+            except Exception:
+                policy_digest = str(config)
+        cache_options_hash = canonical_options_hash({
+            "parser": _parser_mode,
+            "audit_all": bool(getattr(args, "audit_all", False)),
+            "scope": scope,
+            "policy_digest": policy_digest,
+        })
+        cache_engine_version = _resolve_cli_version()
         # Collected keys are spelled relative to the working directory, so the root is
         # resolved once here and reused by every `.tcs.yaml` match below.
         _config_root = _file_key(args.path, Path.cwd().resolve())
@@ -2477,37 +2543,79 @@ def _scan(args):
             for worker_id in range(workers if files else 0):
                 banner.print_worker(worker_id, "ready", stream=sys.stderr)
         started = time.perf_counter()
+        python_cache_hit = False
+        cached_skipped = {}
         if files:
             _PARTIAL["files"] = files
-            _parser_mode = _parse_parser_arg(getattr(args, "parser", None))
-            # Default mode keeps the progress line byte-for-byte as it was; a chosen mode names itself,
-            # because "with 8 worker(s)" is not what `treesitter` is doing (it runs single-process).
-            _progress(f"parsing {len(files)} python file(s) with {workers} worker(s)"
-                      + ("" if _parser_mode == DEFAULT_PARSER_MODE else f", parser={_parser_mode}")
-                      + (f", low_ram_wave_size={low_ram_wave_size}"
-                         if low_ram_wave_size is not None else ""))
-            tracker = TaintTracker(
-                files=files,
-                max_workers=workers,
-                parser_mode=_parser_mode,
-                audit_all=getattr(args, "audit_all", False),
-                low_ram_wave_size=low_ram_wave_size,
-            )
-            _PARTIAL["tracker"] = tracker
-            _clock.mark("Parse+Init")
-            for fpath, reason in sorted(tracker.skipped_files.items()):
-                print(f"Warning: skipping unparseable file {fpath}: {reason}", file=sys.stderr)
-            try:
-                _, _, edges = tracker.analyze()
-                _clock.mark("Analyze")
-                ast_findings = _findings_for(tracker, edges)
-            except Exception as exc:
-                print(f"Warning: analyzer error during scan ({type(exc).__name__}: {exc}); "
-                      f"continuing with partial findings", file=sys.stderr)
-                _clock.mark("Analyze")
-                ast_findings = _partial_findings()
-            _clock.mark("ASTFindings")
-            _progress(f"parsed + traced, {len(ast_findings)} AST finding(s) so far")
+            py_cache_keys = {}
+            if use_cache:
+                cached_entries = {}
+                for fpath, source in files.items():
+                    ck = compute_cache_key(
+                        source.encode("utf-8", errors="replace"),
+                        cache_options_hash,
+                        cache_engine_version,
+                        scope_kind="python",
+                        file_key=fpath,
+                    )
+                    py_cache_keys[fpath] = ck
+                    entry = cache.get(ck)
+                    if entry is not None:
+                        cached_entries[fpath] = entry
+                if len(cached_entries) == len(files):
+                    python_cache_hit = True
+                    ast_findings = []
+                    for fpath in sorted(files):
+                        entry = cached_entries[fpath]
+                        if entry.get("skipped_reason"):
+                            cached_skipped[fpath] = entry["skipped_reason"]
+                            print(f"Warning: skipping unparseable file {fpath}: {entry['skipped_reason']}",
+                                  file=sys.stderr)
+                        ast_findings.extend(entry.get("findings", []))
+                    ast_findings.sort(key=lambda item: (item["file"], item["line"], item["cwe"]))
+                    _clock.mark("Parse+Init")
+                    _clock.mark("Analyze")
+                    _clock.mark("ASTFindings")
+                    _progress(f"cache hit for {len(files)} python file(s), {len(ast_findings)} AST finding(s)")
+            if not python_cache_hit:
+                # Default mode keeps the progress line byte-for-byte as it was; a chosen mode names itself,
+                # because "with 8 worker(s)" is not what `treesitter` is doing (it runs single-process).
+                _progress(f"parsing {len(files)} python file(s) with {workers} worker(s)"
+                          + ("" if _parser_mode == DEFAULT_PARSER_MODE else f", parser={_parser_mode}")
+                          + (f", low_ram_wave_size={low_ram_wave_size}"
+                             if low_ram_wave_size is not None else ""))
+                tracker = TaintTracker(
+                    files=files,
+                    max_workers=workers,
+                    parser_mode=_parser_mode,
+                    audit_all=getattr(args, "audit_all", False),
+                    low_ram_wave_size=low_ram_wave_size,
+                )
+                _PARTIAL["tracker"] = tracker
+                _clock.mark("Parse+Init")
+                for fpath, reason in sorted(tracker.skipped_files.items()):
+                    print(f"Warning: skipping unparseable file {fpath}: {reason}", file=sys.stderr)
+                try:
+                    _, _, edges = tracker.analyze()
+                    _clock.mark("Analyze")
+                    ast_findings = _findings_for(tracker, edges)
+                    if use_cache:
+                        by_file = {}
+                        for row in ast_findings:
+                            by_file.setdefault(str(row.get("file", "")).replace("\\", "/"), []).append(row)
+                        for fpath, ck in py_cache_keys.items():
+                            norm_f = str(fpath).replace("\\", "/")
+                            cache.set(ck, {
+                                "findings": by_file.get(norm_f, []),
+                                "skipped_reason": tracker.skipped_files.get(fpath),
+                            })
+                except Exception as exc:
+                    print(f"Warning: analyzer error during scan ({type(exc).__name__}: {exc}); "
+                          f"continuing with partial findings", file=sys.stderr)
+                    _clock.mark("Analyze")
+                    ast_findings = _partial_findings()
+                _clock.mark("ASTFindings")
+                _progress(f"parsed + traced, {len(ast_findings)} AST finding(s) so far")
         else:
             ast_findings = []
             _clock.mark("Parse+Init")
@@ -2519,7 +2627,11 @@ def _scan(args):
         for aux_scope in aux_scopes.values():
             aux_file_counts[aux_scope] += 1
         file_counts = {
-            "python": getattr(tracker, "analyzed_module_count", len(tracker.modules)) if tracker else 0,
+            "python": (
+                len(files) - len(cached_skipped)
+                if python_cache_hit
+                else (getattr(tracker, "analyzed_module_count", len(tracker.modules)) if tracker else 0)
+            ),
             "docker": aux_file_counts["docker"],
             "iac": aux_file_counts["iac"],
             "sca": aux_file_counts["sca"],
@@ -2530,8 +2642,11 @@ def _scan(args):
         parse_stats = getattr(tracker, "parse_stats", None) or {}
         python_discovered = parse_stats.get("discovered", len(files))
         fast_path_skipped_files = parse_stats.get("fast_path_skipped", 0)
-        unparseable_files = parse_stats.get(
-            "unparseable", len(tracker.skipped_files) if tracker else 0)
+        unparseable_files = (
+            len(cached_skipped)
+            if python_cache_hit
+            else parse_stats.get("unparseable", len(tracker.skipped_files) if tracker else 0)
+        )
         scope_breakdown = {
             "python": {
                 "discovered": python_discovered,
@@ -2572,26 +2687,48 @@ def _scan(args):
             if key in parse_stats
         }
         # The engine attribute is the authority; parse_stats carries it only when a tracker ran.
-        parse_governor.setdefault("execution_mode", getattr(tracker, "execution_mode", "not_started"))
+        parse_governor.setdefault(
+            "execution_mode",
+            "cached" if python_cache_hit else getattr(tracker, "execution_mode", "not_started"),
+        )
         parse_governor.setdefault("parallel_fallback_reason",
                                   getattr(tracker, "parallel_fallback_reason", None))
         # The legacy auditor keeps owning every CWE-1357 row and the Dockerfile CWE-250/CWE-269
         # pair, byte-identical. The modular scanners add the container and CI/IaC rule families on
         # top and are handed the legacy rows so one root-user defect is never booked twice.
-        legacy_iac = audit_iac_files(iac, audit_all=getattr(args, "audit_all", False))
+        audit_all_flag = getattr(args, "audit_all", False)
+        iac_findings = _run_cached_aux_scope(
+            cache, use_cache, iac, "iac", cache_options_hash, cache_engine_version,
+            lambda sub_iac: _merge_findings(
+                legacy := audit_iac_files(sub_iac, audit_all=audit_all_flag),
+                audit_security_files(sub_iac, legacy_findings=legacy),
+            ),
+        )
+        template_findings = _run_cached_aux_scope(
+            cache, use_cache, templates, "html", cache_options_hash, cache_engine_version,
+            audit_templates,
+        )
+        secret_findings = _run_cached_aux_scope(
+            cache, use_cache, secrets, "secrets", cache_options_hash, cache_engine_version,
+            audit_secret_files,
+        )
         sca_findings = audit_sca_files(manifests)
         if sca_findings:
             # The import walk is paid for only when a vulnerable pin exists, so a Python-only tree
             # -- every latency gate's workload -- does no extra work at all.
-            sca_roots, sca_root_hits = _imported_root_index(tracker)
+            sca_roots, sca_root_hits = _imported_root_index(tracker, files=files)
             tag_reachability(sca_findings, sca_roots, root_hits=sca_root_hits)
+        if use_cache:
+            try:
+                cache.save()
+            except OSError:
+                pass
         findings = _merge_findings(
             ast_findings,
-            audit_templates(templates),
-            legacy_iac,
-            audit_security_files(iac, legacy_findings=legacy_iac),
+            template_findings,
+            iac_findings,
             sca_findings,
-            audit_secret_files(secrets),
+            secret_findings,
         )
         findings = consolidate_findings(findings)
         # Template/IaC auditors report a structural match and no data-flow provenance, which
@@ -3252,6 +3389,14 @@ def main(argv=None):
         help="Full audit: --include-hygiene --include-tests --include-vendor --include-unreachable "
              "--min-severity low --min-confidence low. Restores the complete emission set across "
              "terminal, JSON and SARIF",
+    )
+    scan_parser.add_argument(
+        "--no-cache", dest="no_cache", action="store_true", default=False,
+        help="Disable the deterministic content-hash scan cache (.tcs_cache.json) for this run",
+    )
+    scan_parser.add_argument(
+        "--clear-cache", dest="clear_cache", action="store_true", default=False,
+        help="Clear the deterministic content-hash scan cache (.tcs_cache.json) before scanning",
     )
     compare_parser = commands.add_parser("compare", help="Compare TimeCodeSecurity findings with Semgrep or Bandit")
     compare_parser.add_argument("path", type=Path, help="Python file or directory to compare")

@@ -26,7 +26,7 @@ timecode = "cli:main"
 tcsec = "cli:main"
 
 [tool.setuptools]
-py-modules = ["ast_scanner","banner","ci_reporter","cli","cross_file_engine","diff_scan","function_summarizer","html_auditor","iac_auditor","js_scanner","master_rules_bank","rule_engine","sarif_adapter","sarif_exporter","secret_scanner","suppression_resolver","symbol_indexer","tcs_config"]
+py-modules = ["ast_scanner","banner","ci_reporter","cli","cross_file_engine","diff_scan","function_summarizer","html_auditor","iac_auditor","js_scanner","master_rules_bank","rule_engine","sarif_adapter","sarif_exporter","scan_cache","secret_scanner","suppression_resolver","symbol_indexer","tcs_config"]
 packages = ["remediation","scanners","tcs","tcs.analysis"]
 
 [tool.pytest.ini_options]

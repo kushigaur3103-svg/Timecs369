@@ -80,3 +80,8 @@ Save policy options in the repository root `.tcs.yaml` under a `policy:` block (
 - `timecs --version` / `timecs -V`: Print the installed `timecs` package version and exit `0`.
 - **Route-Exposure Triage (`exposure`)**: JSON and SARIF outputs classify findings as `EXPOSED_PUBLIC_ROUTE`, `AUTH_PROTECTED_ROUTE`, or `INTERNAL_NON_WEB`.
 - **SARIF 2.1.0 `codeFlows`**: `timecs scan <path> --sarif out.sarif` emits source-to-sink `codeFlows` traces alongside exact sink `locations`.
+
+## Deterministic Content-Hash Scan Cache (v4.2.3+)
+- Unchanged files automatically reuse per-file findings from `.tcs_cache.json` (keyed by SHA-256 of file bytes, canonical scan options/policy hash, and engine version) for identical findings, exposure tags, and exit codes.
+- `--no-cache`: Disable reading from or writing to `.tcs_cache.json` for a single `timecs scan` run.
+- `--clear-cache`: Clear `.tcs_cache.json` before running `timecs scan`.

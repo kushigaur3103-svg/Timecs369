@@ -84,6 +84,37 @@ def _compile_allowlist(patterns: Tuple[str, ...]) -> Tuple[re.Pattern, ...]:
 _GITLEAKS_EXEMPT_TYPES = frozenset(
     {"private_key", "jwt_token", "slack_webhook_url", "database_connection_string"}
 )
+_REAL_PREFIX_SECRET_TYPES = frozenset(
+    {
+        "aws_access_key",
+        "aws_secret_key",
+        "github_token",
+        "stripe_key",
+        "slack_token",
+        "slack_webhook_url",
+        "private_key",
+        "jwt_token",
+    }
+)
+_REAL_PREFIX_VALUES = (
+    "AKIA",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "sk-",
+    "sk_live_",
+    "sk_test_",
+    "pk_live_",
+    "pk_test_",
+    "-----BEGIN",
+)
+_OBVIOUS_PLACEHOLDER_RE = re.compile(
+    r"(?i)(?:changeme|change_me|your_api_key|replace_me|example|dummy|test_token)"
+)
+_REPEATED_CHAR_RUN_RE = re.compile(r"([A-Za-z0-9])\1{5,}")
 
 
 @dataclass
@@ -353,6 +384,25 @@ def _is_allowlisted(finding: SecretFinding, file_path: str, config: FilterConfig
     return bool(candidates.intersection(config.allowlisted_entries))
 
 
+def _is_obvious_placeholder_entropy(finding: SecretFinding, config: FilterConfig) -> bool:
+    """Suppress generic/high-entropy placeholder values while leaving real prefix rules untouched."""
+    if not config.ignore_dummies:
+        return False
+    if finding.secret_type in _REAL_PREFIX_SECRET_TYPES:
+        return False
+    mv = (finding.masked_value or "").strip()
+    if not mv or mv.startswith(_REAL_PREFIX_VALUES):
+        return False
+    if _OBVIOUS_PLACEHOLDER_RE.search(mv):
+        return True
+    if _REPEATED_CHAR_RUN_RE.search(mv):
+        return True
+    non_star = [ch for ch in mv if ch != "*"]
+    if len(non_star) >= 6 and len(set(non_star)) <= 2:
+        return True
+    return False
+
+
 def evaluate_findings(
     findings: List[SecretFinding],
     file_path: str,
@@ -387,7 +437,7 @@ def evaluate_findings(
             continue
 
         # 2. Dummy / Placeholder values
-        if _is_dummy_value(f, config):
+        if _is_dummy_value(f, config) or _is_obvious_placeholder_entropy(f, config):
             suppressed.append(
                 SuppressedFinding(
                     finding=f,
