@@ -1,8 +1,11 @@
 """Regression suite for enterprise CWE coverage, 0-FP guards, dedup/consolidation parity, and secret scanning."""
 from __future__ import annotations
 
+import gc
+import json
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -2774,6 +2777,225 @@ class TestV422Step2ComplianceAndAutofix(unittest.TestCase):
         self.assertIsNone(
             cli._generate_autofix({"file": "bad.py", "line": 2, "cwe": "CWE-89"}, unpatchable, "bad.py", engine=engine)
         )
+
+
+class TestV422Step3GitHubPrBot(unittest.TestCase):
+    """v4.2.2 Step 3: GitHub PR bot HMAC, traversal, cleanup, and exposure triage tests."""
+
+    def setUp(self):
+        from github_app_integration import pr_bot
+
+        self.pr_bot = pr_bot
+        self._had_secret_key = "GITHUB_WEBHOOK_SECRET" in pr_bot.app.config
+        self._prev_secret = pr_bot.app.config.get("GITHUB_WEBHOOK_SECRET")
+        pr_bot.app.config["TESTING"] = True
+        pr_bot.app.config["GITHUB_WEBHOOK_SECRET"] = "unit-test-webhook-secret"
+        self.client = pr_bot.app.test_client()
+
+    def tearDown(self):
+        if self._had_secret_key:
+            self.pr_bot.app.config["GITHUB_WEBHOOK_SECRET"] = self._prev_secret
+        else:
+            self.pr_bot.app.config.pop("GITHUB_WEBHOOK_SECRET", None)
+        gc.collect()
+
+    @staticmethod
+    def _sign(body: bytes, secret: str = "unit-test-webhook-secret") -> str:
+        import hashlib
+        import hmac
+
+        return "sha256=" + hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+
+    def test_hmac_verification_malformed_and_event_filtering(self):
+        ping_body = b'{"zen": "Keep it logically awesome."}'
+        # Missing signature -> 401
+        r_missing = self.client.post(
+            "/webhook/github",
+            data=ping_body,
+            headers={"X-GitHub-Event": "ping"},
+            content_type="application/json",
+        )
+        self.assertEqual(r_missing.status_code, 401)
+        self.assertNotIn("unit-test-webhook-secret", r_missing.get_data(as_text=True))
+
+        # Invalid signature -> 401
+        r_bad_sig = self.client.post(
+            "/webhook/github",
+            data=ping_body,
+            headers={"X-GitHub-Event": "ping", "X-Hub-Signature-256": "sha256=0000"},
+            content_type="application/json",
+        )
+        self.assertEqual(r_bad_sig.status_code, 401)
+
+        # Valid signature + ping -> 200 ignored
+        r_ping = self.client.post(
+            "/webhook/github",
+            data=ping_body,
+            headers={"X-GitHub-Event": "ping", "X-Hub-Signature-256": self._sign(ping_body)},
+            content_type="application/json",
+        )
+        self.assertEqual(r_ping.status_code, 200)
+        self.assertEqual(r_ping.get_json()["event"], "ping")
+
+        # Unsupported event (push) -> 200 ignored
+        push_body = b'{"ref": "refs/heads/main"}'
+        r_push = self.client.post(
+            "/webhook/github",
+            data=push_body,
+            headers={"X-GitHub-Event": "push", "X-Hub-Signature-256": self._sign(push_body)},
+            content_type="application/json",
+        )
+        self.assertEqual(r_push.status_code, 200)
+        self.assertEqual(r_push.get_json()["status"], "ignored")
+
+        # Malformed JSON -> 400 (never 500)
+        bad_json = b"{not-valid-json"
+        r_malformed = self.client.post(
+            "/webhook/github",
+            data=bad_json,
+            headers={"X-GitHub-Event": "pull_request", "X-Hub-Signature-256": self._sign(bad_json)},
+            content_type="application/json",
+        )
+        self.assertEqual(r_malformed.status_code, 400)
+
+        # Missing pull_request/repository metadata -> 400
+        incomplete = json.dumps({"action": "opened"}).encode("utf-8")
+        r_missing_meta = self.client.post(
+            "/webhook/github",
+            data=incomplete,
+            headers={"X-GitHub-Event": "pull_request", "X-Hub-Signature-256": self._sign(incomplete)},
+            content_type="application/json",
+        )
+        self.assertEqual(r_missing_meta.status_code, 400)
+
+    def test_path_traversal_blocking_and_tempfile_cleanup(self):
+        self.assertIsNone(self.pr_bot.sanitize_pr_file_path("../../etc/passwd"))
+        self.assertIsNone(self.pr_bot.sanitize_pr_file_path("/etc/shadow"))
+        self.assertIsNone(self.pr_bot.sanitize_pr_file_path(r"C:\Windows\win.ini"))
+        self.assertIsNone(self.pr_bot.sanitize_pr_file_path("src/../../evil.py"))
+        self.assertEqual(self.pr_bot.sanitize_pr_file_path("src/app.py"), "src/app.py")
+
+        traversal_payload = json.dumps({
+            "action": "opened",
+            "pull_request": {"number": 7},
+            "repository": {"full_name": "acme/web"},
+            "files": [{"filename": "../../etc/evil.py", "content": "x = 1\n"}],
+        }).encode("utf-8")
+        r_trav = self.client.post(
+            "/webhook/github",
+            data=traversal_payload,
+            headers={"X-GitHub-Event": "pull_request", "X-Hub-Signature-256": self._sign(traversal_payload)},
+            content_type="application/json",
+        )
+        self.assertEqual(r_trav.status_code, 400)
+        self.assertEqual(r_trav.get_json()["reason"], "blocked_path_traversal")
+
+        # Unified diff with path traversal -> 400
+        diff_trav_payload = json.dumps({
+            "action": "opened",
+            "pull_request": {"number": 8},
+            "repository": {"full_name": "acme/web"},
+            "diff": "+++ b/../../evil.py\n@@ -1,1 +1,1 @@\n+x = 1\n",
+        }).encode("utf-8")
+        r_diff_trav = self.client.post(
+            "/webhook/github",
+            data=diff_trav_payload,
+            headers={"X-GitHub-Event": "pull_request", "X-Hub-Signature-256": self._sign(diff_trav_payload)},
+            content_type="application/json",
+        )
+        self.assertEqual(r_diff_trav.status_code, 400)
+        self.assertEqual(r_diff_trav.get_json()["reason"], "blocked_path_traversal")
+
+        # Verify scan_pr_workspace cleans up tempfile.mkdtemp workspace in finally
+        created_dirs = []
+        orig_mkdtemp = tempfile.mkdtemp
+
+        def _tracking_mkdtemp(*args, **kwargs):
+            d = orig_mkdtemp(*args, **kwargs)
+            created_dirs.append(Path(d))
+            return d
+
+        orig_temp_mkdtemp = self.pr_bot.tempfile.mkdtemp
+        self.pr_bot.tempfile.mkdtemp = _tracking_mkdtemp
+        try:
+            self.pr_bot.scan_pr_workspace({"clean_mod.py": "def add(a: int, b: int) -> int:\n    return a + b\n"})
+        finally:
+            self.pr_bot.tempfile.mkdtemp = orig_temp_mkdtemp
+
+        self.assertEqual(len(created_dirs), 1)
+        self.assertFalse(created_dirs[0].exists())
+
+    def test_zero_findings_and_exposed_route_prioritization_with_autofix(self):
+        # 0-finding PR -> clean 200 approval
+        clean_payload = json.dumps({
+            "action": "opened",
+            "pull_request": {"number": 10},
+            "repository": {"full_name": "acme/clean-app"},
+            "files": [
+                {
+                    "filename": "safe_math.py",
+                    "content": "def square(x: int) -> int:\n    return x * x\n",
+                }
+            ],
+        }).encode("utf-8")
+        r_clean = self.client.post(
+            "/webhook/github",
+            data=clean_payload,
+            headers={"X-GitHub-Event": "pull_request", "X-Hub-Signature-256": self._sign(clean_payload)},
+            content_type="application/json",
+        )
+        self.assertEqual(r_clean.status_code, 200)
+        clean_json = r_clean.get_json()
+        self.assertEqual(clean_json["findings_count"], 0)
+        self.assertEqual(clean_json["action_taken"], "approved_pr")
+        self.assertFalse(clean_json["fix_generated"])
+
+        # Vulnerable PR: public route CWE-502 (with autofix) + internal CWE-502
+        vuln_payload = json.dumps({
+            "action": "synchronize",
+            "pull_request": {"number": 11},
+            "repository": {"full_name": "acme/api"},
+            "files": [
+                {
+                    "filename": "internal_worker.py",
+                    "content": (
+                        "import sys, yaml\n"
+                        "def parse_cfg():\n"
+                        "    raw_yaml = sys.argv[1]\n"
+                        "    return yaml.load(raw_yaml)\n"
+                    ),
+                },
+                {
+                    "filename": "public_routes.py",
+                    "content": (
+                        "import yaml\n"
+                        "from flask import Flask, request\n"
+                        "app = Flask(__name__)\n"
+                        "@app.post('/import')\n"
+                        "def import_cfg():\n"
+                        "    payload = request.args.get('cfg')\n"
+                        "    return str(yaml.load(payload))\n"
+                    ),
+                },
+            ],
+        }).encode("utf-8")
+        r_vuln = self.client.post(
+            "/webhook/github",
+            data=vuln_payload,
+            headers={"X-GitHub-Event": "pull_request", "X-Hub-Signature-256": self._sign(vuln_payload)},
+            content_type="application/json",
+        )
+        self.assertEqual(r_vuln.status_code, 200)
+        vuln_json = r_vuln.get_json()
+        self.assertEqual(vuln_json["action_taken"], "commented_on_pr")
+        self.assertGreaterEqual(vuln_json["findings_count"], 2)
+        self.assertEqual(vuln_json["findings"][0]["exposure"], "EXPOSED_PUBLIC_ROUTE")
+        self.assertTrue(vuln_json["fix_generated"])
+        comment_body = vuln_json["comment_body"]
+        self.assertIn("[EXPOSED_PUBLIC_ROUTE]", comment_body)
+        self.assertIn("[INTERNAL_NON_WEB]", comment_body)
+        self.assertLess(comment_body.index("[EXPOSED_PUBLIC_ROUTE]"), comment_body.index("[INTERNAL_NON_WEB]"))
+        self.assertIn("yaml.safe_load", comment_body)
 
 
 if __name__ == "__main__":
