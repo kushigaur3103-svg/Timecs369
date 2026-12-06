@@ -7,7 +7,7 @@ import gc
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import signal
@@ -48,7 +48,7 @@ from tcs_config import load_config
 from remediation.patch_engine import RemediationEngine, validate_autofix_splice
 from sarif_adapter import _build_code_flows, bound_sarif_document
 from sarif_exporter import atomic_write_text
-from scan_cache import ScanCache, canonical_options_hash, compute_cache_key
+from scan_cache import ScanCache, canonical_options_hash, compute_cache_key, is_cacheable_bytes
 
 try:
     from js_scanner import (
@@ -840,6 +840,117 @@ def _collect_auxiliary_files(scan_path, exclude_patterns=None, config_excludes=N
     return templates, iac, manifests, secrets, aux_scopes
 
 
+def _iter_ast_imports(tree):
+    """Yield (lineno, level, module, names_list) for Import / ImportFrom nodes in `tree`."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            yield node.lineno, 0, None, [alias.name for alias in node.names if alias.name]
+        elif isinstance(node, ast.ImportFrom):
+            yield (
+                node.lineno,
+                int(getattr(node, "level", 0) or 0),
+                node.module,
+                [alias.name for alias in node.names if alias.name],
+            )
+
+
+def _local_import_dep_hashes(files, scan_root, preparsed_trees=None):
+    """Return {fpath: sorted [(dep_rel_path, sha256_hex), ...]} for local imports in `files`."""
+    if not files:
+        return {}
+    root_dir = scan_root.resolve() if scan_root.is_dir() else scan_root.resolve().parent
+    rel_by_path = {}
+    sha256_by_path = {}
+    mod_to_paths = {}
+    for fpath, source in files.items():
+        raw = source.encode("utf-8", errors="replace")
+        sha256_by_path[fpath] = hashlib.sha256(raw).hexdigest()
+        try:
+            rel = Path(fpath).resolve().relative_to(root_dir).as_posix()
+        except ValueError:
+            rel = str(fpath).replace("\\", "/")
+        rel_by_path[fpath] = rel
+        stem = rel[:-3] if rel.endswith(".py") else rel
+        parts = [p for p in stem.split("/") if p]
+        if parts and parts[-1] == "__init__":
+            mod_name = ".".join(parts[:-1])
+        else:
+            mod_name = ".".join(parts)
+        if mod_name:
+            mod_to_paths.setdefault(mod_name, []).append(fpath)
+
+    def _prefixes(dotted):
+        parts = [p for p in dotted.split(".") if p]
+        return [".".join(parts[:i]) for i in range(len(parts), 0, -1)]
+
+    direct_deps = {fpath: set() for fpath in files}
+    for fpath, source in files.items():
+        tree = (preparsed_trees or {}).get(fpath)
+        if not isinstance(tree, ast.AST):
+            try:
+                tree = ast.parse(source)
+            except (SyntaxError, ValueError):
+                continue
+        pkg_parts = list(PurePosixPath(rel_by_path[fpath]).parent.parts)
+        if pkg_parts == ["."]:
+            pkg_parts = []
+        candidates = set()
+        for _lineno, level, module, names in _iter_ast_imports(tree):
+            if level == 0 and module is None:
+                for nm in names:
+                    candidates.update(_prefixes(nm))
+                    if pkg_parts:
+                        candidates.update(_prefixes(".".join([*pkg_parts, nm])))
+            else:
+                if level > 0:
+                    if level - 1 > len(pkg_parts):
+                        continue
+                    base_parts = pkg_parts[:len(pkg_parts) - (level - 1)]
+                    base_mod = ".".join(base_parts)
+                else:
+                    base_mod = ""
+                full_mod = (
+                    f"{base_mod}.{module}"
+                    if (base_mod and module)
+                    else (module or base_mod)
+                )
+                if full_mod:
+                    candidates.update(_prefixes(full_mod))
+                    for nm in names:
+                        if nm != "*":
+                            candidates.add(f"{full_mod}.{nm}")
+                else:
+                    for nm in names:
+                        if nm != "*":
+                            candidates.add(nm)
+                if level == 0 and pkg_parts and module:
+                    sib_mod = ".".join([*pkg_parts, module])
+                    candidates.update(_prefixes(sib_mod))
+                    for nm in names:
+                        if nm != "*":
+                            candidates.add(f"{sib_mod}.{nm}")
+        for cand in candidates:
+            for dep_fp in mod_to_paths.get(cand, ()):
+                if dep_fp != fpath:
+                    direct_deps[fpath].add(dep_fp)
+
+    dep_hashes = {}
+    for fpath in files:
+        seen = set()
+        stack = list(direct_deps.get(fpath, ()))
+        while stack:
+            dep = stack.pop()
+            if dep in seen or dep == fpath:
+                continue
+            seen.add(dep)
+            stack.extend(direct_deps.get(dep, ()))
+        dep_hashes[fpath] = sorted(
+            (rel_by_path[dep], sha256_by_path[dep])
+            for dep in seen
+        )
+    return dep_hashes
+
+
 def _imported_root_index(tracker, files=None):
     """One import walk -> (first-wins roots map, every importer per root sorted by file, line).
 
@@ -880,22 +991,18 @@ def _imported_root_index(tracker, files=None):
             except (SyntaxError, ValueError):
                 continue
         path = str(paths.get(module, module))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                names = [alias.name for alias in node.names]
-            elif isinstance(node, ast.ImportFrom):
-                # A relative import names this project's own module, not a distribution.
-                if node.level or not node.module:
-                    continue
-                names = [node.module]
-            else:
+        for lineno, level, mod_name, names in _iter_ast_imports(tree):
+            # A relative import names this project's own module, not a distribution.
+            if level:
                 continue
+            if mod_name is not None:
+                names = [mod_name]
             for name in names:
                 root = name.split(".", 1)[0]
                 if root:
                     if root not in roots:
-                        roots[root] = (path, node.lineno)
-                    hits.setdefault(root, []).append((path, node.lineno))
+                        roots[root] = (path, lineno)
+                    hits.setdefault(root, []).append((path, lineno))
     for root in hits:
         hits[root].sort()
     return roots, hits
@@ -2388,8 +2495,12 @@ def _run_cached_aux_scope(cache, use_cache, items, scope_kind, options_hash, eng
     misses = {}
     miss_keys = {}
     for fpath, source in items.items():
+        raw_bytes = source.encode("utf-8", errors="replace")
+        if not is_cacheable_bytes(raw_bytes):
+            misses[fpath] = source
+            continue
         key = compute_cache_key(
-            source.encode("utf-8", errors="replace"),
+            raw_bytes,
             options_hash,
             engine_version,
             scope_kind=scope_kind,
@@ -2400,7 +2511,7 @@ def _run_cached_aux_scope(cache, use_cache, items, scope_kind, options_hash, eng
             cached_findings.extend(entry.get("findings", []))
         else:
             misses[fpath] = source
-            miss_keys[fpath] = key
+            miss_keys[fpath] = (key, len(raw_bytes))
     if not misses:
         return cached_findings
     fresh = scanner_fn(misses)
@@ -2408,9 +2519,9 @@ def _run_cached_aux_scope(cache, use_cache, items, scope_kind, options_hash, eng
     for row in fresh:
         rf = str(row.get("file", "")).replace("\\", "/")
         by_file.setdefault(rf, []).append(row)
-    for fpath, key in miss_keys.items():
+    for fpath, (key, raw_size) in miss_keys.items():
         norm_path = str(fpath).replace("\\", "/")
-        cache.set(key, {"findings": by_file.get(norm_path, [])})
+        cache.set(key, {"findings": by_file.get(norm_path, [])}, file_size=raw_size)
     return [*cached_findings, *fresh]
 
 
@@ -2440,6 +2551,7 @@ def _scan(args):
     # clean-default, custom or full-audit mode produced the report. stderr keeps stdout a data pipe.
     banner.badge("INF", _policy_banner(args), stream=sys.stderr)
 
+    cache = None
     try:
         line_ranges = _parse_line_ranges(getattr(args, "lines", None))
         exclude_patterns = _parse_exclude_patterns(getattr(args, "exclude", None))
@@ -2549,20 +2661,27 @@ def _scan(args):
             _PARTIAL["files"] = files
             py_cache_keys = {}
             if use_cache:
+                dep_hashes_by_path = _local_import_dep_hashes(files, args.path)
                 cached_entries = {}
+                all_cacheable = True
                 for fpath, source in files.items():
+                    raw_bytes = source.encode("utf-8", errors="replace")
+                    if not is_cacheable_bytes(raw_bytes):
+                        all_cacheable = False
+                        continue
                     ck = compute_cache_key(
-                        source.encode("utf-8", errors="replace"),
+                        raw_bytes,
                         cache_options_hash,
                         cache_engine_version,
                         scope_kind="python",
                         file_key=fpath,
+                        dep_hashes=dep_hashes_by_path.get(fpath),
                     )
-                    py_cache_keys[fpath] = ck
+                    py_cache_keys[fpath] = (ck, len(raw_bytes))
                     entry = cache.get(ck)
                     if entry is not None:
                         cached_entries[fpath] = entry
-                if len(cached_entries) == len(files):
+                if all_cacheable and len(cached_entries) == len(files):
                     python_cache_hit = True
                     ast_findings = []
                     for fpath in sorted(files):
@@ -2603,12 +2722,16 @@ def _scan(args):
                         by_file = {}
                         for row in ast_findings:
                             by_file.setdefault(str(row.get("file", "")).replace("\\", "/"), []).append(row)
-                        for fpath, ck in py_cache_keys.items():
+                        for fpath, (ck, raw_size) in py_cache_keys.items():
                             norm_f = str(fpath).replace("\\", "/")
-                            cache.set(ck, {
-                                "findings": by_file.get(norm_f, []),
-                                "skipped_reason": tracker.skipped_files.get(fpath),
-                            })
+                            cache.set(
+                                ck,
+                                {
+                                    "findings": by_file.get(norm_f, []),
+                                    "skipped_reason": tracker.skipped_files.get(fpath),
+                                },
+                                file_size=raw_size,
+                            )
                 except Exception as exc:
                     print(f"Warning: analyzer error during scan ({type(exc).__name__}: {exc}); "
                           f"continuing with partial findings", file=sys.stderr)
@@ -2723,6 +2846,8 @@ def _scan(args):
                 cache.save()
             except OSError:
                 pass
+        else:
+            cache.close()
         findings = _merge_findings(
             ast_findings,
             template_findings,
@@ -2861,6 +2986,9 @@ def _scan(args):
             available_ram_gb = 0
     except (OSError, ValueError) as exc:
         return _scan_failure(args, exc)
+    finally:
+        if cache is not None:
+            cache.close()
 
     if ux:
         banner.print_phase(4, 4, "reporting", stream=sys.stderr)
@@ -3392,11 +3520,11 @@ def main(argv=None):
     )
     scan_parser.add_argument(
         "--no-cache", dest="no_cache", action="store_true", default=False,
-        help="Disable the deterministic content-hash scan cache (.tcs_cache.json) for this run",
+        help="Disable the deterministic SQLite scan cache (scan_cache.db) for this run",
     )
     scan_parser.add_argument(
         "--clear-cache", dest="clear_cache", action="store_true", default=False,
-        help="Clear the deterministic content-hash scan cache (.tcs_cache.json) before scanning",
+        help="Clear the deterministic SQLite scan cache (scan_cache.db) before scanning",
     )
     compare_parser = commands.add_parser("compare", help="Compare TimeCodeSecurity findings with Semgrep or Bandit")
     compare_parser.add_argument("path", type=Path, help="Python file or directory to compare")

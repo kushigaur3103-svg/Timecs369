@@ -3290,9 +3290,19 @@ class TestV422Step4ApiAndWheelReadiness(unittest.TestCase):
 
 
 class TestV423Step1ScanCacheAndFpPruning(unittest.TestCase):
-    """v4.2.3 Step 1: Deterministic scan cache, literal allowlist, relative redirect, and placeholder entropy pruning."""
+    """v4.2.3 Steps 1-2: Bounded SQLite scan cache, cross-file import hashing, and pure-AST/secret FP pruning."""
+
+    def setUp(self):
+        self._cache_tmpdir = tempfile.TemporaryDirectory()
+        self._prev_cache_dir = os.environ.get("TIMECS_CACHE_DIR")
+        os.environ["TIMECS_CACHE_DIR"] = self._cache_tmpdir.name
 
     def tearDown(self):
+        if self._prev_cache_dir is None:
+            os.environ.pop("TIMECS_CACHE_DIR", None)
+        else:
+            os.environ["TIMECS_CACHE_DIR"] = self._prev_cache_dir
+        self._cache_tmpdir.cleanup()
         gc.collect()
 
     def test_scan_cache_hit_speedup_parity_and_flags(self):
@@ -3300,6 +3310,9 @@ class TestV423Step1ScanCacheAndFpPruning(unittest.TestCase):
         import io
         import time
         import cli
+
+        cache_dir = Path(self._cache_tmpdir.name)
+        expected_db = cache_dir / "scan_cache.db"
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
@@ -3327,7 +3340,7 @@ class TestV423Step1ScanCacheAndFpPruning(unittest.TestCase):
                 self.assertIn("--no-cache", help_buf.getvalue())
                 self.assertIn("--clear-cache", help_buf.getvalue())
 
-                # Cold scan populates .tcs_cache.json
+                # Cold scan populates TIMECS_CACHE_DIR/scan_cache.db and writes ZERO files in target dir
                 t0 = time.perf_counter()
                 out1 = io.StringIO()
                 with contextlib.redirect_stdout(out1):
@@ -3335,8 +3348,8 @@ class TestV423Step1ScanCacheAndFpPruning(unittest.TestCase):
                 cold_s = time.perf_counter() - t0
                 payload1 = json.loads(out1.getvalue())
 
-                cache_file = tmp / ".tcs_cache.json"
-                self.assertTrue(cache_file.is_file())
+                self.assertTrue(expected_db.is_file())
+                self.assertEqual([p.name for p in tmp.iterdir()], ["app.py"])
                 self.assertEqual(rc1, 1)
 
                 # Warm cache hit produces identical findings & exposure faster
@@ -3369,8 +3382,91 @@ class TestV423Step1ScanCacheAndFpPruning(unittest.TestCase):
                 self.assertEqual(rc4, rc1)
                 self.assertNotEqual(payload4["execution_mode"], "cached")
                 self.assertEqual(payload4["findings"], payload1["findings"])
+                self.assertEqual([p.name for p in tmp.iterdir()], ["app.py"])
             finally:
                 os.chdir(orig_cwd)
+
+    def test_scan_cache_cross_file_invalidation_and_lru_bound(self):
+        import contextlib
+        import io
+        import sqlite3
+        import cli
+        from scan_cache import ScanCache, compute_cache_key
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir)
+            a_py = proj / "A.py"
+            b_py = proj / "B.py"
+            a_src = (
+                "from flask import Flask, request\n"
+                "from B import helper\n"
+                "app = Flask(__name__)\n"
+                "@app.get('/run')\n"
+                "def run_ep():\n"
+                "    val = request.args.get('cmd')\n"
+                "    return helper(val)\n"
+            )
+            b_safe = "def helper(val):\n    return 'ok'\n"
+            a_py.write_text(a_src, encoding="utf-8")
+            b_py.write_text(b_safe, encoding="utf-8")
+
+            # 1. Cold scan (safe B.py -> clean)
+            out1 = io.StringIO()
+            with contextlib.redirect_stdout(out1):
+                rc1 = cli.main(["scan", str(proj), "--format", "json"])
+            p1 = json.loads(out1.getvalue())
+            self.assertEqual(rc1, 0)
+            self.assertEqual(p1["findings"], [])
+
+            # 2. Warm scan hits cache
+            out2 = io.StringIO()
+            with contextlib.redirect_stdout(out2):
+                rc2 = cli.main(["scan", str(proj), "--format", "json"])
+            p2 = json.loads(out2.getvalue())
+            self.assertEqual(rc2, 0)
+            self.assertEqual(p2["execution_mode"], "cached")
+
+            # Record A.py's cache key before modifying B.py
+            deps_before = cli._local_import_dep_hashes({"A.py": a_src, "B.py": b_safe}, proj)
+            key_before = compute_cache_key(a_src.encode("utf-8"), "opt", "4.2.2", "python", "A.py", deps_before["A.py"])
+
+            # 3. Modify ONLY imported B.py to introduce a cross-file CWE-78 sink
+            b_vuln = "import os\ndef helper(val):\n    os.system(val)\n    return 'ok'\n"
+            b_py.write_text(b_vuln, encoding="utf-8")
+            deps_after = cli._local_import_dep_hashes({"A.py": a_src, "B.py": b_vuln}, proj)
+            key_after = compute_cache_key(a_src.encode("utf-8"), "opt", "4.2.2", "python", "A.py", deps_after["A.py"])
+            self.assertNotEqual(key_before, key_after)
+
+            out3 = io.StringIO()
+            with contextlib.redirect_stdout(out3):
+                rc3 = cli.main(["scan", str(proj), "--format", "json"])
+            p3 = json.loads(out3.getvalue())
+            self.assertEqual(rc3, 1)
+            self.assertNotEqual(p3["execution_mode"], "cached")
+            self.assertIn("CWE-78", {f["cwe"] for f in p3["findings"]})
+
+            # 4. LRU max_entries trim keeps most-recently-accessed entries
+            lru_db = Path(self._cache_tmpdir.name) / "lru_test.db"
+            lru = ScanCache(cache_path=lru_db, max_entries=3)
+            for k in ("k1", "k2", "k3"):
+                lru.set(k, {"findings": [{"k": k}]})
+            lru.save()
+            self.assertIsNotNone(lru.get("k1"))  # refresh k1 -> k2 becomes oldest
+            lru.set("k4", {"findings": [{"k": "k4"}]})
+            lru.save()
+
+            self.assertIsNotNone(lru.get("k1"))
+            self.assertIsNone(lru.get("k2"))
+            self.assertIsNotNone(lru.get("k3"))
+            self.assertIsNotNone(lru.get("k4"))
+            lru.close()
+
+            conn = sqlite3.connect(str(lru_db))
+            try:
+                total_rows = conn.execute("SELECT COUNT(*) FROM scan_cache").fetchone()[0]
+            finally:
+                conn.close()
+            self.assertEqual(total_rows, 3)
 
     def test_constant_literal_allowlist_guard_and_zero_fn_dynamic_list(self):
         # 1. Safe constant literal allowlist in `if role in ("user", "guest"):` suppresses FP

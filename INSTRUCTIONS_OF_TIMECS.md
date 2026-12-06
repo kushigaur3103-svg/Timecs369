@@ -82,6 +82,10 @@ Save policy options in the repository root `.tcs.yaml` under a `policy:` block (
 - **SARIF 2.1.0 `codeFlows`**: `timecs scan <path> --sarif out.sarif` emits source-to-sink `codeFlows` traces alongside exact sink `locations`.
 
 ## Deterministic Content-Hash Scan Cache (v4.2.3+)
-- Unchanged files automatically reuse per-file findings from `.tcs_cache.json` (keyed by SHA-256 of file bytes, canonical scan options/policy hash, and engine version) for identical findings, exposure tags, and exit codes.
-- `--no-cache`: Disable reading from or writing to `.tcs_cache.json` for a single `timecs scan` run.
-- `--clear-cache`: Clear `.tcs_cache.json` before running `timecs scan`.
+- Unchanged files automatically reuse per-file findings from a bounded SQLite cache (`PRAGMA cache_size = -2000`, 100,000-entry LRU, 30-day TTL, skipping files > 512 KB) stored in the OS user cache directory (zero files written inside the scanned project):
+  - Windows: `%LOCALAPPDATA%/timecs/cache/scan_cache.db` (fallback `~/.cache/timecs/scan_cache.db`)
+  - Linux / macOS: `~/.cache/timecs/scan_cache.db`
+  - Override path with `TIMECS_CACHE_DIR=/path/to/dir` (writes `scan_cache.db` there).
+- Python cache keys hash `(file_bytes, local_import_dependency_hashes, canonical_scan_options_and_policy_hash, engine_version)`, so editing an imported helper file automatically invalidates its importers.
+- `--no-cache`: Disable reading from or writing to `scan_cache.db` for a single `timecs scan` run.
+- `--clear-cache`: Clear `scan_cache.db` before running `timecs scan`.
