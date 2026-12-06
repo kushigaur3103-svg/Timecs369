@@ -2370,5 +2370,243 @@ class TestRound5BroadAuditFPReductions(unittest.TestCase):
             self.assertIn(want_cwe, _cwes_in_tracker(snippet, "views.py"), f"Missing {want_cwe} for {snippet!r}")
 
 
+class TestV422SurgicalUpgrades(unittest.TestCase):
+    """v4.2.2: Pure-AST safe type-hints, early-exit guards, route exposure, and SARIF codeFlows."""
+
+    def tearDown(self):
+        import gc
+        gc.collect()
+
+    def test_safe_typed_parameters_suppress_injection_fps(self):
+        safe_cases = [
+            (
+                "import sqlite3\n"
+                "def get_user(user_id: int):\n"
+                "    conn = sqlite3.connect(':memory:')\n"
+                "    return conn.cursor().execute(f'SELECT * FROM users WHERE id = {user_id}')\n",
+                "CWE-89",
+            ),
+            (
+                "import subprocess\n"
+                "def run_n(count: float, flag: bool):\n"
+                "    return subprocess.run(f'echo {count} {flag}', shell=True)\n",
+                "CWE-78",
+            ),
+            (
+                "import uuid\nfrom uuid import UUID\n"
+                "def read_doc(doc_id: UUID, alt_id: uuid.UUID):\n"
+                "    return open(f'/var/data/{doc_id}_{alt_id}.txt').read()\n",
+                "CWE-22",
+            ),
+            (
+                "from typing import Optional\nfrom fastapi import FastAPI\nfrom flask import redirect\n"
+                "app = FastAPI()\n"
+                "@app.get('/items/{item_id}')\n"
+                "def go(item_id: Optional[int], page: int | None):\n"
+                "    return redirect(f'/items/{item_id}/{page}')\n",
+                "CWE-601",
+            ),
+            (
+                "from decimal import Decimal\n"
+                "def calc(val: Decimal):\n"
+                "    return eval(f'{val} + 1')\n",
+                "CWE-95",
+            ),
+            (
+                "from enum import Enum, IntEnum\nfrom django.utils.safestring import mark_safe\n"
+                "def badge(kind: Enum, code: IntEnum):\n"
+                "    return mark_safe(f'<span>{kind}:{code}</span>')\n",
+                "CWE-79",
+            ),
+        ]
+        for code, cwe in safe_cases:
+            for audit_all in (True, False):
+                tracker = TaintTracker(files={"typed.py": code}, audit_all=audit_all)
+                _, sinks, edges = tracker.analyze()
+                sinks_by_id = {s.id: s for s in sinks}
+                found = {
+                    sinks_by_id[e.target_id].metadata.get("cwe")
+                    for e in edges if e.target_id in sinks_by_id
+                }
+                self.assertNotIn(cwe, found, f"Unexpected {cwe} FP (audit_all={audit_all}) in:\n{code}")
+
+    def test_early_exit_validation_guards_suppress_fps(self):
+        guarded_cases = [
+            (
+                "from flask import Flask, request, redirect, abort\n"
+                "app = Flask(__name__)\n"
+                "@app.get('/go')\n"
+                "def go():\n"
+                "    nxt = request.args.get('next')\n"
+                "    if not is_safe_url(nxt):\n"
+                "        abort(400)\n"
+                "    return redirect(nxt)\n",
+                "CWE-601",
+            ),
+            (
+                "from flask import Flask, request\n"
+                "app = Flask(__name__)\n"
+                "@app.get('/read')\n"
+                "def read_f():\n"
+                "    name = request.args.get('name')\n"
+                "    if '..' in name:\n"
+                "        raise ValueError('traversal')\n"
+                "    return open(name).read()\n",
+                "CWE-22",
+            ),
+            (
+                "import sqlite3\nfrom flask import Flask, request\n"
+                "app = Flask(__name__)\n"
+                "@app.get('/find')\n"
+                "def find():\n"
+                "    slug = request.args.get('slug')\n"
+                "    if not slug.isalnum():\n"
+                "        return 'bad', 400\n"
+                "    conn = sqlite3.connect(':memory:')\n"
+                "    return conn.cursor().execute(f\"SELECT * FROM t WHERE slug = '{slug}'\")\n",
+                "CWE-89",
+            ),
+            (
+                "import subprocess, sys\nfrom flask import Flask, request\n"
+                "app = Flask(__name__)\n"
+                "@app.post('/run')\n"
+                "def run():\n"
+                "    val = request.form.get('val')\n"
+                "    if not isinstance(val, int):\n"
+                "        sys.exit(1)\n"
+                "    return subprocess.run(f'echo {val}', shell=True)\n",
+                "CWE-78",
+            ),
+            (
+                "import re\nfrom flask import Flask, request\n"
+                "app = Flask(__name__)\n"
+                "@app.get('/eval')\n"
+                "def calc():\n"
+                "    expr = request.args.get('expr')\n"
+                "    if re.match(r'^[0-9]+$', expr) is None:\n"
+                "        raise ValueError('invalid')\n"
+                "    return str(eval(expr))\n",
+                "CWE-95",
+            ),
+        ]
+        for code, cwe in guarded_cases:
+            self.assertNotIn(cwe, _cwes_in_tracker(code, "guarded.py"), f"Unexpected {cwe} FP in:\n{code}")
+
+    def test_zero_fn_lock_untyped_str_reassigned_non_exiting_and_weak_checks(self):
+        tp_cases = [
+            # str annotation stays loud
+            (
+                "import sqlite3\nfrom fastapi import FastAPI\n"
+                "app = FastAPI()\n"
+                "@app.get('/u/{name}')\n"
+                "def get_u(name: str):\n"
+                "    conn = sqlite3.connect(':memory:')\n"
+                "    return conn.cursor().execute(f\"SELECT * FROM u WHERE name = '{name}'\")\n",
+                "CWE-89",
+            ),
+            # untyped route param stays loud
+            (
+                "import subprocess\nfrom flask import Flask\n"
+                "app = Flask(__name__)\n"
+                "@app.get('/ping/<host>')\n"
+                "def ping(host):\n"
+                "    return subprocess.run(f'ping -c 1 {host}', shell=True)\n",
+                "CWE-78",
+            ),
+            # post-annotation tainted reassignment stays loud
+            (
+                "import sqlite3\nfrom flask import request\n"
+                "def lookup(user_id: int):\n"
+                "    user_id = request.args.get('id')\n"
+                "    conn = sqlite3.connect(':memory:')\n"
+                "    return conn.cursor().execute(f'SELECT * FROM u WHERE id = {user_id}')\n",
+                "CWE-89",
+            ),
+            # non-exiting if branch must NOT clear taint
+            (
+                "import sqlite3\nfrom flask import Flask, request\n"
+                "app = Flask(__name__)\n"
+                "@app.get('/find')\n"
+                "def find():\n"
+                "    slug = request.args.get('slug')\n"
+                "    if not slug.isalnum():\n"
+                "        print('warn')\n"
+                "    conn = sqlite3.connect(':memory:')\n"
+                "    return conn.cursor().execute(f\"SELECT * FROM t WHERE slug = '{slug}'\")\n",
+                "CWE-89",
+            ),
+            # weak checks (is not None, len > 0) must NOT clear taint
+            (
+                "import sqlite3\nfrom flask import Flask, request\n"
+                "app = Flask(__name__)\n"
+                "@app.get('/q')\n"
+                "def q():\n"
+                "    term = request.args.get('q')\n"
+                "    if term is None or len(term) == 0:\n"
+                "        return 'empty', 400\n"
+                "    if term is not None and len(term) > 0:\n"
+                "        conn = sqlite3.connect(':memory:')\n"
+                "        return conn.cursor().execute(f\"SELECT * FROM t WHERE k = '{term}'\")\n",
+                "CWE-89",
+            ),
+        ]
+        for code, cwe in tp_cases:
+            self.assertIn(cwe, _cwes_in_tracker(code, "tp_lock.py"), f"0-FN regression: lost {cwe} in:\n{code}")
+
+    def test_route_exposure_triage_and_sarif_codeflows_with_baseline_stability(self):
+        from sarif_exporter import export_sarif
+        import cli
+
+        code = (
+            "import sqlite3\n"
+            "from flask import Flask, request\n"
+            "from flask_login import login_required\n"
+            "app = Flask(__name__)\n"
+            "@app.get('/public')\n"
+            "def public_ep():\n"
+            "    uid = request.args.get('uid')\n"
+            "    q = f'SELECT * FROM users WHERE id = {uid}'\n"
+            "    return sqlite3.connect(':memory:').cursor().execute(q)\n"
+            "@app.post('/protected')\n"
+            "@login_required\n"
+            "def protected_ep():\n"
+            "    uid = request.form.get('uid')\n"
+            "    q = f'SELECT * FROM users WHERE id = {uid}'\n"
+            "    return sqlite3.connect(':memory:').cursor().execute(q)\n"
+            "def internal_helper(raw):\n"
+            "    return sqlite3.connect(':memory:').cursor().execute(f'SELECT * FROM cfg WHERE k = {raw}')\n"
+        )
+        res = execute_tcs_scan({"routes_app.py": code}, audit_all=True, secrets=False)
+        findings = res["findings"]
+        by_line = {f["line_number"]: f for f in findings}
+        self.assertEqual(by_line[9]["exposure"], "EXPOSED_PUBLIC_ROUTE")
+        self.assertEqual(by_line[15]["exposure"], "AUTH_PROTECTED_ROUTE")
+        self.assertEqual(by_line[17]["exposure"], "INTERNAL_NON_WEB")
+
+        # Verify SARIF 2.1.0 properties.exposure + codeFlows while locations stay on exact sink line
+        sarif_doc = export_sarif(res)
+        sarif_results = sarif_doc["runs"][0]["results"]
+        self.assertEqual(len(sarif_results), len(findings))
+        sarif_by_line = {
+            r["locations"][0]["physicalLocation"]["region"]["startLine"]: r
+            for r in sarif_results
+        }
+        self.assertEqual(sarif_by_line[9]["properties"]["exposure"], "EXPOSED_PUBLIC_ROUTE")
+        self.assertEqual(sarif_by_line[15]["properties"]["exposure"], "AUTH_PROTECTED_ROUTE")
+        self.assertEqual(sarif_by_line[17]["properties"]["exposure"], "INTERNAL_NON_WEB")
+
+        # Tainted route findings carry codeFlows (source -> intermediate hops -> sink)
+        pub_flows = sarif_by_line[9].get("codeFlows", [])
+        self.assertTrue(pub_flows, "Expected SARIF codeFlows on tainted finding")
+        thread_locs = pub_flows[0]["threadFlows"][0]["locations"]
+        self.assertGreaterEqual(len(thread_locs), 2)
+        self.assertEqual(thread_locs[-1]["location"]["physicalLocation"]["region"]["startLine"], 9)
+
+        # Baseline fingerprints remain unaffected by exposure metadata
+        fp_with = cli._baseline_fingerprints([{"file": "routes_app.py", "line": 9, "cwe": "CWE-89", "exposure": "EXPOSED_PUBLIC_ROUTE"}], ROOT)
+        fp_without = cli._baseline_fingerprints([{"file": "routes_app.py", "line": 9, "cwe": "CWE-89"}], ROOT)
+        self.assertEqual(fp_with, fp_without)
+
+
 if __name__ == "__main__":
     unittest.main()

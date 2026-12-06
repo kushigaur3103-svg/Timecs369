@@ -984,6 +984,13 @@ def _norm_dedup_path(path_text):
     return norm
 
 
+_EXPOSURE_RANK = {
+    "INTERNAL_NON_WEB": 0,
+    "AUTH_PROTECTED_ROUTE": 1,
+    "EXPOSED_PUBLIC_ROUTE": 2,
+}
+
+
 def _merge_exact_site(group):
     best = max(
         group,
@@ -1002,6 +1009,10 @@ def _merge_exact_site(group):
             merged["flow_trace"] = member["flow_trace"]
         if not merged.get("xml_input") and member.get("xml_input"):
             merged["xml_input"] = member["xml_input"]
+        if member.get("exposure"):
+            cur_exp = merged.get("exposure")
+            if not cur_exp or _EXPOSURE_RANK.get(member["exposure"], -1) > _EXPOSURE_RANK.get(cur_exp, -1):
+                merged["exposure"] = member["exposure"]
         rel = member.get("related_cwes")
         if rel:
             cur = list(merged.get("related_cwes") or [])
@@ -1038,6 +1049,10 @@ def consolidate_findings(findings):
                     item["flow_trace"] = member["flow_trace"]
                 if not item.get("xml_input") and member.get("xml_input"):
                     item["xml_input"] = member["xml_input"]
+                if member.get("exposure"):
+                    cur_exp = item.get("exposure")
+                    if not cur_exp or _EXPOSURE_RANK.get(member["exposure"], -1) > _EXPOSURE_RANK.get(cur_exp, -1):
+                        item["exposure"] = member["exposure"]
             consolidated.append(item)
         else:
             consolidated.append(_merge_exact_site(buckets[key]))
@@ -1080,6 +1095,7 @@ def _findings_for(tracker, edges):
             "category": sink.metadata.get("category") or (rule.category if rule else "Security"),
             "message": sink.metadata.get("message") or \
                 f"{cwe}: {sink.metadata.get('operation') or sanitize_symbol_display(sink.symbol)}",
+            "exposure": sink.metadata.get("exposure", "INTERNAL_NON_WEB"),
         }
         # Triage-only shape label (CWE-611 today). It rides beside the message, never inside it,
         # so the canonical keys the baselines compare cannot move because of it.
@@ -1785,6 +1801,9 @@ def _sarif_document(findings, cwd, execution_successful=True):
         xml_input = finding.get("xml_input")
         if xml_input:
             properties["xml_input"] = xml_input
+        exposure = finding.get("exposure")
+        if exposure:
+            properties["exposure"] = exposure
         if properties:
             result["properties"] = properties
         flow_trace = finding.get("flow_trace")

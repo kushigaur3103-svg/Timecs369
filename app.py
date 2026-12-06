@@ -2214,7 +2214,8 @@ def execute_tcs_ast_scan(
             "flow_trace_summary": flow_summary,
             "remediation": remediation,
             "proof_graph": edge.proof_graph.to_dict() if getattr(edge, "proof_graph", None) else None,
-            "proof_graph_ascii": render_proof_graph_ascii(edge.proof_graph) if getattr(edge, "proof_graph", None) else None
+            "proof_graph_ascii": render_proof_graph_ascii(edge.proof_graph) if getattr(edge, "proof_graph", None) else None,
+            "exposure": sink.metadata.get("exposure", "INTERNAL_NON_WEB"),
         })
         vuln_idx += 1
         

@@ -214,7 +214,7 @@ def _parse_step_location(step_text: str, default_file: str, default_line: int) -
     Extract (file, line) from a flow trace step string if present in format (file:line).
     Example: 'Source: request.args.get(...) (app.py:10)' -> ('app.py', 10)
     """
-    match = re.search(r'\(([^:]+):(\d+)\)$', step_text.strip())
+    match = re.search(r'\(([^():]+):(\d+)\)$', step_text.strip())
     if match:
         step_file = match.group(1).strip()
         try:
@@ -287,7 +287,7 @@ def to_sarif(
         raw_file = f.get("file") or "app.py"
         file_uri = str(raw_file).replace("\\", "/")
         try:
-            line_num = max(1, int(f.get("line_number") or 1))
+            line_num = max(1, int(f.get("line_number") or f.get("line") or 1))
         except (ValueError, TypeError):
             line_num = 1
         code_snippet = f.get("code_snippet") or ""
@@ -461,6 +461,7 @@ def to_sarif(
             "category": f.get("category", ""),
             "sinkSymbol": sink_symbol,
             "flowTraceSummary": f.get("flow_trace_summary", ""),
+            "exposure": f.get("exposure"),
             # Preserve original specific CWE for auditing/provenance when rollup was applied
             "specific_cwe": f.get("_original_cwe") if raw_cwe != cwe else None,
         }

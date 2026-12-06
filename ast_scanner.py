@@ -2964,6 +2964,18 @@ FASTAPI_ROUTE_DECORATOR_SEGMENTS = frozenset({
 # Only these annotations make `Path(...)` FastAPI's extractor and not a `pathlib.Path` object.
 PRIMITIVE_ANNOTATION_NAMES = frozenset({
     "str", "int", "float", "bool", "bytes", "complex", "datetime", "date", "time", "UUID"})
+# Injection CWEs where non-injectable scalar/safe parameter annotations sanitize inputs
+# unless the parameter is reassigned from a tainted source later in the function.
+INJECTION_SAFE_TYPED_CWES = frozenset({
+    "CWE-89", "CWE-78", "CWE-22", "CWE-601", "CWE-95", "CWE-79"})
+SAFE_SCALAR_TYPE_NAMES = frozenset({
+    "int", "float", "bool", "UUID", "Decimal", "Enum", "IntEnum"})
+SAFE_SCALAR_DOTTED_TYPES = frozenset({
+    "uuid.UUID", "decimal.Decimal", "enum.Enum", "enum.IntEnum",
+    "builtins.int", "builtins.float", "builtins.bool"})
+EARLY_EXIT_ALL_INJECTION_CWES = (
+    "CWE-89", "CWE-78", "CWE-22", "CWE-601", "CWE-95", "CWE-79",
+    "CWE-117", "CWE-918", "CWE-93", "CWE-94", "CWE-643", "CWE-943")
 # CWE-502: the network reads whose bytes are attacker-shaped, and the deserializers that execute them.
 SOCKET_READ_METHODS = frozenset({
     "recv", "recv_multipart", "recv_string", "recv_bytes", "recv_pyobj", "recv_obj", "recv_json"})
@@ -23103,44 +23115,61 @@ class TaintTracker:
         return pairs
 
     def is_var_contained(self, var_name: str, scope_id: str, lineno: int, sink: Optional[SecurityNode] = None, visited: Optional[set[str]] = None) -> bool:
-        if sink is not None:
-            cwe = sink.metadata.get("cwe")
-            stype = sink.metadata.get("sink_type")
-            allowed_cwes = {"CWE-22", "CWE-918", "CWE-601", "CWE-400", "CWE-1333", "CWE-94"}
-            allowed_types = {"PATH_TRAVERSAL", "FILE_ACCESS", "SSRF", "OPEN_REDIRECT", "REGEX_COMPILATION", "RESOURCE_EXHAUSTION", "CODE_INJECTION", "XPATH_INJECTION", "NOSQL_INJECTION"}
-            if cwe not in allowed_cwes and stype not in allowed_types:
-                return False
+        return self._matching_containment_guard(var_name, scope_id, lineno, sink=sink, visited=visited) is not None
+
+    def _matching_containment_guard(self, var_name: str, scope_id: str, lineno: int,
+                                    sink: Optional[SecurityNode] = None,
+                                    visited: Optional[set[str]] = None) -> Optional[dict]:
+        cwe = sink.metadata.get("cwe") if sink is not None else None
+        stype = sink.metadata.get("sink_type") if sink is not None else None
+        allowed_cwes = {"CWE-22", "CWE-918", "CWE-601", "CWE-400", "CWE-1333", "CWE-94"}
+        allowed_types = {"PATH_TRAVERSAL", "FILE_ACCESS", "SSRF", "OPEN_REDIRECT", "REGEX_COMPILATION", "RESOURCE_EXHAUSTION", "CODE_INJECTION", "XPATH_INJECTION", "NOSQL_INJECTION"}
+        default_cwe_ok = True if sink is None else (cwe in allowed_cwes or stype in allowed_types)
 
         if visited is not None and f"guard_check:{scope_id}:{var_name}" in visited:
-            return False
+            return None
 
         sink_line = sink.location.line_start if (sink and hasattr(sink, "location") and sink.location) else lineno
 
         for guard in self.containment_guards:
-            if guard["var_name"] == var_name:
-                if guard["scope_id"] == scope_id or scope_id.startswith(guard["scope_id"] + "."):
-                    if sink and hasattr(sink, "location") and sink.location:
-                        is_in_body = (guard["start_line"] <= sink_line <= guard["end_line"])
-                    else:
-                        is_in_body = (guard["start_line"] <= lineno <= guard["end_line"])
-                    if is_in_body:
-                        # Check if var_name was reassigned between check_line and current evaluation line
-                        check_pt = max(lineno, sink_line)
-                        recs = self.assignments_by_scope.get((guard["scope_id"], var_name), [])
-                        reassigned = any(guard["check_line"] < r.lineno <= check_pt for r in recs)
-                        if reassigned:
-                            continue
+            if guard["var_name"] != var_name:
+                continue
+            if not (guard["scope_id"] == scope_id or scope_id.startswith(guard["scope_id"] + ".")):
+                continue
+            is_early_exit = guard.get("guard_kind") == "early_exit"
+            if is_early_exit:
+                guard_cwes = guard.get("allowed_cwes") or ()
+                if sink is not None and cwe not in guard_cwes:
+                    continue
+                is_in_body = (
+                    guard["start_line"] <= lineno <= guard["end_line"]
+                    and guard["start_line"] <= sink_line <= guard["end_line"]
+                )
+            else:
+                if not default_cwe_ok:
+                    continue
+                if sink and hasattr(sink, "location") and sink.location:
+                    is_in_body = (guard["start_line"] <= sink_line <= guard["end_line"])
+                else:
+                    is_in_body = (guard["start_line"] <= lineno <= guard["end_line"])
+            if is_in_body:
+                # Check if var_name was reassigned between check_line and current evaluation line
+                check_pt = max(lineno, sink_line)
+                recs = self.assignments_by_scope.get((guard["scope_id"], var_name), [])
+                reassigned = any(guard["check_line"] < r.lineno <= check_pt for r in recs)
+                if reassigned:
+                    continue
 
-                        # Check if base_node is clean (not tainted by user input)
-                        base_node = guard.get("base_node")
-                        if base_node:
-                            base_visited = visited.copy() if visited is not None else set()
-                            base_visited.add(f"guard_check:{guard['scope_id']}:{var_name}")
-                            base_taint = self.resolve_expression(base_node, sink, guard["scope_id"], guard["check_line"], base_visited)
-                            if base_taint.state == TaintState.TAINTED:
-                                continue
-                        return True
-        return False
+                # Check if base_node is clean (not tainted by user input)
+                base_node = guard.get("base_node")
+                if base_node:
+                    base_visited = visited.copy() if visited is not None else set()
+                    base_visited.add(f"guard_check:{guard['scope_id']}:{var_name}")
+                    base_taint = self.resolve_expression(base_node, sink, guard["scope_id"], guard["check_line"], base_visited)
+                    if base_taint.state == TaintState.TAINTED:
+                        continue
+                return guard
+        return None
     def _resolve_transitive_import(self, r_mod: str, r_func: str, visited: set[str], depth: int) -> str | None:
         if depth > 5 or r_mod not in self.imports:
             return None
@@ -23495,7 +23524,205 @@ class TaintTracker:
             tree._cached_reachable_nodes = [node for node in ast.walk(tree) if not self._in_dead_code(node)]
         return tree._cached_reachable_nodes
 
+    @staticmethod
+    def _is_safe_scalar_annotation(annotation: Optional[ast.AST], depth: int = 0) -> bool:
+        """True for explicit non-injectable scalar/safe parameter type annotations
+        (`int`, `float`, `bool`, `UUID`, `uuid.UUID`, `Decimal`, `Enum`, `IntEnum`,
+        `Optional[int]`, `int | None`, `Annotated[int, ...]`)."""
+        if annotation is None or depth > 6:
+            return False
+        if isinstance(annotation, ast.Constant):
+            if isinstance(annotation.value, str):
+                try:
+                    parsed = ast.parse(annotation.value, mode="eval").body
+                except SyntaxError:
+                    return False
+                return TaintTracker._is_safe_scalar_annotation(parsed, depth + 1)
+            return False
+        if isinstance(annotation, ast.Name):
+            return annotation.id in SAFE_SCALAR_TYPE_NAMES
+        if isinstance(annotation, ast.Attribute):
+            dn = dotted_name(annotation) or ""
+            return dn in SAFE_SCALAR_DOTTED_TYPES or annotation.attr in {"UUID", "Decimal", "Enum", "IntEnum"}
+        if isinstance(annotation, ast.Subscript):
+            base = annotation.value
+            base_leaf = base.id if isinstance(base, ast.Name) else (base.attr if isinstance(base, ast.Attribute) else "")
+            slc = annotation.slice
+            if base_leaf == "Optional":
+                return TaintTracker._is_safe_scalar_annotation(slc, depth + 1)
+            if base_leaf == "Annotated":
+                if isinstance(slc, ast.Tuple) and slc.elts:
+                    return TaintTracker._is_safe_scalar_annotation(slc.elts[0], depth + 1)
+                return False
+            if base_leaf == "Union":
+                elts = list(slc.elts) if isinstance(slc, ast.Tuple) else [slc]
+                non_none = [e for e in elts if not (isinstance(e, ast.Constant) and e.value is None)]
+                return bool(non_none) and all(
+                    TaintTracker._is_safe_scalar_annotation(e, depth + 1) for e in non_none
+                )
+            return False
+        if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
+            branches: list[ast.AST] = []
+            stack: list[ast.AST] = [annotation]
+            while stack:
+                cur = stack.pop()
+                if isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.BitOr):
+                    stack.append(cur.left)
+                    stack.append(cur.right)
+                else:
+                    branches.append(cur)
+            non_none = [b for b in branches if not (isinstance(b, ast.Constant) and b.value is None)]
+            return bool(non_none) and all(
+                TaintTracker._is_safe_scalar_annotation(b, depth + 1) for b in non_none
+            )
+        return False
+
+    @staticmethod
+    def _func_param_has_safe_annotation(func_node: Optional[ast.AST], param_name: str) -> bool:
+        """True when *param_name* on *func_node* carries an explicit non-injectable scalar annotation."""
+        if not isinstance(func_node, (ast.FunctionDef, ast.AsyncFunctionDef)) or not param_name:
+            return False
+        args = func_node.args
+        for arg in (*getattr(args, "posonlyargs", ()), *args.args, *getattr(args, "kwonlyargs", ())):
+            if arg.arg == param_name:
+                return TaintTracker._is_safe_scalar_annotation(arg.annotation)
+        return False
+
+    @staticmethod
+    def _stmt_always_exits(stmt: ast.stmt) -> bool:
+        """True for unconditional control-flow exits (`return`, `raise`, `sys.exit`, `abort`)."""
+        if isinstance(stmt, (ast.Raise, ast.Return)):
+            return True
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            cname = (dotted_name(stmt.value.func) or "").lower()
+            cleaf = cname.rsplit(".", 1)[-1]
+            if cname in ("sys.exit", "os._exit", "builtins.exit", "builtins.quit",
+                         "flask.abort", "werkzeug.exceptions.abort") or cleaf in ("abort", "exit", "quit"):
+                return True
+        return False
+
+    def _extract_positive_validation_guard(self, expr: ast.AST) -> list[tuple[str, tuple[str, ...]]]:
+        """Extract `(var_name, allowed_cwes)` from a positive validation predicate that, when
+        negated inside an early-exit `if` barrier, proves the variable safe afterwards."""
+        if not isinstance(expr, ast.Call):
+            return []
+        func_name = dotted_name(expr.func) or ""
+        leaf = func_name.rsplit(".", 1)[-1]
+        if leaf == "isinstance" and len(expr.args) >= 2:
+            target = expr.args[0]
+            type_arg = expr.args[1]
+            target_name = dotted_name(target) if isinstance(target, (ast.Name, ast.Attribute)) else None
+            if not target_name:
+                return []
+            if isinstance(type_arg, ast.Tuple):
+                safe_type = bool(type_arg.elts) and all(self._is_safe_scalar_annotation(e) for e in type_arg.elts)
+            else:
+                safe_type = self._is_safe_scalar_annotation(type_arg)
+            return [(target_name, EARLY_EXIT_ALL_INJECTION_CWES)] if safe_type else []
+
+        if (isinstance(expr.func, ast.Attribute)
+                and leaf in ("isalnum", "isdigit", "isnumeric", "isdecimal", "isalpha", "isidentifier")
+                and not expr.args and not expr.keywords):
+            recv = expr.func.value
+            target_name = dotted_name(recv) if isinstance(recv, (ast.Name, ast.Attribute)) else None
+            return [(target_name, EARLY_EXIT_ALL_INJECTION_CWES)] if target_name else []
+
+        if leaf in ("match", "fullmatch") and isinstance(expr.func, ast.Attribute):
+            recv_name = dotted_name(expr.func.value) or ""
+            pat_node = None
+            target_node = None
+            if recv_name in ("re", "regex"):
+                if len(expr.args) >= 2:
+                    pat_node, target_node = expr.args[0], expr.args[1]
+                else:
+                    pat_node = expr.args[0] if expr.args else next((kw.value for kw in expr.keywords if kw.arg == "pattern"), None)
+                    target_node = next((kw.value for kw in expr.keywords if kw.arg == "string"), None)
+            else:
+                target_node = expr.args[0] if expr.args else next((kw.value for kw in expr.keywords if kw.arg == "string"), None)
+            if isinstance(pat_node, ast.Constant) and isinstance(pat_node.value, str):
+                if pat_node.value.strip("^$") in ("", ".*", ".+", "[\\s\\S]*", "[\\s\\S]+"):
+                    return []
+            target_name = dotted_name(target_node) if isinstance(target_node, (ast.Name, ast.Attribute)) else None
+            return [(target_name, EARLY_EXIT_ALL_INJECTION_CWES)] if target_name else []
+
+        url_validators = (
+            "is_safe_url", "validate_url", "check_domain_allowlist", "is_allowed_domain",
+            "is_safe_redirect_url", "validate_redirect_url", "url_has_allowed_host_and_scheme",
+            "is_relative_url",
+        )
+        path_validators = ("is_safe_path", "validate_path", "is_safe_filename")
+        canon = self.resolve_canonical_name(expr.func) if hasattr(self, "resolve_canonical_name") else ""
+        names_to_check = {func_name, canon} - {"", None}
+        matched_cwes: Optional[tuple[str, ...]] = None
+        if any(any(n == vf or n.endswith(f".{vf}") for vf in url_validators) for n in names_to_check):
+            matched_cwes = ("CWE-601", "CWE-918")
+        elif any(any(n == vf or n.endswith(f".{vf}") for vf in path_validators) for n in names_to_check):
+            matched_cwes = ("CWE-22",)
+        if matched_cwes is not None:
+            target_arg = expr.args[0] if expr.args else (expr.keywords[0].value if expr.keywords else None)
+            target_name = dotted_name(target_arg) if isinstance(target_arg, (ast.Name, ast.Attribute)) else None
+            if not target_name:
+                return []
+            for f_scope, f_def in self.functions.items():
+                if f_def.name == leaf or f_scope.endswith(f":{leaf}"):
+                    if self._is_dummy_validator_func(f_def):
+                        return []
+                    break
+            return [(target_name, matched_cwes)]
+        return []
+
+    def _extract_early_exit_guards(self, test_node: ast.AST) -> list[tuple[str, tuple[str, ...]]]:
+        """Extract `(var_name, allowed_cwes)` barriers from an early-exit `if <cond>: exit` test.
+        Weak checks (`x is not None`, `len(x) > 0`, `not x`) are never accepted."""
+        if isinstance(test_node, ast.BoolOp) and isinstance(test_node.op, ast.Or):
+            out: list[tuple[str, tuple[str, ...]]] = []
+            for val in test_node.values:
+                out.extend(self._extract_early_exit_guards(val))
+            return out
+        if isinstance(test_node, ast.UnaryOp) and isinstance(test_node.op, ast.Not):
+            inner = test_node.operand
+            if isinstance(inner, ast.BoolOp) and isinstance(inner.op, ast.And):
+                out = []
+                for val in inner.values:
+                    neg = ast.UnaryOp(op=ast.Not(), operand=val)
+                    out.extend(self._extract_early_exit_guards(neg))
+                return out
+            return self._extract_positive_validation_guard(inner)
+        if isinstance(test_node, ast.Compare) and len(test_node.ops) == 1 and len(test_node.comparators) == 1:
+            op = test_node.ops[0]
+            left, right = test_node.left, test_node.comparators[0]
+            if isinstance(op, ast.In):
+                is_traversal_needle = (
+                    (isinstance(left, ast.Constant) and left.value in ("..", "../", "..\\", "\0"))
+                    or dotted_name(left) == "os.pardir"
+                )
+                if is_traversal_needle and isinstance(right, (ast.Name, ast.Attribute)):
+                    tname = dotted_name(right)
+                    if tname:
+                        return [(tname, ("CWE-22",))]
+                is_crlf_needle = isinstance(left, ast.Constant) and left.value in ("\n", "\r", "\r\n")
+                if is_crlf_needle and isinstance(right, (ast.Name, ast.Attribute)):
+                    tname = dotted_name(right)
+                    if tname:
+                        return [(tname, ("CWE-117", "CWE-93"))]
+            elif isinstance(op, (ast.Is, ast.Eq)):
+                call_side = None
+                const_val = None
+                if isinstance(right, ast.Constant) and right.value in (None, False) and isinstance(left, ast.Call):
+                    call_side, const_val = left, right.value
+                elif isinstance(left, ast.Constant) and left.value in (None, False) and isinstance(right, ast.Call):
+                    call_side, const_val = right, left.value
+                if call_side is not None:
+                    if const_val is None:
+                        cleaf = (dotted_name(call_side.func) or "").rsplit(".", 1)[-1]
+                        if cleaf in ("match", "fullmatch"):
+                            return self._extract_positive_validation_guard(call_side)
+                    elif const_val is False:
+                        return self._extract_positive_validation_guard(call_side)
+        return []
+
     def collect_statements(self, statements: list[ast.stmt], scope_id: str, is_conditional: bool = False):
+        block_end = max((getattr(s, "end_lineno", s.lineno) for s in statements), default=0)
         for stmt in statements:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 child_scope = f"{scope_id}.{stmt.name}" if ":global" not in scope_id else f"{scope_module(scope_id)}:function:{stmt.name}"
@@ -23663,6 +23890,25 @@ class TaintTracker:
                 test_dead = self._is_unreachable_test(stmt.test)
                 test_live = not test_dead and self._is_tautology_test(stmt.test)
                 pairs = [] if test_dead else self._extract_containment_pairs(stmt.test)
+                early_guards = (
+                    self._extract_early_exit_guards(stmt.test)
+                    if (not test_dead and block_end and any(self._stmt_always_exits(s) for s in stmt.body))
+                    else []
+                )
+                if early_guards:
+                    guard_start = (getattr(stmt, "end_lineno", None) or stmt.lineno) + 1
+                    for var_name, allowed_cwes in early_guards:
+                        if guard_start <= block_end:
+                            self.containment_guards.append({
+                                "var_name": var_name,
+                                "base_node": None,
+                                "scope_id": scope_id,
+                                "check_line": stmt.lineno,
+                                "start_line": guard_start,
+                                "end_line": block_end,
+                                "allowed_cwes": allowed_cwes,
+                                "guard_kind": "early_exit",
+                            })
                 if pairs:
                     is_inverted = (
                         (isinstance(stmt.test, ast.UnaryOp) and isinstance(stmt.test.op, ast.Not)) or
@@ -24365,8 +24611,12 @@ class TaintTracker:
                     return TaintValue(state=TaintState.UNKNOWN, source_id=recv_taint.source_id, confidence=0.50, path=[*recv_taint.path, f"{file_name}:{node.attr}"], last_operation=f"path_{node.attr}")
 
         if isinstance(node, ast.Name):
-            if self.is_var_contained(node.id, scope_id, current_lineno, sink, visited):
-                return TaintValue(state=TaintState.CLEAN, confidence=1.0, path=[f"{file_name}:{node.id}", "path_containment_proven"], last_operation="path_containment_proven")
+            matched_guard = self._matching_containment_guard(node.id, scope_id, current_lineno, sink, visited)
+            if matched_guard is not None:
+                op_tag = (f"early_exit_guard:{node.id}"
+                          if matched_guard.get("guard_kind") == "early_exit"
+                          else "path_containment_proven")
+                return TaintValue(state=TaintState.CLEAN, confidence=1.0, path=[f"{file_name}:{node.id}", op_tag], last_operation=op_tag)
 
             var_key = f"{scope_id}:{node.id}"
             if var_key in visited: return TaintValue(state=TaintState.UNKNOWN, confidence=0.50, path=[f"{file_name}:{node.id}"], last_operation="circular_reference")
@@ -24469,18 +24719,38 @@ class TaintTracker:
                 while enc_scope and enc_scope not in _walk_seen:
                     _walk_seen.add(enc_scope)
                     f_node = self.functions.get(enc_scope)
-                    if f_node and any(a.arg == node.id for a in f_node.args.args):
-                        target_func_node = f_node
-                        target_scope = enc_scope
-                        break
+                    if f_node:
+                        f_all_args = (
+                            list(getattr(f_node.args, "posonlyargs", []))
+                            + list(f_node.args.args)
+                            + list(getattr(f_node.args, "kwonlyargs", []))
+                        )
+                        if any(a.arg == node.id for a in f_all_args):
+                            target_func_node = f_node
+                            target_scope = enc_scope
+                            break
                     if "." in enc_scope:
                         enc_scope = enc_scope.rsplit(".", 1)[0]
                     else:
                         break
 
                 if target_func_node and target_scope:
-                    param_names = [a.arg for a in target_func_node.args.args]
-                    param_idx = param_names.index(node.id)
+                    sink_cwe = sink.metadata.get("cwe") if sink is not None else None
+                    if (sink_cwe in INJECTION_SAFE_TYPED_CWES
+                            and self._func_param_has_safe_annotation(target_func_node, node.id)):
+                        return TaintValue(
+                            state=TaintState.CLEAN,
+                            confidence=1.0,
+                            path=[f"{file_name}:{node.id}", f"safe_type_annotation:{node.id}"],
+                            last_operation=f"safe_type_annotation:{node.id}",
+                        )
+                    pos_param_names = [
+                        a.arg for a in (
+                            list(getattr(target_func_node.args, "posonlyargs", []))
+                            + list(target_func_node.args.args)
+                        )
+                    ]
+                    param_idx = pos_param_names.index(node.id) if node.id in pos_param_names else -1
                     call_sites = self.call_sites_by_target.get(target_scope, [])
                     if call_sites:
                         caller_matches = []
@@ -24490,9 +24760,9 @@ class TaintTracker:
                                 if kw.arg == node.id:
                                     arg_expr = kw.value
                                     break
-                            if arg_expr is None:
+                            if arg_expr is None and param_idx >= 0:
                                 pos_idx = param_idx
-                                if param_names and param_names[0] in ("self", "cls"):
+                                if pos_param_names and pos_param_names[0] in ("self", "cls"):
                                     pos_idx = param_idx - 1
                                 if 0 <= pos_idx < len(call_node.args):
                                     arg_expr = call_node.args[pos_idx]
@@ -26342,18 +26612,38 @@ class TaintTracker:
             while enc_scope and enc_scope not in _walk_seen:
                 _walk_seen.add(enc_scope)
                 f_node = self.functions.get(enc_scope)
-                if f_node and any(a.arg == node.id for a in f_node.args.args):
-                    target_func_node = f_node
-                    target_scope = enc_scope
-                    break
+                if f_node:
+                    f_all_args = (
+                        list(getattr(f_node.args, "posonlyargs", []))
+                        + list(f_node.args.args)
+                        + list(getattr(f_node.args, "kwonlyargs", []))
+                    )
+                    if any(a.arg == node.id for a in f_all_args):
+                        target_func_node = f_node
+                        target_scope = enc_scope
+                        break
                 if "." in enc_scope:
                     enc_scope = enc_scope.rsplit(".", 1)[0]
                 else:
                     break
 
             if target_func_node and target_scope:
-                param_names = [a.arg for a in target_func_node.args.args]
-                param_idx = param_names.index(node.id)
+                sink_cwe = sink.metadata.get("cwe") if sink is not None else None
+                if (sink_cwe in INJECTION_SAFE_TYPED_CWES
+                        and self._func_param_has_safe_annotation(target_func_node, node.id)):
+                    return ProvenanceValue(
+                        state=ProvenanceState.STATIC,
+                        confidence=1.0,
+                        source_trace=(f"{file_name}:{node.id}", f"safe_type_annotation:{node.id}"),
+                        origin_node=node,
+                    )
+                pos_param_names = [
+                    a.arg for a in (
+                        list(getattr(target_func_node.args, "posonlyargs", []))
+                        + list(target_func_node.args.args)
+                    )
+                ]
+                param_idx = pos_param_names.index(node.id) if node.id in pos_param_names else -1
                 call_sites = self.call_sites_by_target.get(target_scope, [])
                 if call_sites:
                     caller_provs = []
@@ -26363,9 +26653,9 @@ class TaintTracker:
                             if kw.arg == node.id:
                                 arg_expr = kw.value
                                 break
-                        if arg_expr is None:
+                        if arg_expr is None and param_idx >= 0:
                             pos_idx = param_idx
-                            if param_names and param_names[0] in ("self", "cls"):
+                            if pos_param_names and pos_param_names[0] in ("self", "cls"):
                                 pos_idx = param_idx - 1
                             if 0 <= pos_idx < len(call_node.args):
                                 arg_expr = call_node.args[pos_idx]
@@ -47403,6 +47693,389 @@ class TaintTracker:
         for tid in stale:
             registry.pop(tid, None)
 
+    def _sink_sanitized_by_type_or_early_exit(
+        self,
+        record: SinkRecord,
+        sink: SecurityNode,
+        target_expr: Optional[ast.AST],
+        cwe: Optional[str],
+    ) -> bool:
+        """True when a sink payload is proven safe solely by safe parameter type annotations
+        or early-exit validation guard barriers (and contains no untrusted/unsafe inputs)."""
+        if target_expr is None or not cwe:
+            return False
+        if cwe not in (INJECTION_SAFE_TYPED_CWES | {"CWE-918", "CWE-117", "CWE-93", "CWE-94", "CWE-643", "CWE-943"}):
+            return False
+
+        fn, scope_id = self._cdp_enclosing_func(record.node, record.scope_id)
+        param_names: set[str] = set()
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            args = fn.args
+            param_names = {
+                a.arg for a in (*getattr(args, "posonlyargs", ()), *args.args, *getattr(args, "kwonlyargs", ()))
+                if a.arg not in ("self", "cls")
+            }
+
+        has_safe_proof = False
+        unsafe_unreassigned_params: set[str] = set()
+        queue: list[tuple[ast.AST, str, int, int]] = [(target_expr, scope_id, record.lineno, 0)]
+        seen_names: set[tuple[str, str, int]] = set()
+
+        while queue:
+            expr, cur_scope, cur_line, depth = queue.pop(0)
+            if expr is None or depth > 6:
+                continue
+            for sub in ast.walk(expr):
+                if isinstance(sub, ast.Attribute):
+                    dname = dotted_name(sub)
+                    if dname and self._matching_containment_guard(dname, cur_scope, cur_line, sink=sink) is not None:
+                        guard = self._matching_containment_guard(dname, cur_scope, cur_line, sink=sink)
+                        if guard and guard.get("guard_kind") == "early_exit":
+                            has_safe_proof = True
+                elif isinstance(sub, ast.Name):
+                    key = (cur_scope, sub.id, cur_line)
+                    if key in seen_names:
+                        continue
+                    seen_names.add(key)
+                    guard = self._matching_containment_guard(sub.id, cur_scope, cur_line, sink=sink)
+                    if guard is not None:
+                        if guard.get("guard_kind") == "early_exit":
+                            has_safe_proof = True
+                        continue
+                    recs = _assignment_records(self.assignments_by_scope, sub.id, cur_scope, cur_line)
+                    if recs:
+                        for r in recs:
+                            if r.value_node is not None:
+                                queue.append((r.value_node, r.scope_id, r.lineno, depth + 1))
+                        continue
+                    if sub.id in param_names and fn is not None:
+                        if cwe in INJECTION_SAFE_TYPED_CWES and self._func_param_has_safe_annotation(fn, sub.id):
+                            has_safe_proof = True
+                        else:
+                            unsafe_unreassigned_params.add(sub.id)
+
+        if not has_safe_proof:
+            return False
+        if not self.audit_all and unsafe_unreassigned_params:
+            return False
+        if cwe == "CWE-78" and isinstance(record.node, ast.Call):
+            for kw in record.node.keywords:
+                if kw.arg == "executable":
+                    exec_taint = self.resolve_expression(kw.value, sink, scope_id, record.lineno, call_context=record.call_context)
+                    if exec_taint.state != TaintState.CLEAN:
+                        return False
+
+        if cwe == "CWE-22":
+            prov = self.resolve_path_provenance(target_expr, sink, scope_id, record.lineno)
+            return prov.state in (ProvenanceState.STATIC, ProvenanceState.INTERNAL_DYNAMIC)
+
+        taint = self.resolve_expression(target_expr, sink, scope_id, record.lineno, call_context=record.call_context)
+        return taint.state == TaintState.CLEAN
+
+    _EXPOSURE_ROUTE_DECORATOR_SEGS = frozenset({
+        "route", "expose", "errorhandler", "app_errorhandler",
+        "get", "post", "put", "patch", "delete", "head", "options",
+        "api_route", "websocket", "websocket_route",
+        "has_request_variables", "authenticated_json_view", "rest_dispatch",
+        "api_key_only_webhook_view", "require_GET", "require_POST",
+        "require_http_methods", "require_safe", "api_view", "action",
+    })
+    _EXPOSURE_AUTH_DECORATOR_LEAVES = frozenset({
+        "login_required", "permission_required", "user_passes_test",
+        "staff_member_required", "superuser_required", "auth_required",
+        "requires_auth", "require_auth", "jwt_required", "token_required",
+        "admin_required", "authenticated", "authenticated_json_view",
+        "api_key_only_webhook_view", "protect", "has_access", "has_access_api",
+        "permission_name", "verify_token", "roles_required", "role_required",
+        "requires",
+    })
+    _EXPOSURE_AUTH_DEP_TOKENS = (
+        "auth", "user", "admin", "verify", "verified", "token", "session",
+        "permission", "perm", "login", "current_", "require", "guard",
+        "jwt", "oauth", "role", "principal",
+    )
+
+    @staticmethod
+    def _module_route_wired_names(tree: Optional[ast.AST]) -> set[str]:
+        """Collect view/endpoint function names wired via Django `path/re_path/url`,
+        Starlette `Route/WebSocketRoute/add_route`, or Flask `add_url_rule`."""
+        if tree is None:
+            return set()
+        cached = tree.__dict__.get("_tcs_route_wired_names")
+        if cached is not None:
+            return cached
+        wired: set[str] = set()
+        route_wire_funcs = {"path", "re_path", "url", "Route", "WebSocketRoute", "add_route", "add_url_rule"}
+        for node in _cached_module_nodes(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            leaf = (dotted_name(node.func) or "").rsplit(".", 1)[-1]
+            if leaf not in route_wire_funcs:
+                continue
+            candidates = list(node.args[1:3]) + [
+                kw.value for kw in node.keywords if kw.arg in ("view", "endpoint", "view_func")
+            ]
+            for cand in candidates:
+                if isinstance(cand, ast.Name):
+                    wired.add(cand.id)
+                elif isinstance(cand, ast.Attribute):
+                    wired.add(cand.attr)
+                elif isinstance(cand, ast.Call):
+                    # e.g. MyView.as_view() or login_required(my_view)
+                    if isinstance(cand.func, ast.Attribute) and cand.func.attr == "as_view":
+                        if isinstance(cand.func.value, ast.Name):
+                            wired.add(cand.func.value.id)
+                    elif cand.args and isinstance(cand.args[0], ast.Name):
+                        wired.add(cand.args[0].id)
+        tree.__dict__["_tcs_route_wired_names"] = wired
+        return wired
+
+    @staticmethod
+    def _module_has_router_auth(tree: Optional[ast.AST]) -> bool:
+        """True when module configures `APIRouter(dependencies=...)` or auth middleware."""
+        if tree is None:
+            return False
+        cached = tree.__dict__.get("_tcs_has_router_auth")
+        if cached is not None:
+            return cached
+        found = False
+        for node in _cached_module_nodes(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            leaf = (dotted_name(node.func) or "").rsplit(".", 1)[-1]
+            if leaf == "APIRouter" and any(kw.arg == "dependencies" for kw in node.keywords):
+                found = True
+                break
+            if leaf == "add_middleware":
+                mw_txt = (ast.unparse(node) if hasattr(ast, "unparse") else "").lower()
+                if any(tok in mw_txt for tok in ("auth", "jwt", "session", "permission")):
+                    found = True
+                    break
+        tree.__dict__["_tcs_has_router_auth"] = found
+        return found
+
+    def _enclosing_func_and_classes(
+        self, sink: SecurityNode, record: Optional[SinkRecord] = None
+    ) -> tuple[Optional[ast.AST], list[ast.ClassDef], str]:
+        """Resolve innermost enclosing FunctionDef/AsyncFunctionDef, enclosing ClassDefs, and mod_name."""
+        fn = None
+        classes: list[ast.ClassDef] = []
+        mod_name = scope_module(record.scope_id) if (record is not None and record.scope_id) else ""
+        if record is not None and isinstance(record.node, ast.AST):
+            cur = record.node
+            while cur is not None:
+                if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if fn is None:
+                        fn = cur
+                elif isinstance(cur, ast.ClassDef):
+                    classes.append(cur)
+                cur = getattr(cur, "parent", None)
+        if not mod_name and sink.location and sink.location.file:
+            target_file = sink.location.file.replace("\\", "/")
+            for m, fp in self.file_paths.items():
+                if fp.replace("\\", "/") == target_file:
+                    mod_name = m
+                    break
+        if fn is None and mod_name and sink.location:
+            s_line = sink.location.line_start
+            best_span = None
+            for sc, f_node in self.functions.items():
+                if scope_module(sc) != mod_name:
+                    continue
+                f_end = getattr(f_node, "end_lineno", None) or f_node.lineno
+                if f_node.lineno <= s_line <= f_end:
+                    span = f_end - f_node.lineno
+                    if best_span is None or span < best_span:
+                        best_span = span
+                        fn = f_node
+            if fn is not None and not classes:
+                cur = getattr(fn, "parent", None)
+                while cur is not None:
+                    if isinstance(cur, ast.ClassDef):
+                        classes.append(cur)
+                    cur = getattr(cur, "parent", None)
+        return fn, classes, mod_name
+
+    def _decorator_enforces_auth(self, dec: ast.AST, tree: Optional[ast.AST], guard_names: set[str]) -> bool:
+        """True when *dec* is an authentication/authorization guard decorator."""
+        dec_expr = dec.func if isinstance(dec, ast.Call) else dec
+        dec_name = dotted_name(dec_expr) or ""
+        leaf = dec_name.rsplit(".", 1)[-1].lower()
+        if leaf in self._EXPOSURE_AUTH_DECORATOR_LEAVES:
+            return True
+        if leaf in guard_names:
+            return True
+        if tree is not None and leaf in AUTH_ENFORCING_DECORATOR_NAMES and leaf in guard_decorator_imports(tree):
+            return True
+        if leaf in ("permission_classes", "authentication_classes"):
+            dec_txt = (ast.unparse(dec) if hasattr(ast, "unparse") else "").lower()
+            if "allowany" not in dec_txt:
+                return True
+        if leaf == "api_view" and isinstance(dec, ast.Call):
+            if any(kw.arg in ("permission_classes", "authentication_classes")
+                   and "allowany" not in (ast.unparse(kw.value) if hasattr(ast, "unparse") else "").lower()
+                   for kw in dec.keywords):
+                return True
+        if isinstance(dec, ast.Call):
+            for kw in dec.keywords:
+                if kw.arg == "dependencies":
+                    return True
+        return False
+
+    def _func_has_auth_guard(
+        self,
+        fn: ast.AST,
+        classes: list[ast.ClassDef],
+        mod_name: str,
+        tree: Optional[ast.AST],
+    ) -> bool:
+        """True when *fn* (or its enclosing view class / module router) enforces auth."""
+        guard_names: set[str] = set()
+        if tree is not None:
+            guard_names = tree.__dict__.get("_tcs_guard_decorator_names")
+            if guard_names is None:
+                guard_names = set()
+                auth_attrs = {"is_authenticated", "is_active", "is_staff", "is_superuser"}
+                for def_node in _cached_module_nodes(tree):
+                    if isinstance(def_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        for sub in ast.walk(def_node):
+                            if isinstance(sub, ast.If) and (
+                                {a.attr for a in ast.walk(sub.test) if isinstance(a, ast.Attribute)} & auth_attrs
+                            ):
+                                guard_names.add(def_node.name)
+                                break
+                tree.__dict__["_tcs_guard_decorator_names"] = guard_names
+
+        for dec in getattr(fn, "decorator_list", ()):
+            if self._decorator_enforces_auth(dec, tree, guard_names):
+                return True
+
+        # FastAPI / Starlette Depends(...) or Security(...) parameters (defaults or Annotated[T, ...])
+        args_obj = getattr(fn, "args", None)
+        if args_obj is not None:
+            dep_candidates: list[ast.AST] = list(args_obj.defaults) + [
+                d for d in args_obj.kw_defaults if d is not None
+            ]
+            for arg in (*getattr(args_obj, "posonlyargs", ()), *args_obj.args, *getattr(args_obj, "kwonlyargs", ())):
+                if arg.annotation is not None:
+                    dep_candidates.append(arg.annotation)
+            for cand in dep_candidates:
+                for sub in ast.walk(cand):
+                    if isinstance(sub, ast.Call):
+                        d_leaf = (dotted_name(sub.func) or "").rsplit(".", 1)[-1]
+                        if d_leaf == "Security":
+                            return True
+                        if d_leaf == "Depends":
+                            dep_txt = (ast.unparse(sub) if hasattr(ast, "unparse") else "").lower()
+                            if any(tok in dep_txt for tok in self._EXPOSURE_AUTH_DEP_TOKENS):
+                                return True
+
+        # Enclosing class auth declarations (Django/DRF mixins, permission_classes, decorators)
+        for cls in classes:
+            for cdec in getattr(cls, "decorator_list", ()):
+                if self._decorator_enforces_auth(cdec, tree, guard_names):
+                    return True
+            if self._class_declares_permission_guard(cls, mod_name) and not self._c862_class_disables_permissions(cls):
+                return True
+            for base in cls.bases:
+                bleaf = (dotted_name(base) or "").rsplit(".", 1)[-1]
+                if (bleaf in CWE862_AUTHORISATION_MIXIN_BASE_NAMES
+                        or bleaf in CWE862_DOMAIN_SCOPED_ENDPOINT_BASES
+                        or any(tok in bleaf for tok in ("LoginRequired", "PermissionRequired", "UserPassesTest", "AccessMixin", "AuthMixin", "RoleMixin"))):
+                    if not self._c862_class_disables_permissions(cls):
+                        return True
+
+        # In-body auth enforcement inside *fn*
+        for sub in ast.walk(fn):
+            if isinstance(sub, ast.If):
+                attrs = {a.attr for a in ast.walk(sub.test) if isinstance(a, ast.Attribute)}
+                if attrs & {"is_authenticated", "is_active", "is_staff", "is_superuser"}:
+                    return True
+                for sub_call in ast.walk(sub.test):
+                    if isinstance(sub_call, ast.Call):
+                        cleaf = (dotted_name(sub_call.func) or "").rsplit(".", 1)[-1]
+                        if cleaf in ("has_perm", "has_permission", "check_perm", "check_permission",
+                                     "check_object_permissions", "check_access", "authenticate_request",
+                                     "verify_jwt", "decode_jwt", "verify_token", "require_auth"):
+                            return True
+            elif isinstance(sub, ast.Call):
+                cleaf = (dotted_name(sub.func) or "").rsplit(".", 1)[-1]
+                if cleaf in ("login_required", "check_object_permissions", "check_permission",
+                             "authenticate_request", "verify_jwt", "decode_jwt", "verify_token",
+                             "PermissionDenied", "AuthenticationFailed"):
+                    return True
+
+        return self._module_has_router_auth(tree)
+
+    def classify_sink_exposure(
+        self, sink: SecurityNode, record: Optional[SinkRecord] = None, cache: Optional[dict] = None
+    ) -> str:
+        """Classify a SAST sink as `EXPOSED_PUBLIC_ROUTE`, `AUTH_PROTECTED_ROUTE`, or `INTERNAL_NON_WEB`."""
+        fn, classes, mod_name = self._enclosing_func_and_classes(sink, record)
+        cache_key = (mod_name, id(fn) if fn is not None else 0)
+        if cache is not None and cache_key in cache:
+            return cache[cache_key]
+
+        if fn is None:
+            if cache is not None:
+                cache[cache_key] = "INTERNAL_NON_WEB"
+            return "INTERNAL_NON_WEB"
+
+        tree = self.modules.get(mod_name) if mod_name else None
+        dec_segs = self._decorator_segments(fn)
+        wired_names = self._module_route_wired_names(tree)
+        is_route = bool(
+            self._c209_route_decorated(fn)
+            or (dec_segs & self._EXPOSURE_ROUTE_DECORATOR_SEGS)
+            or fn.name in wired_names
+        )
+        if not is_route and classes and fn.name in CWE862_HTTP_DISPATCH_METHOD_NAMES:
+            for cls in classes:
+                if (cls.name in wired_names
+                        or cls.name.endswith(tuple(CWE862_HTTP_VIEW_SUFFIXES))
+                        or self._c862_class_extends_a_framework_endpoint(cls)
+                        or any(
+                            (dotted_name(b) or "").rsplit(".", 1)[-1] in (
+                                CWE862_UNENFORCEABLE_BASE_NAMES
+                                | CWE862_AUTHORISATION_MIXIN_BASE_NAMES
+                                | CWE862_DOMAIN_SCOPED_ENDPOINT_BASES
+                                | {"HTTPEndpoint", "WebSocketEndpoint", "MethodView"}
+                            )
+                            or (dotted_name(b) or "").rsplit(".", 1)[-1].endswith(tuple(CWE862_HTTP_VIEW_SUFFIXES))
+                            for b in cls.bases
+                        )):
+                    is_route = True
+                    break
+        if not is_route and self._signature_takes_http_request(fn):
+            if (self._module_imports_any(mod_name, {"django", "rest_framework"})
+                    or bool(dec_segs & self._EXPOSURE_AUTH_DECORATOR_LEAVES)):
+                is_route = True
+
+        if not is_route:
+            verdict = "INTERNAL_NON_WEB"
+        elif self._func_has_auth_guard(fn, classes, mod_name, tree):
+            verdict = "AUTH_PROTECTED_ROUTE"
+        else:
+            verdict = "EXPOSED_PUBLIC_ROUTE"
+
+        if cache is not None:
+            cache[cache_key] = verdict
+        return verdict
+
+    def _annotate_sink_exposures(self, records: list[SinkRecord]) -> None:
+        """Attach deterministic `exposure` triage metadata to all surviving SAST sinks."""
+        record_by_sink_id: dict[str, SinkRecord] = {}
+        for rec in records:
+            if getattr(rec, "security_node", None) is not None:
+                record_by_sink_id[rec.security_node.id] = rec
+        exposure_cache: dict[tuple[str, int], str] = {}
+        active_sink_ids = {edge.target_id for edge in self.edges}
+        for sink in self.sinks:
+            if sink.id not in active_sink_ids and "exposure" in sink.metadata:
+                continue
+            rec = record_by_sink_id.get(sink.id)
+            sink.metadata["exposure"] = self.classify_sink_exposure(sink, record=rec, cache=exposure_cache)
+
     def termination_checkpoint(self) -> dict:
         """Where the pipeline stands right now, for the SIGTERM/SIGINT flush in cli.py.
 
@@ -48120,6 +48793,12 @@ class TaintTracker:
                 _dropped_sink_ids.add(sink.id)
                 continue
 
+            if self._sink_sanitized_by_type_or_early_exit(record, sink, target_expr, cwe):
+                if sink in self.sinks:
+                    self.sinks.remove(sink)
+                _dropped_sink_ids.add(sink.id)
+                continue
+
             p11_source_id = sink.metadata.get("p11_source_id")
             if p11_source_id and not c22_open_owes_taint:
                 self.edges.append(DataFlowEdge(
@@ -48546,6 +49225,9 @@ class TaintTracker:
         if _dropped_sink_ids:
             self.edges = [edge for edge in self.edges if edge.target_id not in _dropped_sink_ids]
         self._reconcile_stage1_edges()
+        # Attach deterministic route-exposure triage metadata to every surviving SAST sink
+        # (`EXPOSED_PUBLIC_ROUTE`, `AUTH_PROTECTED_ROUTE`, or `INTERNAL_NON_WEB`).
+        self._annotate_sink_exposures(_cascade_records)
         _t_cascade_end = _time.perf_counter()
         print(f"TimeCodeSecurity [PROFILE] Graph evaluation (per-sink cascade): "
               f"{_t_cascade_end - _t_cascade:.2f}s ({len(self.sink_records)} sink records)",

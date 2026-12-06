@@ -363,7 +363,8 @@ def consolidate_with_cli_profile(findings: List[Dict[str, Any]]) -> List[Dict[st
 
     survivors = consolidate_findings([
         {"file": f["file"], "line": f["line_number"], "cwe": f["cwe"],
-         "severity": f["severity"], "category": f["category"], "message": f["cwe"]}
+         "severity": f["severity"], "category": f["category"], "message": f["cwe"],
+         **({"exposure": f["exposure"]} if f.get("exposure") else {})}
         for f in findings
     ])
     kept = {(s["file"], s["line"], s["cwe"]): s for s in survivors}
@@ -377,6 +378,8 @@ def consolidate_with_cli_profile(findings: List[Dict[str, Any]]) -> List[Dict[st
         if emitted_site in emitted_sites:
             continue
         finding["severity"] = site["severity"]
+        if site.get("exposure"):
+            finding["exposure"] = site["exposure"]
         if site.get("consolidated_from"):
             finding["consolidated_from"] = site["consolidated_from"]
         emitted_sites.add(emitted_site)
@@ -562,7 +565,8 @@ def execute_tcs_scan(
             "remediation": remediation,
             "proof_graph": edge.proof_graph.to_dict() if edge.proof_graph else None,
             "proof_graph_ascii": render_proof_graph_ascii(edge.proof_graph) if edge.proof_graph else None,
-            "discovery_mode": "STANDARD_SCAN"
+            "discovery_mode": "STANDARD_SCAN",
+            "exposure": sink.metadata.get("exposure", "INTERNAL_NON_WEB"),
         })
         vuln_idx += 1
 
