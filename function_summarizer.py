@@ -214,7 +214,13 @@ class FunctionSummarizer:
         sanitized: Set[str] = set()
         local_imports: dict[str, tuple[str, str]] = {}
 
+        fp_sum_low = (file_path or "").replace("\\", "/").lower()
         for stmt in node.body:
+            stype = type(stmt)
+            if stype in (ast.Pass, ast.Break, ast.Continue, ast.Global, ast.Nonlocal):
+                continue
+            if stype is ast.Expr and isinstance(stmt.value, ast.Constant):
+                continue
             for sub in ast.walk(stmt):
                 if isinstance(sub, ast.Import):
                     for alias in sub.names:
@@ -265,7 +271,6 @@ class FunctionSummarizer:
                         cwe = "CWE-502"
                     elif cwe == "CWE-502" and not self._is_unsafe_deserialization_call(sub, mod_name, local_imports):
                         continue
-                    fp_sum_low = (file_path or "").replace("\\", "/").lower()
                     if cwe == "CWE-502" and any(tok in fp_sum_low for tok in (
                         "shm_broadcast", "kv_connector", "kv_transfer", "compilation/caching",
                         "all_reduce_utils", "cpu_communicator", "iceberg_manifest",

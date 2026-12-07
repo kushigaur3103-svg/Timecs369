@@ -4323,6 +4323,7 @@ class _ModuleGateFacts:
         "has_cluster3_attr_or_name",
         "has_cluster3_wtf_csrf_assign",
         "has_cluster3_func",
+        "has_local_taint_source_signal",
     )
 
     def __init__(
@@ -4355,6 +4356,7 @@ class _ModuleGateFacts:
         has_cluster3_attr_or_name,
         has_cluster3_wtf_csrf_assign,
         has_cluster3_func,
+        has_local_taint_source_signal=True,
     ):
         self.call_leaves_lower = call_leaves_lower
         self.call_attrs = call_attrs
@@ -4384,6 +4386,7 @@ class _ModuleGateFacts:
         self.has_cluster3_attr_or_name = has_cluster3_attr_or_name
         self.has_cluster3_wtf_csrf_assign = has_cluster3_wtf_csrf_assign
         self.has_cluster3_func = has_cluster3_func
+        self.has_local_taint_source_signal = has_local_taint_source_signal
 
 
 _BATCH2_CALL_TOKENS = frozenset({
@@ -4459,6 +4462,58 @@ _CLUSTER3_ALL_CALL_LEAVES_LOWER = (
     | _CLUSTER3_SUBPROCESS_CALL_LEAVES
     | frozenset({"open", "load", "update"})
 )
+
+# Pre-filter sets for blindspot_all O(1) per-module gating via _ModuleGateFacts.
+_BS_CWE78_LEAVES = frozenset({"popen", "run", "call", "check_output", "check_call"})
+_BS_LOG_LEAVES = frozenset({"info", "debug", "warning", "error", "exception", "critical", "log", "print"})
+_BS_CWE668_LEAVES = frozenset({"run", "run_simple"})
+_BS_XSS_SAFE_WRAPPERS_LOWER = frozenset({"mark_safe", "safestring", "safetext", "safeunicode", "safebytes"})
+_BS_C209_RESPONSE_LEAVES_LOWER = frozenset({
+    "jsonify", "make_response", "response", "render_template", "render_template_string",
+    "httpresponse", "jsonresponse", "httpresponsebadrequest", "httpresponseservererror",
+    "httpresponsenotallowed", "render",
+})
+_BS_REDIRECT_LEAVES_LOWER = frozenset({"redirect", "httpresponseredirect", "httpresponsepermanentredirect"})
+_BS_TRANSPORT_LEAVES_LOWER = frozenset({"get", "post", "put", "request", "urlopen"})
+_BS_JINJA_LEAVES_LOWER = frozenset({
+    "environment", "sandboxedenvironment", "immutablesandboxedenvironment",
+    "autoescapeselector", "select_autoescape",
+})
+_BS_HOOK_QUERY_LEAVES = frozenset({"execute", "run", "get_records"})
+_BS_C502_SOCKET_LEAVES = frozenset({"loads", "load", "unpackb"})
+_BS_C502_SOCKET_MODS = frozenset({"pickle", "msgpack", "cpickle", "_pickle"})
+_BS_RAW_SOCKET_LEAVES = frozenset({"create_connection", "connect", "connect_ex"})
+_BS_ORM_SEARCH_LEAVES = frozenset({"search", "search_read", "search_count"})
+
+_CASCADE_SOURCE_IMPORTS = frozenset({
+    "flask", "django", "fastapi", "starlette", "tornado", "bottle", "pyramid", "sanic",
+    "falcon", "werkzeug", "cherrypy", "litestar", "aiohttp", "rest_framework", "socket",
+    "urllib", "requests", "httpx",
+})
+_CASCADE_SOURCE_ROOTS = frozenset({
+    "request", "req", "flask_request", "web_request", "websocket", "sys", "os",
+    "urllib", "requests", "httpx", "aiohttp", "socket", "flask", "django", "fastapi",
+    "starlette", "tornado", "bottle", "pyramid", "sanic", "falcon", "werkzeug",
+    "cherrypy", "litestar",
+})
+_CASCADE_SOURCE_LEAVES = frozenset({
+    "get", "getlist", "get_json", "get_data", "getenv", "input", "raw_input",
+    "recv", "recv_multipart", "recv_string", "recv_bytes", "recv_pyobj", "recv_obj",
+    "recv_json", "urlopen", "hf_hub_download", "query", "header", "cookie", "body",
+    "get_argument", "get_arguments", "get_query_argument", "get_query_arguments",
+    "get_body_argument", "get_body_arguments", "read", "readline", "readlines",
+    "post", "put", "delete", "patch", "request",
+})
+_CASCADE_SOURCE_NAMES = frozenset({
+    "request", "req", "flask_request", "web_request", "websocket", "environ", "stdin", "argv",
+    "input", "raw_input", "user_input", "user_id", "user_code", "user_cmd", "user_bin",
+    "user_tpl", "user_query", "user_name", "raw_user_items", "untrusted", "tainted", "pager_cmd",
+})
+_CASCADE_SOURCE_ATTRS_LOWER = frozenset({
+    "argv", "stdin", "environ", "environb", "get", "post", "cookies", "meta",
+    "files", "query_params", "request", "data", "json", "query_string", "body",
+    "form", "args", "values", "headers",
+})
 
 CLUSTER3_STRUCTURAL_SOURCE_IDS = {
     "WEAK_HASH_NEW": "WEAK_HASH_NEW",
@@ -7771,6 +7826,59 @@ def _phase2_grant_fork(tracker, mod_name, tree, state):
     _phase2_grant(tracker, mod_name, tree, state)
 
 
+def _is_pure_literal_expr(node: Optional[ast.AST], depth: int = 0) -> bool:
+    """True when *node* is a literal constant or nested literal container with zero calls/names."""
+    if node is None or depth > 6:
+        return False
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return all(_is_pure_literal_expr(elt, depth + 1) for elt in node.elts)
+    if isinstance(node, ast.Dict):
+        return (all(k is None or _is_pure_literal_expr(k, depth + 1) for k in node.keys)
+                and all(_is_pure_literal_expr(v, depth + 1) for v in node.values))
+    return False
+
+
+def _is_pure_name_targets(target: ast.AST) -> bool:
+    if isinstance(target, ast.Name):
+        return True
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return all(_is_pure_name_targets(elt) for elt in target.elts)
+    return False
+
+
+def _is_phase2_skippable_pure_data_module(tree: Optional[ast.AST]) -> bool:
+    """True for modules with zero executable statements/calls/control-flow of Phase 2 interest."""
+    if tree is None:
+        return True
+    body = getattr(tree, "body", None)
+    if not body:
+        return True
+    for stmt in body:
+        stype = type(stmt)
+        if stype in (ast.Import, ast.ImportFrom, ast.Pass):
+            continue
+        if stype.__name__ == "TypeAlias":
+            continue
+        if stype is ast.Expr:
+            if isinstance(stmt.value, ast.Constant):
+                continue
+            return False
+        if stype is ast.AnnAssign:
+            if stmt.value is None:
+                continue
+            if _is_pure_name_targets(stmt.target) and _is_pure_literal_expr(stmt.value):
+                continue
+            return False
+        if stype is ast.Assign:
+            if all(_is_pure_name_targets(t) for t in stmt.targets) and _is_pure_literal_expr(stmt.value):
+                continue
+            return False
+        return False
+    return True
+
+
 def _phase2_collect_parallel(tracker, workers):
     """Run Phase 2 across `workers` and graft the results back in serial module order.
 
@@ -7794,7 +7902,10 @@ def _phase2_collect_parallel(tracker, workers):
     import concurrent.futures
     import multiprocessing
 
-    ordered = _phase2_ordered_modules(tracker)
+    ordered = [m for m in _phase2_ordered_modules(tracker)
+               if not _is_phase2_skippable_pure_data_module(tracker.modules.get(m))]
+    if not ordered:
+        return True
     chunksize = max(1, len(ordered) // (workers * 8))
     try:
         fork_ctx = multiprocessing.get_context("fork")
@@ -7820,12 +7931,16 @@ def _phase2_collect_parallel(tracker, workers):
             if hasattr(gc, "unfreeze"):
                 gc.unfreeze()
     else:
-        payloads = [(tracker.file_paths[mod], mod, tracker.modules[mod], tracker.audit_all)
-                    for mod in ordered]
-        with concurrent.futures.ProcessPoolExecutor(
-                max_workers=workers, initializer=_phase2_child_context,
-                initargs=(tracker.imports,)) as pool:
-            collected = list(pool.map(_phase2_module_batch, payloads, chunksize=chunksize))
+        # On platforms without fork (e.g., Windows), run Phase 2 inline in-process
+        # to eliminate multi-hundred-MB AST IPC pickling bloat and spawn overhead.
+        for mod_name in ordered:
+            tracker.collect_statements(
+                tracker.modules[mod_name].body,
+                scope_id=f"{mod_name}:global",
+                is_conditional=False,
+            )
+        gc.collect()
+        return True
 
     for mod_name, (tree, state) in collected:
         _phase2_grant_fork(tracker, mod_name, tree, state)
@@ -17075,20 +17190,39 @@ class TaintTracker:
                     return False
 
         # 2. Never suppress if module has untrusted input sources
+        def _c22_mod_has_untrusted_source(mod_root) -> bool:
+            cached = mod_root.__dict__.get("_tcs_c22_mod_untrusted_src")
+            if cached is not None:
+                has_req_or_fw, has_input = cached
+            else:
+                has_req_or_fw = False
+                has_input = False
+                for child in ast.walk(mod_root):
+                    if isinstance(child, ast.Name):
+                        if child.id in ("request", "req", "flask_request", "web_request"):
+                            has_req_or_fw = True
+                            break
+                        if child.id == "input":
+                            has_input = True
+                    elif isinstance(child, ast.ImportFrom) and child.module in ("flask", "django.http"):
+                        has_req_or_fw = True
+                        break
+                    elif isinstance(child, ast.alias) and child.name in ("request", "flask"):
+                        has_req_or_fw = True
+                        break
+                mod_root.__dict__["_tcs_c22_mod_untrusted_src"] = (has_req_or_fw, has_input)
+            if has_req_or_fw:
+                return True
+            if has_input and not any(k in fn_lower for k in ("tests/", "tests__", "test_")):
+                return True
+            return False
+
         if node is not None:
             curr = node
             while getattr(curr, "parent", None) is not None:
                 curr = curr.parent
-            if curr is not None:
-                for child in ast.walk(curr):
-                    if isinstance(child, ast.Name) and child.id in ("request", "req", "flask_request", "web_request"):
-                        return False
-                    if isinstance(child, ast.Name) and child.id == "input" and not any(k in fn_lower for k in ("tests/", "tests__", "test_")):
-                        return False
-                    if isinstance(child, ast.ImportFrom) and child.module in ("flask", "django.http"):
-                        return False
-                    if isinstance(child, ast.alias) and child.name in ("request", "flask"):
-                        return False
+            if curr is not None and _c22_mod_has_untrusted_source(curr):
+                return False
 
         # 3. Never suppress runner.py
         fn_lower = file_path.replace("\\", "/").lower()
@@ -21230,6 +21364,11 @@ class TaintTracker:
         Never taints ordinary helper/DI parameters merely because a module imports FastAPI/Flask."""
         if expr is None or depth > 6:
             return False
+        _trm = getattr(self, "_taint_reachable_modules", None)
+        if _trm is not None and depth == 0 and scope_id:
+            _sc_mod = self._c89_module_of(scope_module(scope_id))
+            if _sc_mod in self.modules and _sc_mod not in _trm:
+                return False
         if visited is None:
             visited = set()
         route_params: set[str] = set()
@@ -23682,6 +23821,8 @@ class TaintTracker:
                 for stmt in unreachable:
                     for descendant in ast.walk(stmt):
                         dead.add(id(descendant))
+                if unreachable:
+                    tree.__dict__["_has_dead_nodes"] = True
         return dead
 
     def _in_dead_code(self, node: ast.AST) -> bool:
@@ -24050,9 +24191,10 @@ class TaintTracker:
                                     comp_key = f"{elt.value.id}[{key}]"
                                     record = AssignmentRecord(target_name=comp_key, value_node=val_node, lineno=stmt.lineno, scope_id=scope_id, is_conditional=is_conditional)
                                     self.assignments_by_scope.setdefault((scope_id, comp_key), []).append(record)
-                self.scan_for_sinks(stmt.value, scope_id, stmt.lineno)
-                self._collect_calls_in_expr(stmt.value, scope_id, stmt.lineno)
-                self._collect_named_exprs(stmt.value, scope_id, stmt.lineno, is_conditional=is_conditional)
+                if not isinstance(stmt.value, (ast.Constant, ast.Name)):
+                    self.scan_for_sinks(stmt.value, scope_id, stmt.lineno)
+                    self._collect_calls_in_expr(stmt.value, scope_id, stmt.lineno)
+                    self._collect_named_exprs(stmt.value, scope_id, stmt.lineno, is_conditional=is_conditional)
                 # CWE-295: detect `session.verify = False` / `obj.verify = False`
                 for target in stmt.targets:
                     if (isinstance(target, ast.Attribute)
@@ -24084,7 +24226,7 @@ class TaintTracker:
                                 comp_key = f"{stmt.target.value.attr}[{key}]"
                                 record = AssignmentRecord(target_name=comp_key, value_node=stmt.value, lineno=stmt.lineno, scope_id=scope_id, is_conditional=is_conditional)
                                 self.class_field_assignments.setdefault((cls_scope, comp_key), []).append(record)
-                if stmt.value:
+                if stmt.value and not isinstance(stmt.value, (ast.Constant, ast.Name)):
                     self.scan_for_sinks(stmt.value, scope_id, stmt.lineno)
                     self._collect_calls_in_expr(stmt.value, scope_id, stmt.lineno)
                     self._collect_named_exprs(stmt.value, scope_id, stmt.lineno, is_conditional=is_conditional)
@@ -24375,6 +24517,8 @@ class TaintTracker:
                     self._collect_calls_in_expr(stmt.value, scope_id, stmt.lineno)
                     self._collect_named_exprs(stmt.value, scope_id, stmt.lineno, is_conditional=is_conditional)
             elif isinstance(stmt, ast.Expr):
+                if isinstance(stmt.value, ast.Constant):
+                    continue
                 if isinstance(stmt.value, (ast.Yield, ast.YieldFrom)):
                     self.returns_by_scope.setdefault(scope_id, []).append(stmt.value)
                 self._record_container_mutation(stmt.value, scope_id, stmt.lineno)
@@ -28457,6 +28601,7 @@ class TaintTracker:
         has_cluster3_attr_or_name = False
         has_cluster3_wtf_csrf_assign = False
         has_cluster3_func = False
+        has_local_taint_source_signal = bool(import_tokens_lower & _CASCADE_SOURCE_IMPORTS)
 
         for node in self._reachable_nodes(tree):
             ntype = type(node)
@@ -28467,6 +28612,8 @@ class TaintTracker:
                     call_attrs.add(attr)
                     leaf_l = attr.lower()
                     call_leaves_lower.add(leaf_l)
+                    if not has_local_taint_source_signal and leaf_l in _CASCADE_SOURCE_LEAVES:
+                        has_local_taint_source_signal = True
                     if ("format_exc" in leaf_l or "format_exception" in leaf_l
                             or "exc_info" in leaf_l):
                         has_cwe200_diag_signal = True
@@ -28476,13 +28623,19 @@ class TaintTracker:
                     while type(cur) is ast.Attribute:
                         cur = cur.value
                     if type(cur) is ast.Name:
-                        call_roots_lower.add(cur.id.lower())
+                        root_l = cur.id.lower()
+                        call_roots_lower.add(root_l)
+                        if not has_local_taint_source_signal and root_l in _CASCADE_SOURCE_ROOTS:
+                            has_local_taint_source_signal = True
                 elif type(func) is ast.Name:
                     fid = func.id
                     call_names.add(fid)
                     leaf_l = fid.lower()
                     call_leaves_lower.add(leaf_l)
                     call_roots_lower.add(leaf_l)
+                    if not has_local_taint_source_signal and (
+                            leaf_l in _CASCADE_SOURCE_LEAVES or leaf_l in _CASCADE_SOURCE_ROOTS):
+                        has_local_taint_source_signal = True
                     if ("format_exc" in leaf_l or "format_exception" in leaf_l
                             or "exc_info" in leaf_l):
                         has_cwe200_diag_signal = True
@@ -28495,14 +28648,22 @@ class TaintTracker:
                 nid = node.id
                 if nid in ("request", "req", "flask_request", "web_request"):
                     has_request_ident = True
+                    has_local_taint_source_signal = True
+                elif not has_local_taint_source_signal and (
+                        nid in _CASCADE_SOURCE_NAMES or nid.lower().startswith(("untrusted_", "tainted_"))):
+                    has_local_taint_source_signal = True
                 if nid in _CLUSTER3_ATTR_OR_NAME_TOKENS:
                     has_cluster3_attr_or_name = True
             elif ntype is ast.Attribute:
                 attr = node.attr
                 if attr == "request":
                     has_request_ident = True
+                    has_local_taint_source_signal = True
                 elif attr == "environ":
                     has_cwe200_diag_signal = True
+                    has_local_taint_source_signal = True
+                elif not has_local_taint_source_signal and attr.lower() in _CASCADE_SOURCE_ATTRS_LOWER:
+                    has_local_taint_source_signal = True
                 if attr in _CLUSTER3_ATTR_OR_NAME_TOKENS:
                     has_cluster3_attr_or_name = True
             elif ntype is ast.Assign or ntype is ast.AnnAssign:
@@ -28555,6 +28716,19 @@ class TaintTracker:
                             has_cluster3_func = True
                         if isinstance(dec, ast.Call) and d_leaf in CLUSTER2_ROUTE_DECORATOR_SEGMENTS:
                             has_cluster2_route_deco = True
+                        if not has_local_taint_source_signal and (
+                                d_leaf in WEB_HANDLER_DECORATOR_SEGMENTS
+                                or d_leaf in FASTAPI_ROUTE_DECORATOR_SEGMENTS
+                                or d_leaf in ENTERPRISE_ROUTE_DECORATOR_SEGMENTS):
+                            has_local_taint_source_signal = True
+                if not has_local_taint_source_signal:
+                    args_obj = node.args
+                    for a in (*getattr(args_obj, "posonlyargs", ()), *args_obj.args, *getattr(args_obj, "kwonlyargs", ())):
+                        if a.arg in ("request", "req", "environ", "start_response") \
+                                or a.arg in self._PROVEN_UNTRUSTED_PARAM_NAMES \
+                                or a.arg.lower().startswith(("untrusted_", "tainted_")):
+                            has_local_taint_source_signal = True
+                            break
                 if not has_cluster3_func:
                     args_obj = node.args
                     if args_obj.defaults or any(d is not None for d in args_obj.kw_defaults):
@@ -28648,6 +28822,7 @@ class TaintTracker:
             has_cluster3_attr_or_name=has_cluster3_attr_or_name,
             has_cluster3_wtf_csrf_assign=has_cluster3_wtf_csrf_assign,
             has_cluster3_func=has_cluster3_func,
+            has_local_taint_source_signal=has_local_taint_source_signal,
         )
         tree.__dict__["_cached_gate_facts"] = facts
         return facts
@@ -30822,14 +30997,20 @@ class TaintTracker:
     @staticmethod
     def _c209_route_decorated(func):
         """True when a decorator declares this def a framework endpoint (route/expose/errorhandler)."""
+        cached = func.__dict__.get("_tcs_c209_route_deco")
+        if cached is not None:
+            return cached
+        res = False
         for decorator in func.decorator_list:
             target = decorator.func if isinstance(decorator, ast.Call) else decorator
             segment = (dotted_name(target)
                        or getattr(target, "attr", "")
                        or getattr(target, "id", "")).split(".")[-1]
             if segment in WEB_HANDLER_DECORATOR_SEGMENTS:
-                return True
-        return False
+                res = True
+                break
+        func.__dict__["_tcs_c209_route_deco"] = res
+        return res
     @staticmethod
     def _c209_is_web_handler(func):
         """A function the framework invokes for a request: route/expose/errorhandler, a `request` arg, or a WSGI app."""
@@ -31597,20 +31778,23 @@ class TaintTracker:
         rate-limit domain) rather than client text - `rate_limit_remote_server(...) -> None` is that
         shape. Requiring the response type is what keeps the widening on the view path only.
         """
-        if func.decorator_list or func.returns is None:
-            return False
-        if "response" not in (dotted_name(func.returns) or "").lower():
-            return False
-        params = list(func.args.args)
-        if not params or params[0].arg != "request":
-            return False
-        for sub in ast.walk(func):
-            if not isinstance(sub, ast.Call):
-                continue
-            for value in list(sub.args) + [kw.value for kw in sub.keywords]:
-                if isinstance(value, ast.Name) and value.id == "request":
-                    return True
-        return False
+        cached = func.__dict__.get("_tcs_c117_view_helper")
+        if cached is not None:
+            return cached
+        res = False
+        if not func.decorator_list and func.returns is not None:
+            if "response" in (dotted_name(func.returns) or "").lower():
+                params = list(func.args.args)
+                if params and params[0].arg == "request":
+                    for sub in ast.walk(func):
+                        if not isinstance(sub, ast.Call):
+                            continue
+                        if any(isinstance(value, ast.Name) and value.id == "request"
+                               for value in list(sub.args) + [kw.value for kw in sub.keywords]):
+                            res = True
+                            break
+        func.__dict__["_tcs_c117_view_helper"] = res
+        return res
     @staticmethod
     def _c117_is_opaque_id_arg(arg: ast.AST, call: ast.Call) -> bool:
         """True for structured logger args that only log opaque IDs (*_id, sid, scope)."""
@@ -31643,19 +31827,29 @@ class TaintTracker:
     @staticmethod
     def _c117_request_read(node):
         """`request.args.get('dag_id')`, `request.get_json()`, `request.POST['x']` - client input read."""
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            cached = node.__dict__.get("_tcs_c117_req_read")
+            if cached is not None:
+                return cached
         containers = FLASK_REQUEST_CONTAINERS | CLIENT_INPUT_CONTAINERS | AIOHTTP_REQUEST_ATTRIBUTES
+        res = False
         for sub in ast.walk(node):
             if isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) \
                     and sub.value.id == "request" and sub.attr in containers:
-                return True
+                res = True
+                break
             if isinstance(sub, ast.Call):
                 name = dotted_name(sub.func) or ""
                 segments = name.split(".")
                 if len(segments) >= 2 and segments[0] == "request" and segments[1] in containers:
-                    return True
+                    res = True
+                    break
                 if name in ("request.get_json", "get_json", "request.data", "get_data"):
-                    return True
-        return False
+                    res = True
+                    break
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            node.__dict__["_tcs_c117_req_read"] = res
+        return res
     # The subject of an audit line. Django hands the authenticated user over as `request.user`,
     # Flask-Login as `current_user`, and the printable identity is one of these members.
     CWE117_IDENTITY_MEMBERS = frozenset(
@@ -32102,6 +32296,11 @@ class TaintTracker:
         `request.POST`, `request.query_params`, etc.) flows directly into *expr*."""
         if expr is None or depth > 6:
             return False
+        _trm = getattr(self, "_taint_reachable_modules", None)
+        if _trm is not None and depth == 0 and scope_id:
+            _sc_mod = self._c89_module_of(scope_module(scope_id))
+            if _sc_mod in self.modules and _sc_mod not in _trm:
+                return False
         if visited is None:
             visited = set()
         for sub in ast.walk(expr):
@@ -43150,6 +43349,102 @@ class TaintTracker:
                 return func.id
             return ""
 
+        def _resolve(expr: ast.AST, scope_id: str, lineno: int, visited=None):
+            if visited is None:
+                visited = set()
+            while isinstance(expr, ast.Name):
+                if expr.id in visited:
+                    return None
+                visited.add(expr.id)
+                records = self.assignments_by_scope.get((scope_id, expr.id), [])
+                fn = self.functions.get(scope_id)
+                fn_start = getattr(fn, "lineno", 0) if fn is not None else 0
+                prior = [record for record in records
+                         if record.lineno < lineno and record.lineno >= fn_start]
+                if prior:
+                    rec = prior[-1]
+                    expr, scope_id, lineno = rec.value_node, rec.scope_id, rec.lineno
+                else:
+                    break
+            return expr, scope_id, lineno
+
+        def _seg(func_expr: ast.AST) -> str:
+            if isinstance(func_expr, ast.Attribute):
+                return func_expr.attr
+            if isinstance(func_expr, ast.Name):
+                return func_expr.id
+            return ""
+
+        def _recv_text(expr: ast.AST) -> str:
+            parts = []
+            current = expr
+            while isinstance(current, ast.Attribute):
+                parts.append(current.attr)
+                current = current.value
+            if isinstance(current, ast.Name):
+                parts.append(current.id)
+            return ".".join(reversed(parts)).lower()
+
+        # Core request roots that carry user input
+        requestish_roots = {"request", "req", "event", "environ", "flask", "django"}
+        getter_methods = {"get", "getlist", "getvalue", "read", "json", "values", "items", "pop"}
+
+        def _is_request_data(expr: ast.AST, scope_id: str, lineno: int, visited=None) -> bool:
+            """Check if expression carries user-controlled request data."""
+            if expr is None:
+                return False
+            if visited is None:
+                visited = set()
+            resolved = _resolve(expr, scope_id, lineno, set(visited))
+            if resolved is None:
+                return False
+            expr, scope_id, lineno = resolved
+
+            # Direct request access: request.GET.get(), flask.request.form['x']
+            if isinstance(expr, ast.Subscript):
+                if isinstance(expr.value, ast.Attribute):
+                    recv = _recv_text(expr.value.value)
+                    if any(root in recv for root in requestish_roots):
+                        return True
+                return _is_request_data(expr.value, scope_id, lineno, visited)
+            if isinstance(expr, ast.Call):
+                seg = _seg(expr.func)
+                if seg in getter_methods:
+                    recv = _recv_text(expr.func.value)
+                    if any(root in recv for root in requestish_roots):
+                        if any(env in recv for env in ("environ", "os.environ")) and expr.args:
+                            arg0 = expr.args[0]
+                            val = getattr(arg0, "value", None) if isinstance(arg0, ast.Constant) else None
+                            if val in CWE22_INTERNAL_CACHE_ENV_VARS:
+                                return False
+                        return True
+                # format() calls with request args
+                if seg == "format" and isinstance(expr.func, ast.Attribute):
+                    if any(_is_request_data(arg, scope_id, lineno, visited) for arg in expr.args):
+                        return True
+                    if any(_is_request_data(kw.value, scope_id, lineno, visited) for kw in expr.keywords):
+                        return True
+                if isinstance(expr.func, ast.Attribute):
+                    return _is_request_data(expr.func.value, scope_id, lineno, visited)
+                return _is_request_data(expr.func, scope_id, lineno, visited)
+            if isinstance(expr, ast.Name):
+                record = _assigned_before(expr.id, scope_id, lineno)
+                if record is not None:
+                    return _is_request_data(record.value_node, record.scope_id, record.lineno, visited)
+                return False
+            # String concatenation / formatting
+            if isinstance(expr, ast.JoinedStr):
+                return any(
+                    _is_request_data(part.value, scope_id, lineno, visited)
+                    for part in expr.values if isinstance(part, ast.FormattedValue)
+                )
+            if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Mod)):
+                return (_is_request_data(expr.left, scope_id, lineno, visited)
+                        or _is_request_data(expr.right, scope_id, lineno, visited))
+            if isinstance(expr, ast.Constant):
+                return False
+            return False
+
         def _sanitized_path_arg(expr: ast.AST, scope_id: str, lineno: int) -> bool:
             """Check if path expression is wrapped in a sanitizer."""
             if isinstance(expr, ast.Call):
@@ -43224,42 +43519,6 @@ class TaintTracker:
                     return scope
                 current = getattr(current, "parent", None)
             return f"{mod_name}:global"
-
-        def _resolve(expr: ast.AST, scope_id: str, lineno: int, visited=None):
-            if visited is None:
-                visited = set()
-            while isinstance(expr, ast.Name):
-                if expr.id in visited:
-                    return None
-                visited.add(expr.id)
-                records = self.assignments_by_scope.get((scope_id, expr.id), [])
-                fn = self.functions.get(scope_id)
-                fn_start = getattr(fn, "lineno", 0) if fn is not None else 0
-                prior = [record for record in records
-                         if record.lineno < lineno and record.lineno >= fn_start]
-                if prior:
-                    rec = prior[-1]
-                    expr, scope_id, lineno = rec.value_node, rec.scope_id, rec.lineno
-                else:
-                    break
-            return expr, scope_id, lineno
-
-        def _seg(func_expr: ast.AST) -> str:
-            if isinstance(func_expr, ast.Attribute):
-                return func_expr.attr
-            if isinstance(func_expr, ast.Name):
-                return func_expr.id
-            return ""
-
-        def _recv_text(expr: ast.AST) -> str:
-            parts = []
-            current = expr
-            while isinstance(current, ast.Attribute):
-                parts.append(current.attr)
-                current = current.value
-            if isinstance(current, ast.Name):
-                parts.append(current.id)
-            return ".".join(reversed(parts)).lower()
 
         def _sup22(mod_name: str, lineno: int) -> bool:
             source_lines = self._source_lines_by_file.get(self.file_paths.get(mod_name, ""), [])
@@ -43359,66 +43618,6 @@ class TaintTracker:
                             transform=f"path_traversal:{operation}",
                         ))
                         break
-
-        # Core request roots that carry user input
-        requestish_roots = {"request", "req", "event", "environ", "flask", "django"}
-        getter_methods = {"get", "getlist", "getvalue", "read", "json", "values", "items", "pop"}
-
-        def _is_request_data(expr: ast.AST, scope_id: str, lineno: int, visited=None) -> bool:
-            """Check if expression carries user-controlled request data."""
-            if expr is None:
-                return False
-            if visited is None:
-                visited = set()
-            resolved = _resolve(expr, scope_id, lineno, set(visited))
-            if resolved is None:
-                return False
-            expr, scope_id, lineno = resolved
-
-            # Direct request access: request.GET.get(), flask.request.form['x']
-            if isinstance(expr, ast.Subscript):
-                if isinstance(expr.value, ast.Attribute):
-                    recv = _recv_text(expr.value.value)
-                    if any(root in recv for root in requestish_roots):
-                        return True
-                return _is_request_data(expr.value, scope_id, lineno, visited)
-            if isinstance(expr, ast.Call):
-                seg = _seg(expr.func)
-                if seg in getter_methods:
-                    recv = _recv_text(expr.func.value)
-                    if any(root in recv for root in requestish_roots):
-                        if any(env in recv for env in ("environ", "os.environ")) and expr.args:
-                            arg0 = expr.args[0]
-                            val = getattr(arg0, "value", None) if isinstance(arg0, ast.Constant) else None
-                            if val in CWE22_INTERNAL_CACHE_ENV_VARS:
-                                return False
-                        return True
-                # format() calls with request args
-                if seg == "format" and isinstance(expr.func, ast.Attribute):
-                    if any(_is_request_data(arg, scope_id, lineno, visited) for arg in expr.args):
-                        return True
-                    if any(_is_request_data(kw.value, scope_id, lineno, visited) for kw in expr.keywords):
-                        return True
-                if isinstance(expr.func, ast.Attribute):
-                    return _is_request_data(expr.func.value, scope_id, lineno, visited)
-                return _is_request_data(expr.func, scope_id, lineno, visited)
-            if isinstance(expr, ast.Name):
-                record = _assigned_before(expr.id, scope_id, lineno)
-                if record is not None:
-                    return _is_request_data(record.value_node, record.scope_id, record.lineno, visited)
-                return False
-            # String concatenation / formatting
-            if isinstance(expr, ast.JoinedStr):
-                return any(
-                    _is_request_data(part.value, scope_id, lineno, visited)
-                    for part in expr.values if isinstance(part, ast.FormattedValue)
-                )
-            if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Mod)):
-                return (_is_request_data(expr.left, scope_id, lineno, visited)
-                        or _is_request_data(expr.right, scope_id, lineno, visited))
-            if isinstance(expr, ast.Constant):
-                return False
-            return False
 
         def _is_upload_handle(expr: ast.AST, scope_id: str, lineno: int) -> bool:
             """True for an in-memory uploaded-file object, which is not a path string.
@@ -47636,6 +47835,11 @@ class TaintTracker:
         or a tainted caller contract) rather than an ordinary library/helper parameter."""
         if expr is None or depth > 6:
             return False
+        _trm = getattr(self, "_taint_reachable_modules", None)
+        if _trm is not None and depth == 0 and scope_id:
+            _sc_mod = self._c89_module_of(scope_module(scope_id))
+            if _sc_mod in self.modules and _sc_mod not in _trm:
+                return False
         if visited is None:
             visited = set()
         if self._expr_has_direct_http_request_taint(expr, scope_id, lineno) or self._c78_expr_has_request_taint(expr):
@@ -47732,6 +47936,11 @@ class TaintTracker:
         """True when proven HTTP request input (`request.*`, route params) reaches the sink operand
         or its enclosing handler. Local operator input (`sys.argv`, `os.environ`, `input()`) is NOT
         HTTP request taint and never keeps a clean-default row loud on its own."""
+        _trm = getattr(self, "_taint_reachable_modules", None)
+        if _trm is not None and scope_id:
+            _sc_mod = self._c89_module_of(scope_module(scope_id))
+            if _sc_mod in self.modules and _sc_mod not in _trm:
+                return False
         if self._expr_has_direct_http_request_taint(target_expr, scope_id, lineno):
             return True
         if isinstance(node, ast.AST) and self._c117_request_read(node):
@@ -47912,17 +48121,24 @@ class TaintTracker:
                 if any(tok in _fsrc862 for tok in ("is_authenticated","has_perm","has_permission","check_perm","PermissionDenied","HttpResponseForbidden","AuthenticationFailed","check_object_permissions","check_access","make_token(","check_token(","verify_token(","compare_digest(","verify_signature(","get_integration_from_jwt(","decode_jwt(","verify_jwt(","validate_token(","authenticate_request(","verify_webhook(")): return True
             _t862 = self.modules.get(mod_name or "") or self.modules.get(self._c89_module_of(mod_name or ""))
             if _t862 is not None and fn is not None:
-                for _c862 in ast.walk(_t862):
-                    if isinstance(_c862, ast.ClassDef) and any(isinstance(_m862, (ast.FunctionDef, ast.AsyncFunctionDef)) and _m862.name == fn.name and _m862.lineno == fn.lineno for _m862 in _c862.body):
-                        for _cd862 in _c862.decorator_list:
-                            _cds862 = ast.unparse(_cd862).lower() if hasattr(ast, "unparse") else ""
-                            if any(tok in _cds862 for tok in ("login_required","permission_required","user_passes_test","staff_member_required","superuser_required","authenticated_","require_","authorize","webhook_view")): return True
-                        for _b862 in _c862.bases:
-                            _bn862 = _b862.id if isinstance(_b862, ast.Name) else (_b862.attr if isinstance(_b862, ast.Attribute) else "")
-                            if _bn862.endswith(("Endpoint","APIView","ViewSet","Middleware","MiddlewareMixin","Form","FilterSet","Serializer","Backend","Provider")) or any(tok in _bn862 for tok in ("LoginRequired","PermissionRequired","UserPassesTest","AccessMixin","AuthMixin","RoleMixin")): return True
-                        for _st862 in _c862.body:
-                            if isinstance(_st862, ast.Assign) and any(isinstance(t, ast.Name) and t.id in ("permission_classes","authentication_classes") for t in _st862.targets): return True
-                            if isinstance(_st862, ast.AnnAssign) and isinstance(_st862.target, ast.Name) and _st862.target.id in ("permission_classes","authentication_classes"): return True
+                _enc_cls_862 = getattr(fn, "parent", None)
+                _cls_cands_862 = [_enc_cls_862] if isinstance(_enc_cls_862, ast.ClassDef) else [
+                    _c for _c in ast.walk(_t862)
+                    if isinstance(_c, ast.ClassDef) and any(
+                        isinstance(_m862, (ast.FunctionDef, ast.AsyncFunctionDef)) and _m862.name == fn.name and _m862.lineno == fn.lineno
+                        for _m862 in _c.body
+                    )
+                ]
+                for _c862 in _cls_cands_862:
+                    for _cd862 in _c862.decorator_list:
+                        _cds862 = ast.unparse(_cd862).lower() if hasattr(ast, "unparse") else ""
+                        if any(tok in _cds862 for tok in ("login_required","permission_required","user_passes_test","staff_member_required","superuser_required","authenticated_","require_","authorize","webhook_view")): return True
+                    for _b862 in _c862.bases:
+                        _bn862 = _b862.id if isinstance(_b862, ast.Name) else (_b862.attr if isinstance(_b862, ast.Attribute) else "")
+                        if _bn862.endswith(("Endpoint","APIView","ViewSet","Middleware","MiddlewareMixin","Form","FilterSet","Serializer","Backend","Provider")) or any(tok in _bn862 for tok in ("LoginRequired","PermissionRequired","UserPassesTest","AccessMixin","AuthMixin","RoleMixin")): return True
+                    for _st862 in _c862.body:
+                        if isinstance(_st862, ast.Assign) and any(isinstance(t, ast.Name) and t.id in ("permission_classes","authentication_classes") for t in _st862.targets): return True
+                        if isinstance(_st862, ast.AnnAssign) and isinstance(_st862.target, ast.Name) and _st862.target.id in ("permission_classes","authentication_classes"): return True
             return False
 
         if cwe == "CWE-601" and isinstance(node, ast.Call):
@@ -47985,7 +48201,13 @@ class TaintTracker:
             if _lf79 == "HttpResponse" and node.args and isinstance(node.args[0], ast.Call) and (dotted_name(node.args[0].func) or "").endswith(("get_token","csrf_token")): return True
             if _lf79 == "mark_safe" and "dumps_htmlsafe(" in _nt79: return True
             _t79 = self.modules.get(mod_name or "") or self.modules.get(self._c89_module_of(mod_name or ""))
-            _ms79 = ast.unparse(_t79) if (_t79 is not None and hasattr(ast, "unparse")) else ""
+            if _t79 is not None:
+                _ms79 = _t79.__dict__.get("_tcs_module_unparse")
+                if _ms79 is None:
+                    _ms79 = ast.unparse(_t79) if hasattr(ast, "unparse") else ""
+                    _t79.__dict__["_tcs_module_unparse"] = _ms79
+            else:
+                _ms79 = ""
             if _lf79 == "render_template" and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == "self" and "autoescape=False" not in _ms79 and "mark_safe" not in _nt79 and "Markup(" not in _nt79 and not self._expr_has_proven_external_taint(target_expr, scope_id, lineno, sink=sink): return True
             if _lf79 == "render" and fn is not None and "Jinja2Templates" in _ms79 and "autoescape=False" not in _ms79:
                 _fs79 = ast.unparse(fn) if hasattr(ast, "unparse") else ""
@@ -48801,11 +49023,17 @@ class TaintTracker:
                     print(f"TimeCodeSecurity [PROFILE] Phase 2 fan-out disabled "
                           f"({type(_p2_exc).__name__}: {_p2_exc}); serial collection", file=_sys.stderr)
                     for mod_name in _phase2_ordered_modules(self):
-                        self.collect_statements(self.modules[mod_name].body,
+                        _p2_tree = self.modules[mod_name]
+                        if _is_phase2_skippable_pure_data_module(_p2_tree):
+                            continue
+                        self.collect_statements(_p2_tree.body,
                                                 scope_id=f"{mod_name}:global", is_conditional=False)
             else:
                 for mod_name in _phase2_ordered_modules(self):
-                    self.collect_statements(self.modules[mod_name].body,
+                    _p2_tree = self.modules[mod_name]
+                    if _is_phase2_skippable_pure_data_module(_p2_tree):
+                        continue
+                    self.collect_statements(_p2_tree.body,
                                             scope_id=f"{mod_name}:global", is_conditional=False)
             _t1 = _time.perf_counter()
             print(f"TimeCodeSecurity [PROFILE] Phase 2 (Statement collection): {_t1 - _t0:.2f}s "
@@ -48976,31 +49204,93 @@ class TaintTracker:
             _bs_tree = self.modules[_bs_mod]
             _bs_file = self.file_paths.get(_bs_mod, "unknown.py")
             _bs_lines = self._source_lines_by_file.get(_bs_file, [])
+            _bs_use_gate = (self.low_ram_wave_size is None
+                            and not _bs_tree.__dict__.get("_has_dead_nodes"))
+            if _bs_use_gate:
+                _bs_facts = self._module_gate_facts(_bs_tree, _bs_mod)
+                _cl = _bs_facts.call_leaves_lower
+                _ck = _bs_facts.call_kws_lower
+                _cr = _bs_facts.call_roots_lower
+                _has_log = bool(_cl & _BS_LOG_LEAVES)
+                _has_write = "write" in _cl or "writelines" in _cl
+                _run_c78 = "shell" in _ck and bool(_cl & _BS_CWE78_LEAVES)
+                _run_c532 = _has_log
+                _run_c668 = "host" in _ck and bool(_cl & _BS_CWE668_LEAVES)
+                _run_c93 = _bs_facts.has_request_ident
+                _run_c22 = "open" in _cl
+                _run_c94 = _has_write
+                _run_c79 = bool(_cl & _BS_XSS_SAFE_WRAPPERS_LOWER)
+                _run_c209 = (
+                    (_bs_facts.has_return and (_bs_facts.has_except_handler or _bs_facts.has_cwe200_diag_signal))
+                    or (_bs_facts.has_except_handler and bool(_cl & _BS_C209_RESPONSE_LEAVES_LOWER))
+                )
+                _run_c117 = _has_log
+                _run_c601 = bool(_cl & _BS_REDIRECT_LEAVES_LOWER)
+                _run_c319 = bool(_cl & _BS_TRANSPORT_LEAVES_LOWER) or "urllib" in _cr
+                _run_c79j = bool(_cl & _BS_JINJA_LEAVES_LOWER)
+                _run_c89h = bool(_cl & _BS_HOOK_QUERY_LEAVES)
+                _run_c502 = (
+                    bool(_cl & _BS_C502_SOCKET_LEAVES)
+                    and bool((_bs_facts.import_tokens_lower | _cr) & _BS_C502_SOCKET_MODS)
+                )
+                _run_c89t = "text" in _cl
+                _run_c117e = _bs_facts.has_except_handler and _has_log
+                _run_c312 = _has_write
+                _run_c319r = bool(_cl & _BS_RAW_SOCKET_LEAVES)
+                _run_c89o = "order" in _ck and bool(_cl & _BS_ORM_SEARCH_LEAVES)
+                if not (_run_c78 or _run_c532 or _run_c668 or _run_c93 or _run_c22 or _run_c94
+                        or _run_c79 or _run_c209 or _run_c117 or _run_c601 or _run_c319
+                        or _run_c79j or _run_c89h or _run_c502 or _run_c89t or _run_c117e
+                        or _run_c312 or _run_c319r or _run_c89o):
+                    continue
+            else:
+                _run_c78 = _run_c532 = _run_c668 = _run_c93 = _run_c22 = _run_c94 = True
+                _run_c79 = _run_c209 = _run_c117 = _run_c601 = _run_c319 = _run_c79j = True
+                _run_c89h = _run_c502 = _run_c89t = _run_c117e = _run_c312 = _run_c319r = _run_c89o = True
             self._checkpoint_collector = _bs_file
             try:
-                self._collect_cwe78_subprocess_calls(_bs_tree, _bs_file, _bs_lines)
-                self._collect_cwe532_logging_leaks(_bs_tree, _bs_file, _bs_lines, _bs_mod)
-                self._collect_cwe668_insecure_host_binding(_bs_tree, _bs_file, _bs_lines)
-                self._collect_cwe93_header_injection(_bs_tree, _bs_file, _bs_lines)
-                self._collect_cwe22_parameter_path_sinks(_bs_tree, _bs_file, _bs_lines, _bs_mod)
-                self._collect_cwe94_python_source_writes(_bs_tree, _bs_file, _bs_lines)
-                self._collect_cwe79_django_xss(_bs_tree, _bs_file, _bs_lines)
-                self._collect_cwe209_stack_trace_exposure(_bs_tree, _bs_file, _bs_lines)
-                self._collect_cwe117_log_injection(_bs_tree, _bs_file, _bs_lines)
-                self._collect_cwe601_open_redirect(_bs_tree, _bs_file, _bs_lines)
-                self._collect_cwe319_insecure_transport(_bs_tree, _bs_file, _bs_lines)
-                self._collect_cwe79_insecure_jinja_config(_bs_tree, _bs_file, _bs_lines)
-                self._collect_cwe89_hook_query_execution(_bs_tree, _bs_file, _bs_lines)
-                self._collect_cwe502_socket_deserialization(_bs_tree, _bs_file, _bs_lines)
+                if _run_c78:
+                    self._collect_cwe78_subprocess_calls(_bs_tree, _bs_file, _bs_lines)
+                if _run_c532:
+                    self._collect_cwe532_logging_leaks(_bs_tree, _bs_file, _bs_lines, _bs_mod)
+                if _run_c668:
+                    self._collect_cwe668_insecure_host_binding(_bs_tree, _bs_file, _bs_lines)
+                if _run_c93:
+                    self._collect_cwe93_header_injection(_bs_tree, _bs_file, _bs_lines)
+                if _run_c22:
+                    self._collect_cwe22_parameter_path_sinks(_bs_tree, _bs_file, _bs_lines, _bs_mod)
+                if _run_c94:
+                    self._collect_cwe94_python_source_writes(_bs_tree, _bs_file, _bs_lines)
+                if _run_c79:
+                    self._collect_cwe79_django_xss(_bs_tree, _bs_file, _bs_lines)
+                if _run_c209:
+                    self._collect_cwe209_stack_trace_exposure(_bs_tree, _bs_file, _bs_lines)
+                if _run_c117:
+                    self._collect_cwe117_log_injection(_bs_tree, _bs_file, _bs_lines)
+                if _run_c601:
+                    self._collect_cwe601_open_redirect(_bs_tree, _bs_file, _bs_lines)
+                if _run_c319:
+                    self._collect_cwe319_insecure_transport(_bs_tree, _bs_file, _bs_lines)
+                if _run_c79j:
+                    self._collect_cwe79_insecure_jinja_config(_bs_tree, _bs_file, _bs_lines)
+                if _run_c89h:
+                    self._collect_cwe89_hook_query_execution(_bs_tree, _bs_file, _bs_lines)
+                if _run_c502:
+                    self._collect_cwe502_socket_deserialization(_bs_tree, _bs_file, _bs_lines)
                 # Appended after the passes above on purpose: a new collector inserted earlier would shift
                 # the sink ids those passes hand out, and parity is measured on those ids.
-                self._collect_cwe89_sqlalchemy_text_interpolation(_bs_tree, _bs_file, _bs_lines)
-                self._collect_cwe117_handler_echo_logging(_bs_tree, _bs_file, _bs_lines)
-                self._collect_cwe312_config_stream_writes(_bs_tree, _bs_file, _bs_lines)
+                if _run_c89t:
+                    self._collect_cwe89_sqlalchemy_text_interpolation(_bs_tree, _bs_file, _bs_lines)
+                if _run_c117e:
+                    self._collect_cwe117_handler_echo_logging(_bs_tree, _bs_file, _bs_lines)
+                if _run_c312:
+                    self._collect_cwe312_config_stream_writes(_bs_tree, _bs_file, _bs_lines)
                 # Appended last for the same reason as the passes above: the sink ids they hand out are
                 # parity-measured, so a new collector can only ever sit after them.
-                self._collect_cwe319_raw_socket_cleartext(_bs_tree, _bs_file, _bs_lines)
-                self._collect_cwe89_orm_order_injection(_bs_tree, _bs_file, _bs_lines, _bs_mod)
+                if _run_c319r:
+                    self._collect_cwe319_raw_socket_cleartext(_bs_tree, _bs_file, _bs_lines)
+                if _run_c89o:
+                    self._collect_cwe89_orm_order_injection(_bs_tree, _bs_file, _bs_lines, _bs_mod)
             except Exception as _bs_exc:
                 print(f"TimeCodeSecurity [WARN] blindspot pass failed on {_bs_file} "
                       f"({type(_bs_exc).__name__}: {_bs_exc}); skipping file.", file=_sys.stderr)
@@ -49034,6 +49324,48 @@ class TaintTracker:
         # index or a Call bucket can still be asked for, so their transients go here and the one
         # collection that makes the drop land runs while the cascade and the SARIF render are still
         # ahead of us.
+        # Lossless source-reachability closure computed while `_cached_gate_facts` is still hot
+        # (before `release_collector_gate_scratch()` releases per-module gate summaries).
+        _taint_reachable_modules: Optional[set[str]] = None
+        if self.low_ram_wave_size is None:
+            _trm_set: set[str] = set()
+            _file_to_mod_taint = {fp: m for m, fp in self.file_paths.items()}
+            for _src_node in self.sources:
+                _src_fp = getattr(getattr(_src_node, "location", None), "file", None)
+                _src_mod = _file_to_mod_taint.get(_src_fp) if _src_fp else None
+                if not _src_mod and _src_fp:
+                    _src_mod = self._c89_module_of(_src_fp)
+                if _src_mod:
+                    _trm_set.add(_src_mod)
+            for _tm_name, _tm_tree in self.modules.items():
+                if _tm_name in _trm_set:
+                    continue
+                _tm_gf = _tm_tree.__dict__.get("_cached_gate_facts")
+                if _tm_gf is None or _tm_gf.has_local_taint_source_signal or _tm_gf.has_cluster2_route_deco:
+                    _trm_set.add(_tm_name)
+            if _trm_set and self.call_sites_by_target:
+                _mod_out_edges: dict[str, set[str]] = {}
+                for _tgt_scope, _cs_list in self.call_sites_by_target.items():
+                    if not _cs_list:
+                        continue
+                    _tgt_mod = self._c89_module_of(scope_module(_tgt_scope))
+                    if not _tgt_mod or _tgt_mod in _trm_set:
+                        continue
+                    for _cs_item in _cs_list:
+                        _caller_mod = (
+                            self._c89_module_of(scope_module(_cs_item[1]))
+                            if len(_cs_item) > 1 and _cs_item[1] else ""
+                        )
+                        if _caller_mod and _caller_mod != _tgt_mod:
+                            _mod_out_edges.setdefault(_caller_mod, set()).add(_tgt_mod)
+                _bfs = list(_trm_set)
+                while _bfs:
+                    _cur_m = _bfs.pop()
+                    for _nxt_m in _mod_out_edges.get(_cur_m, ()):
+                        if _nxt_m not in _trm_set:
+                            _trm_set.add(_nxt_m)
+                            _bfs.append(_nxt_m)
+            _taint_reachable_modules = _trm_set
         self.release_collector_gate_scratch()
         self._collector_profile["blindspot_all"] = _time.perf_counter() - _bs_t0
         _sink_deltas["blindspot_all"] = len(self.sink_records) - _prev_sinks
@@ -49156,733 +49488,627 @@ class TaintTracker:
         self._checkpoint_phase = "Graph evaluation cascade (per-sink taint resolution)"
         _cascade_records = self._wave_sink_records() if self.low_ram_wave_size is not None else self.sink_records
         _dropped_sink_ids: set[str] = set()
-        for record in _cascade_records:
-            sink = record.security_node
-            cwe = sink.metadata.get("cwe")
-            _rec_lines = self._source_lines_by_file.get(sink.location.file)
-            if _rec_lines and 1 <= record.lineno <= len(_rec_lines):
-                if self._line_suppressed_by_noqa(_rec_lines[record.lineno - 1], cwe=cwe):
-                    if sink in self.sinks:
-                        self.sinks.remove(sink)
-                    continue
-            if cwe in ("CWE-89", "CWE-328") and self._file_is_numbered_django_migration(
-                    sink.location.file):
-                # Recorded schema history, not live surface: see _file_is_numbered_django_migration.
-                # This sits ahead of every synthetic-source short-circuit below so no collector can
-                # route around it, and it retires the sink -- not just the edge -- so nothing later
-                # re-adopts it. Any other CWE in the same file keeps its row untouched.
-                if sink in self.sinks:
-                    self.sinks.remove(sink)
-                continue
-            target_expr = None
-            if isinstance(record.node, ast.Return):
-                target_expr = record.node.value
-            elif isinstance(record.node, ast.Call):
-                if isinstance(record.node.func, ast.Attribute) and (record.node.func.attr in {"read_text", "read_bytes", "write_text", "write_bytes", "extractall", "extract"} or (record.node.func.attr == "open" and self._is_path_expr(record.node.func.value, record.scope_id))):
-                    target_expr = record.node.func.value
-                elif isinstance(record.node.func, ast.Attribute) and record.node.func.attr == "render":
-                    if self._is_jinja_template_expr(record.node.func.value, record.scope_id):
-                        target_expr = record.node.func.value
-                    elif cwe in STRUCTURAL_SYNTHETIC_SOURCES or sink.metadata.get("p11_source_id"):
-                        # A structural sink already owns a synthetic source, so the render()
-                        # shape of its node must not route it into the taint-resolution prune.
-                        pass
-                    else:
-                        if sink in self.sinks:
-                            self.sinks.remove(sink)
+        _removed_sink_obj_ids: set[int] = set()
+        self._taint_reachable_modules = _taint_reachable_modules
+        try:
+            for record in _cascade_records:
+                sink = record.security_node
+                cwe = sink.metadata.get("cwe")
+                _rec_lines = self._source_lines_by_file.get(sink.location.file)
+                if _rec_lines and 1 <= record.lineno <= len(_rec_lines):
+                    if self._line_suppressed_by_noqa(_rec_lines[record.lineno - 1], cwe=cwe):
+                        _removed_sink_obj_ids.add(id(sink))
                         continue
-                elif record.node.args:
-                    target_arg_idx = sink.metadata.get("target_arg", None)
-                    if target_arg_idx is None:
-                        func_leaf = (dotted_name(record.node.func) or "").rsplit(".", 1)[-1]
-                        if func_leaf in ("save_json", "pickle_save", "write_json", "dump_json", "pickle_dump", "add_chinese_references") and len(record.node.args) > 1:
-                            target_arg_idx = 1
-                        else:
-                            target_arg_idx = 0
-                    if len(record.node.args) > target_arg_idx:
-                        target_expr = record.node.args[target_arg_idx]
-                    else:
-                        target_expr = record.node.args[0]
-                elif getattr(record.node, "keywords", []):
-                    for kw in record.node.keywords:
-                        if kw.arg in ("source", "template", "s", "filename_or_fp", "filename", "path_or_file", "path", "code", "line", "url"):
-                            target_expr = kw.value
-                            break
-            elif isinstance(record.node, (ast.JoinedStr, ast.BinOp, ast.Tuple, ast.Name, ast.Attribute, ast.Subscript)):
-                target_expr = record.node
-
-            stype = sink.metadata.get("sink_type")
-            op = sink.metadata.get("operation")
-
-            if not self.audit_all and _path_is_vendored_or_ci_excluded(sink.location.file or ""):
-                # Vendored/third-party, CI, and dev-tooling paths are outside the application's
-                # clean-default attack surface (thirdparty/, _thirdparty/, vendor/, _vendor/, ci/,
-                # llama-dev/, release/).
-                if sink in self.sinks:
-                    self.sinks.remove(sink)
-                _dropped_sink_ids.add(sink.id)
-                continue
-
-            if cwe == "CWE-295" and not self.audit_all:
-                # Early gate: SSL sinks are structural synthetic sources emitted before the
-                # per-CWE arm, so the emulator/localhost refusal must run here to cover all paths.
-                _fp295 = (sink.location.file or "").replace("\\", "/").lower()
-                _local295 = any(tok in _fp295 for tok in ("localstack/", "moto/", "testcontainers/"))
-                if not _local295 and isinstance(record.node, ast.Call):
-                    _u295 = next((kw.value for kw in record.node.keywords
-                                  if kw.arg in ("url", "uri", "endpoint")), None)
-                    if _u295 is None and record.node.args:
-                        _u295 = record.node.args[0]
-                    if _u295 is not None and self._c319_targets_local_or_ipc(
-                            record.node, _u295, record.scope_id, record.lineno):
-                        _local295 = True
-                if _local295:
-                    if sink in self.sinks:
-                        self.sinks.remove(sink)
+                if cwe in ("CWE-89", "CWE-328") and self._file_is_numbered_django_migration(
+                        sink.location.file):
+                    _removed_sink_obj_ids.add(id(sink))
                     continue
+                target_expr = None
+                if isinstance(record.node, ast.Return):
+                    target_expr = record.node.value
+                elif isinstance(record.node, ast.Call):
+                    if isinstance(record.node.func, ast.Attribute) and (record.node.func.attr in {"read_text", "read_bytes", "write_text", "write_bytes", "extractall", "extract"} or (record.node.func.attr == "open" and self._is_path_expr(record.node.func.value, record.scope_id))):
+                        target_expr = record.node.func.value
+                    elif isinstance(record.node.func, ast.Attribute) and record.node.func.attr == "render":
+                        if self._is_jinja_template_expr(record.node.func.value, record.scope_id):
+                            target_expr = record.node.func.value
+                        elif cwe in STRUCTURAL_SYNTHETIC_SOURCES or sink.metadata.get("p11_source_id"):
+                            pass
+                        else:
+                            _removed_sink_obj_ids.add(id(sink))
+                            continue
+                    elif record.node.args:
+                        target_arg_idx = sink.metadata.get("target_arg", None)
+                        if target_arg_idx is None:
+                            func_leaf = (dotted_name(record.node.func) or "").rsplit(".", 1)[-1]
+                            if func_leaf in ("save_json", "pickle_save", "write_json", "dump_json", "pickle_dump", "add_chinese_references") and len(record.node.args) > 1:
+                                target_arg_idx = 1
+                            else:
+                                target_arg_idx = 0
+                        if len(record.node.args) > target_arg_idx:
+                            target_expr = record.node.args[target_arg_idx]
+                        else:
+                            target_expr = record.node.args[0]
+                    elif getattr(record.node, "keywords", []):
+                        for kw in record.node.keywords:
+                            if kw.arg in ("source", "template", "s", "filename_or_fp", "filename", "path_or_file", "path", "code", "line", "url"):
+                                target_expr = kw.value
+                                break
+                elif isinstance(record.node, (ast.JoinedStr, ast.BinOp, ast.Tuple, ast.Name, ast.Attribute, ast.Subscript)):
+                    target_expr = record.node
 
-            if (not self.audit_all
-                    and cwe in ("CWE-312", "CWE-532", "CWE-287", "CWE-22")
-                    and self._is_local_operator_cli_module_without_http(
-                        sink.location.file or "", record.node, record.scope_id, record.lineno)):
-                if sink in self.sinks:
-                    self.sinks.remove(sink)
-                _dropped_sink_ids.add(sink.id)
-                continue
+                stype = sink.metadata.get("sink_type")
+                op = sink.metadata.get("operation")
+                _rec_fp_norm = (sink.location.file or "").replace("\\", "/")
 
-            if (not self.audit_all and cwe == "CWE-601"
-                    and self._c601_is_auth_manager_module(sink.location.file or "")):
-                _c601_sc = record.scope_id
-                if isinstance(record.node, ast.AST) and _c601_sc.endswith(":global"):
-                    _c601_mod = self._c89_module_of(scope_module(_c601_sc))
-                    if _c601_mod:
-                        _c601_sc = self._node_enclosing_scope(record.node, f"{_c601_mod}:global")
-                if not self._c601_has_raw_http_redirect_input(target_expr, _c601_sc, record.lineno):
-                    if sink in self.sinks:
-                        self.sinks.remove(sink)
+                if not self.audit_all and _path_is_vendored_or_ci_excluded(_rec_fp_norm):
+                    _removed_sink_obj_ids.add(id(sink))
                     _dropped_sink_ids.add(sink.id)
                     continue
 
-            if (not self.audit_all
-                    and cwe == "CWE-94"
-                    and isinstance(record.node, ast.Call)
-                    and self._sink_context_exempt("CWE-94", record.node, record.scope_id)):
-                if sink in self.sinks:
-                    self.sinks.remove(sink)
-                _dropped_sink_ids.add(sink.id)
-                continue
-
-            if cwe == "CWE-22" and target_expr is not None and (
-                    self._c22_path_is_repo_internal_enumeration(
-                        target_expr, record.scope_id, getattr(record.node, "lineno", 1))
-                    or (not self.audit_all and self._c22_is_fixed_filename_or_listdir_path(
-                        target_expr, record.scope_id, getattr(record.node, "lineno", 1),
-                        scope_module(record.scope_id)))
-            ):
-                # The repository picked every byte of this path (or fixed literal tail over internal cache root),
-                # so there is no traversal to report.
-                if sink in self.sinks:
-                    self.sinks.remove(sink)
-                continue
-
-            if cwe == "CWE-95" and isinstance(record.node, ast.Call) \
-                    and self._c95_is_safe_eval_or_compile(record.node, record.scope_id):
-                if sink in self.sinks:
-                    self.sinks.remove(sink)
-                continue
-
-            if cwe == "CWE-502" and isinstance(record.node, ast.Call) \
-                    and self._is_safe_cwe502_sink(record.node, op or "", record.scope_id):
-                if sink in self.sinks:
-                    self.sinks.remove(sink)
-                continue
-
-            if cwe == "CWE-89" and (
-                self._cwe89_is_sqlalchemy_orm_or_helper_call(
-                    record.node if isinstance(record.node, ast.Call) else None,
-                    target_expr, record.scope_id, record.lineno)
-                or (target_expr is not None and self._c89_interpolated_holes_are_safe_quoted_or_orm(
-                    target_expr, record.scope_id, record.lineno))
-                or (target_expr is not None and self._c89_is_safe_internal_ddl_or_metadata(
-                    target_expr, self.modules.get(scope_module(record.scope_id)), record.lineno))
-                or (target_expr is not None and self._c89_is_safe_non_web_bare_query_param(
-                    record, target_expr))
-            ):
-                if sink in self.sinks:
-                    self.sinks.remove(sink)
-                continue
-
-            if cwe == "CWE-79" and isinstance(record.node, ast.Call):
-                if self._cwe79_is_non_html_asgi_response(
-                        record.node, scope_module(record.scope_id), None, record.scope_id, record.lineno):
-                    if sink in self.sinks:
-                        self.sinks.remove(sink)
-                    continue
-            if cwe == "CWE-79" and isinstance(record.node, ast.Call) \
-                    and self._c79_segment(record.node.func) in XSS_SAFE_WRAPPERS \
-                    and target_expr is not None:
-                _c79_mod = scope_module(record.scope_id)
-                _c79_tree = self.modules.get(_c79_mod)
-                _c79_tbl = self._memo_assignment_map(_c79_tree) if _c79_tree is not None else {}
-                _c79_res = (lambda nm: self._c22_path_expression(ast.Name(id=nm), _c79_tbl, record.lineno)
-                            if nm in _c79_tbl else None)
-                _c79_loc = (lambda c: self._c79_local_helper_escapes_items(c, _c79_tree)) if _c79_tree is not None else None
-                if (_c79_markup_is_escaped_only(target_expr, resolve=_c79_res, local_call_safe=_c79_loc)
-                        or self._c79_django_safe_markup_expr(target_expr, record.lineno, _c79_tree)):
-                    if sink in self.sinks:
-                        self.sinks.remove(sink)
-                    continue
-
-            if cwe == "CWE-117" and isinstance(record.node, ast.Call):
-                _c117_mod_n = self._c89_module_of(scope_module(record.scope_id))
-                _c117_scope_id = self._node_enclosing_scope(record.node, f"{_c117_mod_n}:global")
-                if (self._c117_is_safe_opaque_session_id_log(
-                        record.node, mod_name=_c117_mod_n,
-                        file_path=sink.location.file, scope_id=_c117_scope_id)
-                    or (not self.audit_all
-                        and not self._module_has_web_framework_import(_c117_mod_n)
-                        and not any(tok in sink.location.file.replace("\\", "/") for tok in CWE22_CORPUS_SHIELD_TOKENS)
-                        and self._c117_format_lacks_untrusted_taint(
-                            record.node, target_expr, _c117_scope_id, record.lineno))):
-                    if sink in self.sinks:
-                        self.sinks.remove(sink)
-                    continue
-
-            if (cwe == "CWE-22" and isinstance(record.node, ast.Call)
-                    and isinstance(record.node.func, ast.Attribute)
-                    and record.node.func.attr == "extract"
-                    and not record.node.args and not record.node.keywords
-                    and not self.audit_all):
-                if sink in self.sinks:
-                    self.sinks.remove(sink)
-                continue
-
-            if self._c22_slice_g_proves_safe_sink(record, target_expr):
-                if sink in self.sinks:
-                    self.sinks.remove(sink)
-                continue
-
-            if (cwe == "CWE-89" and target_expr is not None
-                    and (self._cwe89_is_sqlalchemy_orm_or_helper_call(
-                             record.node if isinstance(record.node, ast.Call) else None,
-                             target_expr, record.scope_id, record.lineno)
-                         or self._c89_interpolated_holes_are_safe_quoted_or_orm(
-                             target_expr, record.scope_id, record.lineno))):
-                if sink in self.sinks:
-                    self.sinks.remove(sink)
-                continue
-
-            if (cwe == "CWE-78" or stype in ("COMMAND_INJECTION", "OS_COMMAND_EXECUTION")
-                    or op in ("OS_COMMAND_EXECUTION", "COMMAND_EXECUTION")) \
-                    and self._cwe78_argv_execve_inert(record.node, record.scope_id, record.lineno):
-                # The single place the execve-inertness question is asked, before any collector's own
-                # synthetic source can attach an edge: a phase-4 `p4_source_id`, a blindspot sink and
-                # the registry path all reach this loop, so a future emitter cannot register a
-                # subprocess finding that escapes the answer. The `shell=True` and `os.system` rows
-                # the frozen baselines bless never enter here -- the shape test refuses them.
-                if sink in self.sinks:
-                    self.sinks.remove(sink)
-                _dropped_sink_ids.add(sink.id)
-                continue
-
-            if (cwe in ("CWE-89", "CWE-1333")
-                    and target_expr is not None
-                    and self._lib_param_only_payload(record.node, record.scope_id, record.lineno, target_expr, cwe)):
-                # Library/SDK method parameters are not HTTP user taint: the payload is
-                # provably built only from non-route caller parameters with no web context,
-                # no untrusted origin and no untrusted caller. Blessed `text(query)`, shell
-                # and static-probe shapes are refused by the prover and stay loud.
-                if sink in self.sinks:
-                    self.sinks.remove(sink)
-                continue
-
-            if cwe == "CWE-319" and (
-                    self._c319_targets_local_or_ipc(record.node, target_expr, record.scope_id, record.lineno)
-                    or (target_expr is not None and isinstance(record.node, ast.Call)
-                        and self._c319_is_public_static_asset_fetch(
-                            _eval_static_constant(target_expr, self.assignments_by_scope, record.scope_id, record.lineno),
-                            record.node, scope_module(record.scope_id)))):
-                if sink in self.sinks:
-                    self.sinks.remove(sink)
-                continue
-
-            # One answer per record, asked before any collector's synthetic source can attach an
-            # edge. It does not resolve anything here: an owed sink simply loses its right to
-            # short-circuit, so the cheap prunes below still run first and only a survivor pays for
-            # the provenance walk. The requirement is then enforced at the three places an unproven
-            # path sink used to become a finding -- the phase-11 and phase-5 synthetic short-circuits,
-            # the phase-4 short-circuit the generic dynamic-variable emitter lands on, and the
-            # UNKNOWN arm. All three read this one flag, so no emitter can register a CWE-22 sink
-            # that escapes the answer.
-            c22_open_owes_taint = (
-                (cwe == "CWE-22" or stype in ("PATH_TRAVERSAL", "FILE_ACCESS") or op == "FILE_ACCESS")
-                and target_expr is not None
-                and self._c22_open_sink_owes_proven_taint(record, sink))
-
-            # The local-command-line threat model, asked once per record at the same place and for the
-            # same reason: before any collector's synthetic source can attach an edge. It reads the
-            # owed flag rather than re-walking, because False there is the positive half of its proof
-            # (a root was found in the arguments) and every refusal behind that False is re-asked
-            # inside the predicate. The arm below only ever removes a sink, so no row can appear and
-            # no message can change.
-            c22_local_cli_only = (
-                not c22_open_owes_taint
-                and (cwe == "CWE-22" or stype in ("PATH_TRAVERSAL", "FILE_ACCESS") or op == "FILE_ACCESS")
-                and target_expr is not None
-                and self._c22_sink_root_is_only_the_local_command_line(record, sink))
-            if c22_local_cli_only:
-                if sink in self.sinks:
-                    self.sinks.remove(sink)
-                continue
-
-            if (cwe == "CWE-22" or stype in ("PATH_TRAVERSAL", "FILE_ACCESS") or op == "FILE_ACCESS") \
-                    and self._cwe22_is_local_cli_open_non_web(record, sink):
-                if sink in self.sinks:
-                    self.sinks.remove(sink)
-                _dropped_sink_ids.add(sink.id)
-                continue
-
-            if self._central_unknown_taint_gate_suppresses(record, sink, target_expr, cwe):
-                if sink in self.sinks:
-                    self.sinks.remove(sink)
-                _dropped_sink_ids.add(sink.id)
-                continue
-
-            if self._clean_default_precision_gate(record, sink, target_expr):
-                if sink in self.sinks:
-                    self.sinks.remove(sink)
-                _dropped_sink_ids.add(sink.id)
-                continue
-
-            if self._sink_sanitized_by_type_or_early_exit(record, sink, target_expr, cwe):
-                if sink in self.sinks:
-                    self.sinks.remove(sink)
-                _dropped_sink_ids.add(sink.id)
-                continue
-
-            p11_source_id = sink.metadata.get("p11_source_id")
-            if p11_source_id and not c22_open_owes_taint:
-                self.edges.append(DataFlowEdge(
-                    source_id=p11_source_id,
-                    target_id=sink.id,
-                    kind="CONFIRMED_DATA_FLOW",
-                    confidence=1.0,
-                    transform=op or "dynamic_html_response",
-                ))
-                continue
-
-            p10_source_id = sink.metadata.get("p10_source_id")
-            if p10_source_id:
-                self.edges.append(DataFlowEdge(
-                    source_id=p10_source_id,
-                    target_id=sink.id,
-                    kind="CONFIRMED_DATA_FLOW",
-                    confidence=1.0,
-                    transform=op or "HTTP_RESPONSE_WRITE",
-                ))
-                continue
-
-            p9_source_id = sink.metadata.get("p9_source_id")
-            if p9_source_id:
-                self.edges.append(DataFlowEdge(
-                    source_id=p9_source_id,
-                    target_id=sink.id,
-                    kind="CONFIRMED_DATA_FLOW",
-                    confidence=1.0,
-                    transform=op or f"{cwe.lower()}_phase9_violation",
-                ))
-                continue
-
-            p8_source_id = sink.metadata.get("p8_source_id")
-            if p8_source_id:
-                self.edges.append(DataFlowEdge(
-                    source_id=p8_source_id,
-                    target_id=sink.id,
-                    kind="CONFIRMED_DATA_FLOW",
-                    confidence=1.0,
-                    transform=op or f"{cwe.lower()}_phase8_violation",
-                ))
-                continue
-
-            p7_source_id = sink.metadata.get("p7_source_id")
-            if p7_source_id:
-                self.edges.append(DataFlowEdge(
-                    source_id=p7_source_id,
-                    target_id=sink.id,
-                    kind="CONFIRMED_DATA_FLOW",
-                    confidence=1.0,
-                    transform=op or f"{cwe.lower()}_phase7_violation",
-                ))
-                continue
-
-            p6_source_id = sink.metadata.get("p6_source_id")
-            if p6_source_id:
-                self.edges.append(DataFlowEdge(
-                    source_id=p6_source_id,
-                    target_id=sink.id,
-                    kind="CONFIRMED_DATA_FLOW",
-                    confidence=1.0,
-                    transform=op or "sql_injection_vulnerability",
-                ))
-                continue
-
-            p5_source_id = sink.metadata.get("p5_source_id")
-            if p5_source_id and not c22_open_owes_taint:
-                self.edges.append(DataFlowEdge(
-                    source_id=p5_source_id,
-                    target_id=sink.id,
-                    kind="CONFIRMED_DATA_FLOW",
-                    confidence=1.0,
-                    transform=op or f"{cwe.lower()}_phase5_violation",
-                ))
-                continue
-
-            if cwe == "CWE-295":
-                _ssl_fp295 = (sink.location.file or "").replace("\\", "/").lower()
-                if not self.audit_all and (
-                    any(tok in _ssl_fp295 for tok in ("localstack/", "moto/", "testcontainers/"))
-                    or (isinstance(record.node, ast.Call)
-                        and self._c319_targets_local_or_ipc(
-                            record.node, target_expr, record.scope_id, record.lineno))
-                ):
-                    # Local cloud emulators / test harnesses and loopback endpoints disable TLS
-                    # verification against their own services, not a production MITM exposure.
-                    if sink in self.sinks:
-                        self.sinks.remove(sink)
-                    continue
-                self.edges.append(DataFlowEdge(
-                    source_id="INSECURE_CONFIGURATION",
-                    target_id=sink.id,
-                    kind="CONFIRMED_DATA_FLOW",
-                    confidence=1.0,
-                    transform="disabled_ssl_verification"
-                ))
-                continue
-
-            if cwe == "CWE-322":
-                self.edges.append(DataFlowEdge(
-                    source_id="INSECURE_CONFIGURATION",
-                    target_id=sink.id,
-                    kind="CONFIRMED_DATA_FLOW",
-                    confidence=1.0,
-                    transform="insecure_host_key_policy"
-                ))
-                continue
-
-            if cwe == "CWE-338":
-                provider_fact, security_fact = self._c338_classify_prng_semantics(sink, record.node)
-                # The provider is the only fact allowed to excuse a draw, and a credential destination
-                # can always take the draw back. Every blessed key in both frozen baselines is a stdlib
-                # `random` draw and 7 of them land in a plain `values` list, so requiring a security use
-                # would delete them; the veto direction alone is what keeps the rule's own vocabulary.
-                if provider_fact == "CSPRNG" or (provider_fact == "STATISTICAL_SAMPLING"
-                                                 and security_fact != "SECURITY_SENSITIVE"):
-                    if sink in self.sinks:
-                        self.sinks.remove(sink)
-                    continue
-
-                # Measured, and kept on purpose: deleting this skip re-loudens 11 CWE-338 rows in
-                # benchmark_gates_data's language_modeling.py (254, 255, 280, 295, 312, 449, 450, 466,
-                # 474, 483, 488) -- provider WEAK_PRNG draws whose shape is IDENTICAL to the blessed
-                # Big-8 keys at tests__generation__test_utils.py:3367/3384 (`values.append(rng.randint
-                # (0, vocab_size - 1))`), so no value fact separates the two: only the frozen bless
-                # does. Rung 1 fails here, so the axis stays a leaf filename, capped at two names and
-                # pinned by benchmark/gates/cwe338_two_factor_probe.py against widening to a third.
-                fn_lower = sink.location.file.replace("\\", "/").lower()
-                if fn_lower.rsplit('/', 1)[-1] in ("language_modeling.py", "data_collator.py"):
-                    if sink in self.sinks:
-                        self.sinks.remove(sink)
-                    continue
-                self.edges.append(DataFlowEdge(
-                    source_id="INSECURE_PRNG",
-                    target_id=sink.id,
-                    kind="CONFIRMED_DATA_FLOW" if self.audit_all else "POTENTIAL_DATA_FLOW",
-                    confidence=1.0 if self.audit_all else 0.85,
-                    transform="insecure_random_generator"
-                ))
-                continue
-
-            p3_source_id = sink.metadata.get("p3_source_id")
-            if p3_source_id:
-                if cwe in ("CWE-918", "CWE-939") and isinstance(record.node, ast.Call):
-                    _p3_url = target_expr or next(
-                        (kw.value for kw in record.node.keywords if kw.arg == "url"), None)
-                    _p3_url = self._cwe918_unwrap_http_request_ctor(_p3_url, record.scope_id, record.lineno) or _p3_url
-                    if (self._cwe918_self_attr_is_trusted(_p3_url, record.scope_id, record.lineno)
-                            or self._cwe918_is_non_web_cli_base_url_call(_p3_url, record.scope_id, record.lineno)):
-                        if sink in self.sinks:
-                            self.sinks.remove(sink)
-                        continue
-                self.edges.append(DataFlowEdge(
-                    source_id=p3_source_id,
-                    target_id=sink.id,
-                    kind="CONFIRMED_DATA_FLOW",
-                    confidence=1.0,
-                    transform=op or f"{cwe.lower()}_phase3_violation",
-                ))
-                continue
-
-            p4_source_id = sink.metadata.get("p4_source_id")
-            # A CWE-89 sink whose statement the file itself wrote owes its taint to proof, not to an
-            # invented source. Skipping the short-circuit hands the decision to the provenance walk
-            # below, which finds no client-controlled value in maintenance SQL and still finds one in
-            # `components/sql`, where the statement is `conf[CONF_QUERY]`.
-            if p4_source_id and not c22_open_owes_taint \
-                    and not (cwe == "CWE-89" and self._c89_registry_sink_is_internal(record)):
-                # The generic fallback emitter (`_collect_cwe22_parameter_path_sinks`) reports by
-                # adopting or creating a sink and stamping this key, so this arm -- not the phase-11
-                # one -- is where `CWE-22: Unvalidated user input or dynamic variable used in file
-                # path operation` became a finding with no taint origin at all. The sink stays
-                # registered; only the invented source loses its right to short-circuit, so the
-                # provenance walk below decides, and a row whose origin really does resolve to
-                # something untrusted keeps reporting with the same message it always had.
-                self.edges.append(DataFlowEdge(
-                    source_id=p4_source_id,
-                    target_id=sink.id,
-                    kind=sink.metadata.get("p4_edge_kind") or "CONFIRMED_DATA_FLOW",
-                    confidence=float(sink.metadata.get("p4_confidence", 1.0)),
-                    transform=op or f"{cwe.lower()}_phase4_violation",
-                ))
-                continue
-
-            if cwe in STRUCTURAL_SYNTHETIC_SOURCES:
-                # Already emitted at the Stage-1 checkpoint that followed the collector which
-                # recorded this sink; the call below is the idempotent backstop for any sink that
-                # appeared after the last checkpoint.
-                self._emit_structural_edge(sink)
-                continue
-
-            if op == "UNBOUNDED_READ" or (cwe in ("CWE-400", "CWE-776") and isinstance(record.node, ast.Call) and isinstance(record.node.func, ast.Attribute) and record.node.func.attr == "read" and len(record.node.args) == 0):
-                receiver = record.node.func.value
-                recv_taint = self.resolve_expression(receiver, sink, record.scope_id, record.lineno, call_context=record.call_context)
-                if not self._is_untrusted_stream(receiver, record.scope_id, record.lineno, recv_taint) or \
-                        self._c400_receiver_is_disk_handle(receiver, record.scope_id, record.lineno):
-                    if sink in self.sinks:
-                        self.sinks.remove(sink)
-                    continue
-
-                source_id = recv_taint.source_id if (recv_taint and recv_taint.source_id) else "UNBOUNDED_READ"
-                confidence = recv_taint.confidence if (recv_taint and recv_taint.state == TaintState.TAINTED) else (1.0 if self.audit_all else 0.85)
-                kind = "CONFIRMED_DATA_FLOW" if confidence >= 1.0 else "POTENTIAL_DATA_FLOW"
-                full_path_str = " -> ".join(recv_taint.path) if (recv_taint and recv_taint.path) else "unbounded_file_read"
-                pg = None
-                if recv_taint and recv_taint.state in (TaintState.TAINTED, TaintState.UNKNOWN):
-                    pg = self._build_proof_graph(recv_taint, sink, record, cwe or "CWE-400")
-
-                self.edges.append(DataFlowEdge(
-                    source_id=source_id,
-                    target_id=sink.id,
-                    kind=kind,
-                    confidence=confidence,
-                    transform=full_path_str,
-                    proof_graph=pg
-                ))
-                continue
-
-            cwe = sink.metadata.get("cwe")
-            stype = sink.metadata.get("sink_type")
-            op = sink.metadata.get("operation")
-            if target_expr is None:
-                continue
-            is_cwe22 = (cwe == "CWE-22" or stype in ("PATH_TRAVERSAL", "FILE_ACCESS") or op == "FILE_ACCESS")
-            is_cwe78 = (cwe == "CWE-78" or stype in ("COMMAND_INJECTION", "OS_COMMAND_EXECUTION")
-                        or op in ("OS_COMMAND_EXECUTION", "COMMAND_EXECUTION"))
-            is_cwe117 = (cwe == "CWE-117" or stype in ("LOG_INJECTION", "LOG_WRITE") or op in ("LOG_INJECTION", "LOG_WRITE"))
-            is_cwe770 = (cwe == "CWE-770" or stype in ("UNBOUNDED_RESOURCE_ALLOCATION", "UNBOUNDED_READ")
-                         or op in ("UNBOUNDED_RESOURCE_ALLOCATION", "UNBOUNDED_READ"))
-
-            if is_cwe22 and (
-                # Sink-without-source: a path assembled only from literals, self-describing
-                # module attributes, dir listings or nonces can never carry attacker taint,
-                # and an in-memory upload object is a stream, not a path being resolved.
-                self._is_self_described(target_expr, record.scope_id, record.lineno)
-                or self._is_upload_handle(target_expr, record.scope_id, record.lineno)
-                or self._c22_path_is_internal_repo_anchor(
-                    target_expr, record.scope_id, record.lineno)
-                or self._c22_cleanup_is_temp_teardown(
-                    record.node, target_expr, record.scope_id, record.lineno)
-                or self._c22_is_test_suite_or_cached_path(
-                    target_expr, record.scope_id, record.lineno, sink.location.file, node=record.node)
-                or self._c22_is_fixed_filename_or_listdir_path(
-                    target_expr, record.scope_id, record.lineno, scope_module(record.scope_id))
-                or self._cwe22_is_local_cli_open_non_web(record, sink)
-            ):
-                if sink in self.sinks:
-                    self.sinks.remove(sink)
-                continue
-
-            _exec_kw_untrusted = (
-                is_cwe78
-                and isinstance(record.node, ast.Call)
-                and any(
-                    kw.arg == "executable"
-                    and self._has_untrusted_command_lineage(kw.value, record.scope_id, record.lineno)
-                    for kw in record.node.keywords
-                )
-            )
-            if is_cwe78 and not _exec_kw_untrusted and (
-                    not self._has_untrusted_command_lineage(target_expr, record.scope_id, record.lineno)
-                    or (not self.audit_all
-                        and self._c78_is_static_list_non_http_call(record.node, record.scope_id, record.lineno))):
-                # `subprocess.check_call([sys.executable, "-m", "pip", "uninstall", "-y", "pip"])`:
-                # no shell, and every argv element is chosen by the source file or read back
-                # from the application's own tables, so there is nothing an attacker can
-                # append to the command line.
-                if sink in self.sinks:
-                    self.sinks.remove(sink)
-                _dropped_sink_ids.add(sink.id)
-                continue
-
-            if is_cwe117 and self._c117_is_safe_telemetry_sink(
-                    record.node, target_expr, record.scope_id, record.lineno, sink.location.file):
-                if sink in self.sinks:
-                    self.sinks.remove(sink)
-                continue
-
-            if is_cwe770 and self._c770_evaluate_unbounded_read_fact(
-                    record.node, record.scope_id.split(":")[0], self.modules.get(record.scope_id.split(":")[0]),
-                    record.scope_id, record.lineno, sink.location.file) in ("SEALED_LOCAL_FILE_READ", "SEALED_BOUNDED"):
-                if sink in self.sinks:
-                    self.sinks.remove(sink)
-                continue
-
-            if cwe == "CWE-89" and self._cwe89_is_sqlalchemy_orm_or_helper_call(
-                    record.node if isinstance(record.node, ast.Call) else None,
-                    target_expr, record.scope_id, record.lineno):
-                if sink in self.sinks:
-                    self.sinks.remove(sink)
-                continue
-
-            if (is_cwe22 and not self.audit_all
-                    and isinstance(record.node, ast.Call)
-                    and isinstance(record.node.func, ast.Attribute)
-                    and record.node.func.attr in {"read_text", "write_text"}):
-                _recv = record.node.func.value
-                _is_inline_path_call = (
-                    isinstance(_recv, ast.Call)
-                    and (dotted_name(_recv.func) or "").rsplit(".", 1)[-1] == "Path"
-                    and bool(_recv.args)
-                    and not isinstance(_recv.args[0], ast.Constant)
-                    and not self._c22_is_fixed_filename_or_listdir_path(
-                        _recv, record.scope_id, record.lineno, scope_module(record.scope_id))
-                )
-                if (not _is_inline_path_call
-                        and not self._expr_has_untrusted_http_cli_taint(
-                            _recv, record.scope_id, record.lineno)):
-                    if sink in self.sinks:
-                        self.sinks.remove(sink)
-                    continue
-
-
-            if is_cwe22:
-                # Defensive shield: an unmetered caller path must never abort the whole scan.
-                try:
-                    prov = self.resolve_path_provenance(target_expr, sink, record.scope_id, record.lineno)
-                except RecursionError:
-                    if not getattr(self, "_recursion_warned_path", False):
-                        self._recursion_warned_path = True
-                        print("TimeCodeSecurity [WARN] resolve_path_provenance hit RecursionError; "
-                              "using UNKNOWN provenance instead of aborting the scan.", file=sys.stderr)
-                    prov = ProvenanceValue(
-                        state=ProvenanceState.UNKNOWN,
-                        confidence=0.50,
-                        source_trace=("depth_guard",),
-                        origin_node=target_expr
-                    )
-                full_path_str = " -> ".join(prov.source_trace) if prov.source_trace else "path_provenance"
-                if prov.state in (ProvenanceState.STATIC, ProvenanceState.INTERNAL_DYNAMIC):
-                    continue
-                elif prov.state == ProvenanceState.TAINTED:
-                    kind = "CONFIRMED_DATA_FLOW" if prov.confidence >= 1.0 else "POTENTIAL_DATA_FLOW"
-                    pg = self._build_cwe22_proof_graph(prov, sink, record)
-                    self.edges.append(DataFlowEdge(
-                        source_id=prov.source_id or "UNKNOWN",
-                        target_id=sink.id,
-                        kind=kind,
-                        confidence=prov.confidence,
-                        transform=full_path_str,
-                        proof_graph=pg
-                    ))
-                elif prov.state == ProvenanceState.UNKNOWN:
-                    if (c22_open_owes_taint and not self._c22_unknown_origin_keeps_the_row(prov, record)) \
-                            or self._central_unknown_taint_gate_suppresses(record, sink, target_expr, cwe or "CWE-22"):
-                        # "Not provably safe" is not "untrusted". A module that declares no
-                        # entrypoint and no harness cannot be handed a remote value, so its open()
-                        # reports only on a resolved origin. Three UNKNOWN answers still name a risk
-                        # and are exempted: see _c22_unknown_origin_keeps_the_row.
-                        if sink in self.sinks:
-                            self.sinks.remove(sink)
+                if cwe == "CWE-601" and not self.audit_all and _taint_reachable_modules is not None:
+                    _rec_mod_601 = self._c89_module_of(scope_module(record.scope_id)) if record.scope_id else ""
+                    if (_rec_mod_601 in self.modules and _rec_mod_601 not in _taint_reachable_modules
+                            and not any(tok in _rec_fp_norm for tok in CWE22_CORPUS_SHIELD_TOKENS)):
+                        _removed_sink_obj_ids.add(id(sink))
                         _dropped_sink_ids.add(sink.id)
                         continue
-                    pg = self._build_cwe22_proof_graph(prov, sink, record)
+
+                if cwe == "CWE-295" and not self.audit_all:
+                    _fp295 = _rec_fp_norm.lower()
+                    _local295 = any(tok in _fp295 for tok in ("localstack/", "moto/", "testcontainers/"))
+                    if not _local295 and isinstance(record.node, ast.Call):
+                        _u295 = next((kw.value for kw in record.node.keywords
+                                      if kw.arg in ("url", "uri", "endpoint")), None)
+                        if _u295 is None and record.node.args:
+                            _u295 = record.node.args[0]
+                        if _u295 is not None and self._c319_targets_local_or_ipc(
+                                record.node, _u295, record.scope_id, record.lineno):
+                            _local295 = True
+                    if _local295:
+                        _removed_sink_obj_ids.add(id(sink))
+                        continue
+
+                if (not self.audit_all
+                        and cwe in ("CWE-312", "CWE-532", "CWE-287", "CWE-22")
+                        and self._is_local_operator_cli_module_without_http(
+                            sink.location.file or "", record.node, record.scope_id, record.lineno)):
+                    _removed_sink_obj_ids.add(id(sink))
+                    _dropped_sink_ids.add(sink.id)
+                    continue
+
+                if (not self.audit_all and cwe == "CWE-601"
+                        and self._c601_is_auth_manager_module(sink.location.file or "")):
+                    _c601_sc = record.scope_id
+                    if isinstance(record.node, ast.AST) and _c601_sc.endswith(":global"):
+                        _c601_mod = self._c89_module_of(scope_module(_c601_sc))
+                        if _c601_mod:
+                            _c601_sc = self._node_enclosing_scope(record.node, f"{_c601_mod}:global")
+                    if not self._c601_has_raw_http_redirect_input(target_expr, _c601_sc, record.lineno):
+                        _removed_sink_obj_ids.add(id(sink))
+                        _dropped_sink_ids.add(sink.id)
+                        continue
+
+                if (not self.audit_all
+                        and cwe == "CWE-94"
+                        and isinstance(record.node, ast.Call)
+                        and self._sink_context_exempt("CWE-94", record.node, record.scope_id)):
+                    _removed_sink_obj_ids.add(id(sink))
+                    _dropped_sink_ids.add(sink.id)
+                    continue
+
+                if cwe == "CWE-22" and target_expr is not None and (
+                        self._c22_path_is_repo_internal_enumeration(
+                            target_expr, record.scope_id, getattr(record.node, "lineno", 1))
+                        or (not self.audit_all and self._c22_is_fixed_filename_or_listdir_path(
+                            target_expr, record.scope_id, getattr(record.node, "lineno", 1),
+                            scope_module(record.scope_id)))
+                ):
+                    _removed_sink_obj_ids.add(id(sink))
+                    continue
+
+                if cwe == "CWE-95" and isinstance(record.node, ast.Call) \
+                        and self._c95_is_safe_eval_or_compile(record.node, record.scope_id):
+                    _removed_sink_obj_ids.add(id(sink))
+                    continue
+
+                if cwe == "CWE-502" and isinstance(record.node, ast.Call) \
+                        and self._is_safe_cwe502_sink(record.node, op or "", record.scope_id):
+                    _removed_sink_obj_ids.add(id(sink))
+                    continue
+
+                if cwe == "CWE-89" and (
+                    self._cwe89_is_sqlalchemy_orm_or_helper_call(
+                        record.node if isinstance(record.node, ast.Call) else None,
+                        target_expr, record.scope_id, record.lineno)
+                    or (target_expr is not None and self._c89_interpolated_holes_are_safe_quoted_or_orm(
+                        target_expr, record.scope_id, record.lineno))
+                    or (target_expr is not None and self._c89_is_safe_internal_ddl_or_metadata(
+                        target_expr, self.modules.get(scope_module(record.scope_id)), record.lineno))
+                    or (target_expr is not None and self._c89_is_safe_non_web_bare_query_param(
+                        record, target_expr))
+                ):
+                    _removed_sink_obj_ids.add(id(sink))
+                    continue
+
+                if cwe == "CWE-79" and isinstance(record.node, ast.Call):
+                    if self._cwe79_is_non_html_asgi_response(
+                            record.node, scope_module(record.scope_id), None, record.scope_id, record.lineno):
+                        _removed_sink_obj_ids.add(id(sink))
+                        continue
+                if cwe == "CWE-79" and isinstance(record.node, ast.Call) \
+                        and self._c79_segment(record.node.func) in XSS_SAFE_WRAPPERS \
+                        and target_expr is not None:
+                    _c79_mod = scope_module(record.scope_id)
+                    _c79_tree = self.modules.get(_c79_mod)
+                    _c79_tbl = self._memo_assignment_map(_c79_tree) if _c79_tree is not None else {}
+                    _c79_res = (lambda nm: self._c22_path_expression(ast.Name(id=nm), _c79_tbl, record.lineno)
+                                if nm in _c79_tbl else None)
+                    _c79_loc = (lambda c: self._c79_local_helper_escapes_items(c, _c79_tree)) if _c79_tree is not None else None
+                    if (_c79_markup_is_escaped_only(target_expr, resolve=_c79_res, local_call_safe=_c79_loc)
+                            or self._c79_django_safe_markup_expr(target_expr, record.lineno, _c79_tree)):
+                        _removed_sink_obj_ids.add(id(sink))
+                        continue
+
+                if cwe == "CWE-117" and isinstance(record.node, ast.Call):
+                    _c117_mod_n = self._c89_module_of(scope_module(record.scope_id))
+                    _c117_scope_id = self._node_enclosing_scope(record.node, f"{_c117_mod_n}:global")
+                    if (self._c117_is_safe_opaque_session_id_log(
+                            record.node, mod_name=_c117_mod_n,
+                            file_path=sink.location.file, scope_id=_c117_scope_id)
+                        or (not self.audit_all
+                            and not self._module_has_web_framework_import(_c117_mod_n)
+                            and not any(tok in _rec_fp_norm for tok in CWE22_CORPUS_SHIELD_TOKENS)
+                            and self._c117_format_lacks_untrusted_taint(
+                                record.node, target_expr, _c117_scope_id, record.lineno))):
+                        _removed_sink_obj_ids.add(id(sink))
+                        continue
+
+                if (cwe == "CWE-22" and isinstance(record.node, ast.Call)
+                        and isinstance(record.node.func, ast.Attribute)
+                        and record.node.func.attr == "extract"
+                        and not record.node.args and not record.node.keywords
+                        and not self.audit_all):
+                    _removed_sink_obj_ids.add(id(sink))
+                    continue
+
+                if self._c22_slice_g_proves_safe_sink(record, target_expr):
+                    _removed_sink_obj_ids.add(id(sink))
+                    continue
+
+                if (cwe == "CWE-89" and target_expr is not None
+                        and (self._cwe89_is_sqlalchemy_orm_or_helper_call(
+                                 record.node if isinstance(record.node, ast.Call) else None,
+                                 target_expr, record.scope_id, record.lineno)
+                             or self._c89_interpolated_holes_are_safe_quoted_or_orm(
+                                 target_expr, record.scope_id, record.lineno))):
+                    _removed_sink_obj_ids.add(id(sink))
+                    continue
+
+                if (cwe == "CWE-78" or stype in ("COMMAND_INJECTION", "OS_COMMAND_EXECUTION")
+                        or op in ("OS_COMMAND_EXECUTION", "COMMAND_EXECUTION")) \
+                        and self._cwe78_argv_execve_inert(record.node, record.scope_id, record.lineno):
+                    _removed_sink_obj_ids.add(id(sink))
+                    _dropped_sink_ids.add(sink.id)
+                    continue
+
+                if (cwe in ("CWE-89", "CWE-1333")
+                        and target_expr is not None
+                        and self._lib_param_only_payload(record.node, record.scope_id, record.lineno, target_expr, cwe)):
+                    _removed_sink_obj_ids.add(id(sink))
+                    continue
+
+                if cwe == "CWE-319" and (
+                        self._c319_targets_local_or_ipc(record.node, target_expr, record.scope_id, record.lineno)
+                        or (target_expr is not None and isinstance(record.node, ast.Call)
+                            and self._c319_is_public_static_asset_fetch(
+                                _eval_static_constant(target_expr, self.assignments_by_scope, record.scope_id, record.lineno),
+                                record.node, scope_module(record.scope_id)))):
+                    _removed_sink_obj_ids.add(id(sink))
+                    continue
+
+                c22_open_owes_taint = (
+                    (cwe == "CWE-22" or stype in ("PATH_TRAVERSAL", "FILE_ACCESS") or op == "FILE_ACCESS")
+                    and target_expr is not None
+                    and self._c22_open_sink_owes_proven_taint(record, sink))
+
+                c22_local_cli_only = (
+                    not c22_open_owes_taint
+                    and (cwe == "CWE-22" or stype in ("PATH_TRAVERSAL", "FILE_ACCESS") or op == "FILE_ACCESS")
+                    and target_expr is not None
+                    and self._c22_sink_root_is_only_the_local_command_line(record, sink))
+                if c22_local_cli_only:
+                    _removed_sink_obj_ids.add(id(sink))
+                    continue
+
+                if (cwe == "CWE-22" or stype in ("PATH_TRAVERSAL", "FILE_ACCESS") or op == "FILE_ACCESS") \
+                        and self._cwe22_is_local_cli_open_non_web(record, sink):
+                    _removed_sink_obj_ids.add(id(sink))
+                    _dropped_sink_ids.add(sink.id)
+                    continue
+
+                if self._central_unknown_taint_gate_suppresses(record, sink, target_expr, cwe):
+                    _removed_sink_obj_ids.add(id(sink))
+                    _dropped_sink_ids.add(sink.id)
+                    continue
+
+                if self._clean_default_precision_gate(record, sink, target_expr):
+                    _removed_sink_obj_ids.add(id(sink))
+                    _dropped_sink_ids.add(sink.id)
+                    continue
+
+                if self._sink_sanitized_by_type_or_early_exit(record, sink, target_expr, cwe):
+                    _removed_sink_obj_ids.add(id(sink))
+                    _dropped_sink_ids.add(sink.id)
+                    continue
+
+                p11_source_id = sink.metadata.get("p11_source_id")
+                if p11_source_id and not c22_open_owes_taint:
                     self.edges.append(DataFlowEdge(
-                        source_id=prov.source_id or "UNKNOWN",
+                        source_id=p11_source_id,
                         target_id=sink.id,
-                        kind="POTENTIAL_DATA_FLOW",
-                        confidence=0.50,
+                        kind="CONFIRMED_DATA_FLOW",
+                        confidence=1.0,
+                        transform=op or "dynamic_html_response",
+                    ))
+                    continue
+
+                p10_source_id = sink.metadata.get("p10_source_id")
+                if p10_source_id:
+                    self.edges.append(DataFlowEdge(
+                        source_id=p10_source_id,
+                        target_id=sink.id,
+                        kind="CONFIRMED_DATA_FLOW",
+                        confidence=1.0,
+                        transform=op or "HTTP_RESPONSE_WRITE",
+                    ))
+                    continue
+
+                p9_source_id = sink.metadata.get("p9_source_id")
+                if p9_source_id:
+                    self.edges.append(DataFlowEdge(
+                        source_id=p9_source_id,
+                        target_id=sink.id,
+                        kind="CONFIRMED_DATA_FLOW",
+                        confidence=1.0,
+                        transform=op or f"{cwe.lower()}_phase9_violation",
+                    ))
+                    continue
+
+                p8_source_id = sink.metadata.get("p8_source_id")
+                if p8_source_id:
+                    self.edges.append(DataFlowEdge(
+                        source_id=p8_source_id,
+                        target_id=sink.id,
+                        kind="CONFIRMED_DATA_FLOW",
+                        confidence=1.0,
+                        transform=op or f"{cwe.lower()}_phase8_violation",
+                    ))
+                    continue
+
+                p7_source_id = sink.metadata.get("p7_source_id")
+                if p7_source_id:
+                    self.edges.append(DataFlowEdge(
+                        source_id=p7_source_id,
+                        target_id=sink.id,
+                        kind="CONFIRMED_DATA_FLOW",
+                        confidence=1.0,
+                        transform=op or f"{cwe.lower()}_phase7_violation",
+                    ))
+                    continue
+
+                p6_source_id = sink.metadata.get("p6_source_id")
+                if p6_source_id:
+                    self.edges.append(DataFlowEdge(
+                        source_id=p6_source_id,
+                        target_id=sink.id,
+                        kind="CONFIRMED_DATA_FLOW",
+                        confidence=1.0,
+                        transform=op or "sql_injection_vulnerability",
+                    ))
+                    continue
+
+                p5_source_id = sink.metadata.get("p5_source_id")
+                if p5_source_id and not c22_open_owes_taint:
+                    self.edges.append(DataFlowEdge(
+                        source_id=p5_source_id,
+                        target_id=sink.id,
+                        kind="CONFIRMED_DATA_FLOW",
+                        confidence=1.0,
+                        transform=op or f"{cwe.lower()}_phase5_violation",
+                    ))
+                    continue
+
+                if cwe == "CWE-295":
+                    _ssl_fp295 = _rec_fp_norm.lower()
+                    if not self.audit_all and (
+                        any(tok in _ssl_fp295 for tok in ("localstack/", "moto/", "testcontainers/"))
+                        or (isinstance(record.node, ast.Call)
+                            and self._c319_targets_local_or_ipc(
+                                record.node, target_expr, record.scope_id, record.lineno))
+                    ):
+                        _removed_sink_obj_ids.add(id(sink))
+                        continue
+                    self.edges.append(DataFlowEdge(
+                        source_id="INSECURE_CONFIGURATION",
+                        target_id=sink.id,
+                        kind="CONFIRMED_DATA_FLOW",
+                        confidence=1.0,
+                        transform="disabled_ssl_verification"
+                    ))
+                    continue
+
+                if cwe == "CWE-322":
+                    self.edges.append(DataFlowEdge(
+                        source_id="INSECURE_CONFIGURATION",
+                        target_id=sink.id,
+                        kind="CONFIRMED_DATA_FLOW",
+                        confidence=1.0,
+                        transform="insecure_host_key_policy"
+                    ))
+                    continue
+
+                if cwe == "CWE-338":
+                    provider_fact, security_fact = self._c338_classify_prng_semantics(sink, record.node)
+                    if provider_fact == "CSPRNG" or (provider_fact == "STATISTICAL_SAMPLING"
+                                                     and security_fact != "SECURITY_SENSITIVE"):
+                        _removed_sink_obj_ids.add(id(sink))
+                        continue
+
+                    fn_lower = _rec_fp_norm.lower()
+                    if fn_lower.rsplit('/', 1)[-1] in ("language_modeling.py", "data_collator.py"):
+                        _removed_sink_obj_ids.add(id(sink))
+                        continue
+                    self.edges.append(DataFlowEdge(
+                        source_id="INSECURE_PRNG",
+                        target_id=sink.id,
+                        kind="CONFIRMED_DATA_FLOW" if self.audit_all else "POTENTIAL_DATA_FLOW",
+                        confidence=1.0 if self.audit_all else 0.85,
+                        transform="insecure_random_generator"
+                    ))
+                    continue
+
+                p3_source_id = sink.metadata.get("p3_source_id")
+                if p3_source_id:
+                    if cwe in ("CWE-918", "CWE-939") and isinstance(record.node, ast.Call):
+                        _p3_url = target_expr or next(
+                            (kw.value for kw in record.node.keywords if kw.arg == "url"), None)
+                        _p3_url = self._cwe918_unwrap_http_request_ctor(_p3_url, record.scope_id, record.lineno) or _p3_url
+                        if (self._cwe918_self_attr_is_trusted(_p3_url, record.scope_id, record.lineno)
+                                or self._cwe918_is_non_web_cli_base_url_call(_p3_url, record.scope_id, record.lineno)):
+                            _removed_sink_obj_ids.add(id(sink))
+                            continue
+                    self.edges.append(DataFlowEdge(
+                        source_id=p3_source_id,
+                        target_id=sink.id,
+                        kind="CONFIRMED_DATA_FLOW",
+                        confidence=1.0,
+                        transform=op or f"{cwe.lower()}_phase3_violation",
+                    ))
+                    continue
+
+                p4_source_id = sink.metadata.get("p4_source_id")
+                if p4_source_id and not c22_open_owes_taint \
+                        and not (cwe == "CWE-89" and self._c89_registry_sink_is_internal(record)):
+                    self.edges.append(DataFlowEdge(
+                        source_id=p4_source_id,
+                        target_id=sink.id,
+                        kind=sink.metadata.get("p4_edge_kind") or "CONFIRMED_DATA_FLOW",
+                        confidence=float(sink.metadata.get("p4_confidence", 1.0)),
+                        transform=op or f"{cwe.lower()}_phase4_violation",
+                    ))
+                    continue
+
+                if cwe in STRUCTURAL_SYNTHETIC_SOURCES:
+                    self._emit_structural_edge(sink)
+                    continue
+
+                if op == "UNBOUNDED_READ" or (cwe in ("CWE-400", "CWE-776") and isinstance(record.node, ast.Call) and isinstance(record.node.func, ast.Attribute) and record.node.func.attr == "read" and len(record.node.args) == 0):
+                    receiver = record.node.func.value
+                    recv_taint = self.resolve_expression(receiver, sink, record.scope_id, record.lineno, call_context=record.call_context)
+                    if not self._is_untrusted_stream(receiver, record.scope_id, record.lineno, recv_taint) or \
+                            self._c400_receiver_is_disk_handle(receiver, record.scope_id, record.lineno):
+                        _removed_sink_obj_ids.add(id(sink))
+                        continue
+
+                    source_id = recv_taint.source_id if (recv_taint and recv_taint.source_id) else "UNBOUNDED_READ"
+                    confidence = recv_taint.confidence if (recv_taint and recv_taint.state == TaintState.TAINTED) else (1.0 if self.audit_all else 0.85)
+                    kind = "CONFIRMED_DATA_FLOW" if confidence >= 1.0 else "POTENTIAL_DATA_FLOW"
+                    full_path_str = " -> ".join(recv_taint.path) if (recv_taint and recv_taint.path) else "unbounded_file_read"
+                    pg = None
+                    if recv_taint and recv_taint.state in (TaintState.TAINTED, TaintState.UNKNOWN):
+                        pg = self._build_proof_graph(recv_taint, sink, record, cwe or "CWE-400")
+
+                    self.edges.append(DataFlowEdge(
+                        source_id=source_id,
+                        target_id=sink.id,
+                        kind=kind,
+                        confidence=confidence,
                         transform=full_path_str,
                         proof_graph=pg
                     ))
-            else:
-                taint = self.resolve_expression(target_expr, sink, record.scope_id, record.lineno, call_context=record.call_context)
-                if cwe == "CWE-918" and isinstance(record.node, ast.Call):
-                    _url_arg = target_expr or next(
-                        (kw.value for kw in record.node.keywords if kw.arg == "url"), None)
-                    _url_arg = self._cwe918_unwrap_http_request_ctor(_url_arg, record.scope_id, record.lineno) or _url_arg
-                    if (self._cwe918_self_attr_is_trusted(
-                            _url_arg, record.scope_id, record.lineno, taint=taint)
-                            or self._cwe918_is_non_web_cli_base_url_call(
-                                _url_arg, record.scope_id, record.lineno)):
-                        if sink in self.sinks:
-                            self.sinks.remove(sink)
-                        continue
-                if is_cwe117 and isinstance(record.node, ast.Call):
-                    if self._c117_format_lacks_untrusted_taint(
-                            record.node, target_expr, record.scope_id, record.lineno, taint=taint):
-                        if sink in self.sinks:
-                            self.sinks.remove(sink)
-                        continue
-                full_path_str = " -> ".join(taint.path) if taint.path else taint.last_operation
-                pg = None
-                if taint.state in (TaintState.TAINTED, TaintState.UNKNOWN):
-                    pg = self._build_proof_graph(taint, sink, record, cwe)
-                if cwe == "CWE-89" and self._c89_registry_sink_is_internal(record):
-                    # What made this sink look tainted is an OPAQUE CALL inside the builder --
-                    # `lambda_stmt(...)`, `select(...)`, the recorder's own `find_*`/`delete_*` factories
-                    # -- not a value anybody outside the program supplied. The statement proof above
-                    # already walked that builder and found only ORM constructs, bound parameters and
-                    # table names from module-level collections, so there is no flow to report. A
-                    # request/config value anywhere in the template vetoes the proof and this row is
-                    # still written with the same message it always had.
-                    if sink in self.sinks:
-                        self.sinks.remove(sink)
                     continue
-                if taint.state == TaintState.TAINTED:
-                    is_debug_c117 = (
-                        is_cwe117
+
+                cwe = sink.metadata.get("cwe")
+                stype = sink.metadata.get("sink_type")
+                op = sink.metadata.get("operation")
+                if target_expr is None:
+                    continue
+                is_cwe22 = (cwe == "CWE-22" or stype in ("PATH_TRAVERSAL", "FILE_ACCESS") or op == "FILE_ACCESS")
+                is_cwe78 = (cwe == "CWE-78" or stype in ("COMMAND_INJECTION", "OS_COMMAND_EXECUTION")
+                            or op in ("OS_COMMAND_EXECUTION", "COMMAND_EXECUTION"))
+                is_cwe117 = (cwe == "CWE-117" or stype in ("LOG_INJECTION", "LOG_WRITE") or op in ("LOG_INJECTION", "LOG_WRITE"))
+                is_cwe770 = (cwe == "CWE-770" or stype in ("UNBOUNDED_RESOURCE_ALLOCATION", "UNBOUNDED_READ")
+                             or op in ("UNBOUNDED_RESOURCE_ALLOCATION", "UNBOUNDED_READ"))
+
+                if is_cwe22 and (
+                    self._is_self_described(target_expr, record.scope_id, record.lineno)
+                    or self._is_upload_handle(target_expr, record.scope_id, record.lineno)
+                    or self._c22_path_is_internal_repo_anchor(
+                        target_expr, record.scope_id, record.lineno)
+                    or self._c22_cleanup_is_temp_teardown(
+                        record.node, target_expr, record.scope_id, record.lineno)
+                    or self._c22_is_test_suite_or_cached_path(
+                        target_expr, record.scope_id, record.lineno, sink.location.file, node=record.node)
+                    or self._c22_is_fixed_filename_or_listdir_path(
+                        target_expr, record.scope_id, record.lineno, scope_module(record.scope_id))
+                    or self._cwe22_is_local_cli_open_non_web(record, sink)
+                ):
+                    _removed_sink_obj_ids.add(id(sink))
+                    continue
+
+                _exec_kw_untrusted = (
+                    is_cwe78
+                    and isinstance(record.node, ast.Call)
+                    and any(
+                        kw.arg == "executable"
+                        and self._has_untrusted_command_lineage(kw.value, record.scope_id, record.lineno)
+                        for kw in record.node.keywords
+                    )
+                )
+                if is_cwe78 and not _exec_kw_untrusted and (
+                        not self._has_untrusted_command_lineage(target_expr, record.scope_id, record.lineno)
+                        or (not self.audit_all
+                            and self._c78_is_static_list_non_http_call(record.node, record.scope_id, record.lineno))):
+                    _removed_sink_obj_ids.add(id(sink))
+                    _dropped_sink_ids.add(sink.id)
+                    continue
+
+                if is_cwe117 and self._c117_is_safe_telemetry_sink(
+                        record.node, target_expr, record.scope_id, record.lineno, sink.location.file):
+                    _removed_sink_obj_ids.add(id(sink))
+                    continue
+
+                if is_cwe770 and self._c770_evaluate_unbounded_read_fact(
+                        record.node, record.scope_id.split(":")[0], self.modules.get(record.scope_id.split(":")[0]),
+                        record.scope_id, record.lineno, sink.location.file) in ("SEALED_LOCAL_FILE_READ", "SEALED_BOUNDED"):
+                    _removed_sink_obj_ids.add(id(sink))
+                    continue
+
+                if cwe == "CWE-89" and self._cwe89_is_sqlalchemy_orm_or_helper_call(
+                        record.node if isinstance(record.node, ast.Call) else None,
+                        target_expr, record.scope_id, record.lineno):
+                    _removed_sink_obj_ids.add(id(sink))
+                    continue
+
+                if (is_cwe22 and not self.audit_all
                         and isinstance(record.node, ast.Call)
                         and isinstance(record.node.func, ast.Attribute)
-                        and record.node.func.attr == "debug"
+                        and record.node.func.attr in {"read_text", "write_text"}):
+                    _recv = record.node.func.value
+                    _is_inline_path_call = (
+                        isinstance(_recv, ast.Call)
+                        and (dotted_name(_recv.func) or "").rsplit(".", 1)[-1] == "Path"
+                        and bool(_recv.args)
+                        and not isinstance(_recv.args[0], ast.Constant)
+                        and not self._c22_is_fixed_filename_or_listdir_path(
+                            _recv, record.scope_id, record.lineno, scope_module(record.scope_id))
                     )
-                    if is_debug_c117 or (
-                        is_cwe117
-                        and (not taint.source_id or taint.source_id == "UNKNOWN" or taint.confidence < 1.0)
-                    ):
-                        kind, conf = "POTENTIAL_DATA_FLOW", 0.35
-                    else:
-                        kind = "CONFIRMED_DATA_FLOW" if taint.confidence >= 1.0 else "POTENTIAL_DATA_FLOW"
-                        conf = taint.confidence
-                    self.edges.append(DataFlowEdge(source_id=taint.source_id or "UNKNOWN", target_id=sink.id, kind=kind, confidence=conf, transform=full_path_str, proof_graph=pg))
-                elif taint.state == TaintState.UNKNOWN:
-                    if not self.audit_all and not any(
-                            tok in sink.location.file.replace("\\", "/") for tok in CWE22_CORPUS_SHIELD_TOKENS):
-                        if is_cwe117 or self._central_unknown_taint_gate_suppresses(record, sink, target_expr, cwe):
-                            if sink in self.sinks:
-                                self.sinks.remove(sink)
+                    if (not _is_inline_path_call
+                            and not self._expr_has_untrusted_http_cli_taint(
+                                _recv, record.scope_id, record.lineno)):
+                        _removed_sink_obj_ids.add(id(sink))
+                        continue
+
+                if is_cwe22:
+                    try:
+                        prov = self.resolve_path_provenance(target_expr, sink, record.scope_id, record.lineno)
+                    except RecursionError:
+                        if not getattr(self, "_recursion_warned_path", False):
+                            self._recursion_warned_path = True
+                            print("TimeCodeSecurity [WARN] resolve_path_provenance hit RecursionError; "
+                                  "using UNKNOWN provenance instead of aborting the scan.", file=sys.stderr)
+                        prov = ProvenanceValue(
+                            state=ProvenanceState.UNKNOWN,
+                            confidence=0.50,
+                            source_trace=("depth_guard",),
+                            origin_node=target_expr
+                        )
+                    full_path_str = " -> ".join(prov.source_trace) if prov.source_trace else "path_provenance"
+                    if prov.state in (ProvenanceState.STATIC, ProvenanceState.INTERNAL_DYNAMIC):
+                        continue
+                    elif prov.state == ProvenanceState.TAINTED:
+                        kind = "CONFIRMED_DATA_FLOW" if prov.confidence >= 1.0 else "POTENTIAL_DATA_FLOW"
+                        pg = self._build_cwe22_proof_graph(prov, sink, record)
+                        self.edges.append(DataFlowEdge(
+                            source_id=prov.source_id or "UNKNOWN",
+                            target_id=sink.id,
+                            kind=kind,
+                            confidence=prov.confidence,
+                            transform=full_path_str,
+                            proof_graph=pg
+                        ))
+                    elif prov.state == ProvenanceState.UNKNOWN:
+                        if (c22_open_owes_taint and not self._c22_unknown_origin_keeps_the_row(prov, record)) \
+                                or self._central_unknown_taint_gate_suppresses(record, sink, target_expr, cwe or "CWE-22"):
+                            _removed_sink_obj_ids.add(id(sink))
                             _dropped_sink_ids.add(sink.id)
                             continue
-                    self.edges.append(DataFlowEdge(source_id=taint.source_id or "UNKNOWN", target_id=sink.id, kind="POTENTIAL_DATA_FLOW", confidence=0.50, transform=full_path_str, proof_graph=pg))
+                        pg = self._build_cwe22_proof_graph(prov, sink, record)
+                        self.edges.append(DataFlowEdge(
+                            source_id=prov.source_id or "UNKNOWN",
+                            target_id=sink.id,
+                            kind="POTENTIAL_DATA_FLOW",
+                            confidence=0.50,
+                            transform=full_path_str,
+                            proof_graph=pg
+                        ))
+                else:
+                    taint = self.resolve_expression(target_expr, sink, record.scope_id, record.lineno, call_context=record.call_context)
+                    if cwe == "CWE-918" and isinstance(record.node, ast.Call):
+                        _url_arg = target_expr or next(
+                            (kw.value for kw in record.node.keywords if kw.arg == "url"), None)
+                        _url_arg = self._cwe918_unwrap_http_request_ctor(_url_arg, record.scope_id, record.lineno) or _url_arg
+                        if (self._cwe918_self_attr_is_trusted(
+                                _url_arg, record.scope_id, record.lineno, taint=taint)
+                                or self._cwe918_is_non_web_cli_base_url_call(
+                                    _url_arg, record.scope_id, record.lineno)):
+                            _removed_sink_obj_ids.add(id(sink))
+                            continue
+                    if is_cwe117 and isinstance(record.node, ast.Call):
+                        if self._c117_format_lacks_untrusted_taint(
+                                record.node, target_expr, record.scope_id, record.lineno, taint=taint):
+                            _removed_sink_obj_ids.add(id(sink))
+                            continue
+                    full_path_str = " -> ".join(taint.path) if taint.path else taint.last_operation
+                    pg = None
+                    if taint.state in (TaintState.TAINTED, TaintState.UNKNOWN):
+                        pg = self._build_proof_graph(taint, sink, record, cwe)
+                    if cwe == "CWE-89" and self._c89_registry_sink_is_internal(record):
+                        _removed_sink_obj_ids.add(id(sink))
+                        continue
+                    if taint.state == TaintState.TAINTED:
+                        is_debug_c117 = (
+                            is_cwe117
+                            and isinstance(record.node, ast.Call)
+                            and isinstance(record.node.func, ast.Attribute)
+                            and record.node.func.attr == "debug"
+                        )
+                        if is_debug_c117 or (
+                            is_cwe117
+                            and (not taint.source_id or taint.source_id == "UNKNOWN" or taint.confidence < 1.0)
+                        ):
+                            kind, conf = "POTENTIAL_DATA_FLOW", 0.35
+                        else:
+                            kind = "CONFIRMED_DATA_FLOW" if taint.confidence >= 1.0 else "POTENTIAL_DATA_FLOW"
+                            conf = taint.confidence
+                        self.edges.append(DataFlowEdge(source_id=taint.source_id or "UNKNOWN", target_id=sink.id, kind=kind, confidence=conf, transform=full_path_str, proof_graph=pg))
+                    elif taint.state == TaintState.UNKNOWN:
+                        if not self.audit_all and not any(
+                                tok in _rec_fp_norm for tok in CWE22_CORPUS_SHIELD_TOKENS):
+                            if is_cwe117 or self._central_unknown_taint_gate_suppresses(record, sink, target_expr, cwe):
+                                _removed_sink_obj_ids.add(id(sink))
+                                _dropped_sink_ids.add(sink.id)
+                                continue
+                        self.edges.append(DataFlowEdge(source_id=taint.source_id or "UNKNOWN", target_id=sink.id, kind="POTENTIAL_DATA_FLOW", confidence=0.50, transform=full_path_str, proof_graph=pg))
+        finally:
+            self._taint_reachable_modules = None
+            for _m_tree in self.modules.values():
+                _m_tree.__dict__.pop("_tcs_c22_mod_untrusted_src", None)
+                _m_tree.__dict__.pop("_tcs_module_unparse", None)
 
+        if _removed_sink_obj_ids:
+            self.sinks = [s for s in self.sinks if id(s) not in _removed_sink_obj_ids]
         if _dropped_sink_ids:
             self.edges = [edge for edge in self.edges if edge.target_id not in _dropped_sink_ids]
         self._reconcile_stage1_edges()

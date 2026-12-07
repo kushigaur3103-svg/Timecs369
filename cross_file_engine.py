@@ -501,53 +501,87 @@ def _harvest_module(mod_name: str, tree: ast.AST,
     """One walk of a freshly parsed module -> its symbol-table row; the tree is dropped after."""
     by_qual = {summary.qualname: summary for summary in summaries}
     sink_lines = {edge.lineno for summary in summaries for edge in summary.param_sinks}
+    need_sink_desc = bool(sink_lines)
 
     funcs: Dict[str, FuncFacts] = {}
-    for node, qual in _contracted_functions(tree):
-        summary = by_qual.get(qual)
-        if summary is None:
-            continue
-        calls = [
-            (getattr(call, "lineno", 0), _call_shape(call, pool))
-            for call in ast.walk(node) if isinstance(call, ast.Call)
-        ]
-        recv = []
-        for inner in _ordered_nodes(node, skip_scopes=True):
-            if (isinstance(inner, ast.Assign) and isinstance(inner.value, ast.Call)
-                    and isinstance(inner.value.func, ast.Name)):
-                targets = tuple(sys.intern(t.id) for t in inner.targets
-                                if isinstance(t, ast.Name))
-                if targets:
-                    recv.append((targets, sys.intern(inner.value.func.id)))
-        funcs[qual] = FuncFacts(
-            qual, summary, tuple(recv), tuple(calls),
-            tuple(_deco_facts(d) for d in node.decorator_list),
-            _wrapper_shape(node),
-        )
-
     bases: Dict[str, tuple] = {}
     signals: List[str] = []
     assign_callees: Set[str] = set()
     sink_desc: Dict[int, list] = {}
-    for inner in ast.walk(tree):
-        if isinstance(inner, ast.Assign) and isinstance(inner.value, ast.Call):
-            tail = _callee_tail(inner.value.func)
-            if tail:
-                assign_callees.add(tail)
-        if isinstance(inner, ast.Call):
-            lineno = getattr(inner, "lineno", 0)
-            if lineno in sink_lines:
-                descriptor = _func_descriptor(inner.func)
-                if descriptor is not None:
-                    entry = sink_desc.get(lineno)
-                    if entry is None:
-                        sink_desc[lineno] = [descriptor, {}]
-                    else:
-                        tail = _callee_tail(inner.func)
-                        if tail and tail not in entry[1]:
-                            entry[1][tail] = descriptor
-    for stmt in tree.body:
-        if isinstance(stmt, ast.ClassDef):
+
+    def _record_sink_call(call_node: ast.Call) -> None:
+        lineno = getattr(call_node, "lineno", 0)
+        if lineno in sink_lines:
+            descriptor = _func_descriptor(call_node.func)
+            if descriptor is not None:
+                entry = sink_desc.get(lineno)
+                if entry is None:
+                    sink_desc[lineno] = [descriptor, {}]
+                else:
+                    tail = _callee_tail(call_node.func)
+                    if tail and tail not in entry[1]:
+                        entry[1][tail] = descriptor
+
+    def _harvest_non_contracted(root: ast.AST) -> None:
+        stack = [root]
+        while stack:
+            cur = stack.pop()
+            ctype = type(cur)
+            if ctype is ast.Assign and type(cur.value) is ast.Call:
+                tail = _callee_tail(cur.value.func)
+                if tail:
+                    assign_callees.add(tail)
+            if need_sink_desc and ctype is ast.Call:
+                _record_sink_call(cur)
+            if ctype in (ast.Name, ast.Constant, ast.Pass, ast.Break, ast.Continue):
+                continue
+            for child in ast.iter_child_nodes(cur):
+                if not need_sink_desc and isinstance(child, (ast.expr, ast.pattern)):
+                    continue
+                stack.append(child)
+
+    def _harvest_function(fn_node: ast.AST, qual: str, summary: FunctionSummary) -> None:
+        calls = []
+        recv = []
+        stack = [(fn_node, True)]
+        while stack:
+            cur, in_own = stack.pop()
+            ctype = type(cur)
+            if ctype is ast.Assign and type(cur.value) is ast.Call:
+                tail = _callee_tail(cur.value.func)
+                if tail:
+                    assign_callees.add(tail)
+                if in_own and type(cur.value.func) is ast.Name:
+                    targets = tuple(sys.intern(t.id) for t in cur.targets
+                                    if type(t) is ast.Name)
+                    if targets:
+                        recv.append((targets, sys.intern(cur.value.func.id)))
+            elif ctype is ast.Call:
+                calls.append((getattr(cur, "lineno", 0), _call_shape(cur, pool)))
+                if need_sink_desc:
+                    _record_sink_call(cur)
+            if ctype in (ast.Name, ast.Constant, ast.Pass, ast.Break, ast.Continue):
+                continue
+            child_own = in_own and not (cur is not fn_node and ctype in _SCOPES)
+            children = list(ast.iter_child_nodes(cur))
+            for idx in range(len(children) - 1, -1, -1):
+                stack.append((children[idx], child_own))
+
+        has_nested_def = any(isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)) for s in fn_node.body)
+        funcs[qual] = FuncFacts(
+            qual, summary, tuple(recv), tuple(calls),
+            tuple(_deco_facts(d) for d in fn_node.decorator_list),
+            _wrapper_shape(fn_node) if has_nested_def else None,
+        )
+
+    for stmt in getattr(tree, "body", ()):
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            summary = by_qual.get(stmt.name)
+            if summary is not None:
+                _harvest_function(stmt, stmt.name, summary)
+            else:
+                _harvest_non_contracted(stmt)
+        elif isinstance(stmt, ast.ClassDef):
             named = []
             for base in stmt.bases:
                 if isinstance(base, ast.Name):
@@ -557,10 +591,27 @@ def _harvest_module(mod_name: str, tree: ast.AST,
                 else:
                     named.append((False, ""))
             bases[stmt.name] = tuple(named)
-        elif isinstance(stmt, ast.Assign) and _is_signal_factory(stmt.value):
-            for target in stmt.targets:
-                if isinstance(target, ast.Name):
-                    signals.append(target.id)
+            if need_sink_desc:
+                for extra in (*stmt.decorator_list, *stmt.bases, *stmt.keywords):
+                    _harvest_non_contracted(extra)
+            for item in stmt.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    qual = f"{stmt.name}.{item.name}"
+                    summary = by_qual.get(qual)
+                    if summary is not None:
+                        _harvest_function(item, qual, summary)
+                    else:
+                        _harvest_non_contracted(item)
+                else:
+                    _harvest_non_contracted(item)
+        elif isinstance(stmt, ast.Assign):
+            if _is_signal_factory(stmt.value):
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name):
+                        signals.append(target.id)
+            _harvest_non_contracted(stmt)
+        else:
+            _harvest_non_contracted(stmt)
 
     return ModuleFacts(
         funcs,

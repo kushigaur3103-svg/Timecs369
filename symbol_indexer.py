@@ -139,12 +139,13 @@ class GlobalSymbolIndex:
         # Rebuilt once per build(); replaces the per-call linear scan over `modules`.
         self._suffix_index: dict[str, str] = {}
 
-    def _file_to_modname(self, file_path: Path) -> str:
+    def _file_to_modname(self, file_path: Path, rel: Optional[Path] = None) -> str:
         """Derive standard dotted module name from relative project path."""
-        try:
-            rel = file_path.relative_to(self.root_dir)
-        except ValueError:
-            rel = file_path.resolve().relative_to(self.root_dir)
+        if rel is None:
+            try:
+                rel = file_path.relative_to(self.root_dir)
+            except ValueError:
+                rel = file_path.resolve().relative_to(self.root_dir)
         parts = list(rel.with_suffix("").parts)
         if parts and parts[-1] == "__init__":
             parts.pop()
@@ -180,6 +181,7 @@ class GlobalSymbolIndex:
         self._suffix_index = {}
         py_files: list[Path] = []
         _direct_trees: dict[Path, ast.AST] = {}
+        _rel_by_file: dict[Path, Path] = {}
         _using_ast_trees = False
         if ast_trees and self.root_dir.is_dir():
             for raw_path in sorted(ast_trees, key=str):
@@ -200,6 +202,7 @@ class GlobalSymbolIndex:
                     continue
                 py_files.append(full_p)
                 _direct_trees[full_p] = tree
+                _rel_by_file[full_p] = rel
             _using_ast_trees = bool(py_files)
 
         if not _using_ast_trees:
@@ -222,10 +225,11 @@ class GlobalSymbolIndex:
 
         # 1. Register module namespace
         for p in py_files:
-            mod_name = self._file_to_modname(p)
+            mod_name = self._file_to_modname(p, _rel_by_file.get(p))
             self.file_to_module[p] = mod_name
             self.module_to_file[mod_name] = p
             self.modules[mod_name] = ModuleIndex(module_name=mod_name, file_path=p)
+        _rel_by_file.clear()
         self._build_suffix_index()
 
         # Streaming branch: registration above is already complete, so every symbol reference
