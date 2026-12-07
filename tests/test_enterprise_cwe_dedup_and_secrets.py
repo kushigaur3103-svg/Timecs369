@@ -3667,3 +3667,17 @@ class TestCleartextProtocolConsolidation(unittest.TestCase):
             {"file": "pyproject.toml", "line": 52, "cwe": "CWE-937", "category": "SCA", "severity": "HIGH", "confidence": "HIGH", "message": "CWE-937: pkg ==1.0 allows only versions below the fix"},
         ]
         self.assertEqual(len(consolidate_findings(sca_findings)), 2)
+
+
+class TestCrossModuleRequiresAuthGuard(unittest.TestCase):
+    def test_cross_module_ha_view_guarded_but_opt_out_stays_loud(self):
+        files = {
+            "app/base.py": "class HomeAssistantView:\n    requires_auth = True\nclass StreamView(HomeAssistantView):\n    pass\n",
+            "app/hls.py": "from app.base import StreamView\nclass HlsView(StreamView):\n    async def get(self, request, stream_id):\n        return Item.objects.get(id=stream_id)\n",
+            "app/public.py": "from app.base import HomeAssistantView\nclass PublicWebhookView(HomeAssistantView):\n    requires_auth = False\n    async def get(self, request, item_id):\n        return Item.objects.get(id=item_id)\n",
+        }
+        tracker = TaintTracker(files=files)
+        _sources, sinks, _edges = tracker.analyze()
+        cwe862_files = {s.location.file for s in sinks if (s.metadata or {}).get("cwe") == "CWE-862"}
+        self.assertNotIn("app/hls.py", cwe862_files)
+        self.assertIn("app/public.py", cwe862_files)

@@ -22932,14 +22932,13 @@ class TaintTracker:
                 return True
         return False
     def _c862_class_requires_auth_guard(self, cls: ast.ClassDef, mod_name: str) -> bool:
-        """True for HomeAssistantView subclasses or classes setting `requires_auth = True`."""
+        """True for HomeAssistantView subclasses (same or imported module) or requires_auth = True."""
         if self._c862_class_disables_permissions(cls):
             return False
-        classes = self._module_class_table(mod_name)
         visited: set[int] = set()
-        stack = [cls]
+        stack: list[tuple[ast.ClassDef, str]] = [(cls, mod_name)]
         while stack:
-            klass = stack.pop()
+            klass, cur_mod = stack.pop()
             if id(klass) in visited:
                 continue
             visited.add(id(klass))
@@ -22952,13 +22951,22 @@ class TaintTracker:
                 if any(isinstance(t, ast.Name) and t.id == "requires_auth" for t in targets):
                     if isinstance(stmt.value, ast.Constant) and stmt.value.value is True:
                         return True
+            cur_classes = self._module_class_table(cur_mod) if cur_mod else {}
             for base in klass.bases:
                 leaf = (dotted_name(base) or "").rsplit(".", 1)[-1]
                 if leaf == "HomeAssistantView":
                     return True
-                parent = classes.get(leaf)
+                parent = cur_classes.get(leaf)
+                parent_mod = cur_mod
+                if parent is None and cur_mod:
+                    imp_path = self._import_path_for_expr(base, cur_mod)
+                    if imp_path and "." in imp_path:
+                        cand_mod = imp_path.rsplit(".", 1)[0]
+                        if cand_mod in self.modules:
+                            parent = self._module_class_table(cand_mod).get(leaf)
+                            parent_mod = cand_mod
                 if parent is not None and not self._c862_class_disables_permissions(parent):
-                    stack.append(parent)
+                    stack.append((parent, parent_mod))
         return False
 
     def _c862_definition_reaches_http(self, func: ast.FunctionDef) -> bool:
