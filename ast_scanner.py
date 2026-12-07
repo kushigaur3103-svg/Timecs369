@@ -4975,6 +4975,65 @@ P3_STRUCTURAL_SOURCE_IDS = {
     "CSRF_EXEMPT_DECORATOR": "CSRF_VULNERABILITY",
 }
 
+def _split_sink_tokens(names) -> frozenset:
+    tokens = set()
+    for name in names:
+        for seg in str(name).split("."):
+            if seg:
+                tokens.add(seg.lower())
+    return frozenset(tokens)
+
+_P3_TRIGGER_TOKENS = frozenset(
+    _split_sink_tokens(P3_RESOURCE_SINK_NAMES)
+    | _split_sink_tokens(P3_SVG_RESPONSE_SINKS)
+    | _split_sink_tokens(
+        name for name, meta in SINK_REGISTRY.items() if meta.get("cwe") == "CWE-327"
+    )
+    | {"crypto", "cryptography", "*"}
+)
+_P4_TRIGGER_TOKENS = frozenset({
+    "load", "loads", "open", "decode", "eval", "exec", "compile",
+    "push", "runcode", "runsource", "compile_command", "run_in_subinterp", "run_string",
+    "popen", "popen2", "popen3", "popen4", "spawnlp", "spawnlpe", "spawnv", "spawnve",
+    "posix_spawn", "system", "run", "call", "check_call", "check_output",
+    "create_subprocess_shell", "subprocess_exec", "subprocess_shell", "create_subprocess_exec",
+    "run_in_executor", "execl", "execle", "execlp", "execlpe", "execv", "execve",
+    "execvp", "execvpe", "spawnl", "spawnle", "spawnvp", "spawnvpe",
+    "bashoperator", "exec_command", "execute", "executemany", "raw", "extra", "rawsql",
+    "encode", "hashids", "set_default_csrf_options", "view_config", "ftp", "telnet", "csrf_exempt",
+    "dill", "shelve", "jsonpickle", "pickle", "_pickle", "builtins", "code", "support",
+    "_xxsubinterpreters", "os", "subprocess", "asyncio", "sh", "jwt", "hashids",
+    "pyramid", "ftplib", "telnetlib", "django", "*",
+})
+_P5_TRIGGER_TOKENS = frozenset({
+    "open", "remove", "unlink", "rmtree", "extractall", "_create_unverified_context",
+    "get", "post", "put", "delete", "request", "head", "patch", "client",
+    "poolmanager", "proxymanager", "httpsconnectionpool", "connection_from_url",
+    "proxy_from_url", "wrap_socket", "zipfile", "tarfile", "requests", "httpx",
+    "urllib3", "ssl", "os", "shutil", "builtins", "*",
+})
+_P6_TRIGGER_TOKENS = frozenset({
+    "execute", "executemany", "connect", "text", "rawsql",
+    "sqlalchemy", "sqlmodel", "django", "sqlite3", "*",
+})
+_P7_TRIGGER_TOKENS = frozenset(
+    _split_sink_tokens(P3_URLLIB_FETCH_FUNCTIONS)
+    | {"urlopen", "urlretrieve", "open", "request", "parse", "fromstring", "make_parser",
+       "xmlparser", "environment", "from_string", "render_template_string",
+       "xml", "lxml", "defusedxml", "urllib", "jinja2", "flask", "markupsafe", "*"}
+)
+_P8_TRIGGER_TOKENS = frozenset({
+    "redirect", "httpresponseredirect", "httpresponsepermanentredirect",
+    "md5", "sha1", "sha224", "hashlib", "crypto", "set_cookie",
+    "authtktcookiehelper", "authtktauthenticationpolicy", "pyramid", "flask", "django", "*",
+})
+_P9_REGEX_TOKENS = frozenset({
+    "re", "regex", "compile", "match", "search", "fullmatch", "findall", "finditer", "sub", "*",
+})
+_INTRA_BRIDGE_TRIGGER_TOKENS = frozenset({
+    "execute", "executemany", "executescript", "raw", "extra", "rawsql", "*",
+})
+
 def _eval_dict_constants(dict_node, assignments_by_scope, scope_id="", lineno=0, accept_value=None):
     """Evaluates a dictionary node or dictionary Name reference to a dict of {str: val}."""
     if isinstance(dict_node, ast.Name):
@@ -20761,6 +20820,21 @@ class TaintTracker:
         """True in clean-default when a SQLAlchemy/SQLModel `session.execute`/`scalars`/`scalar`
         call passes an ORM statement builder chain or a clean query-builder helper (with NO `text()`
         containing dynamic formatting and NO raw SQL string formatting)."""
+        memo = getattr(self, "_cascade_node_memo", None)
+        if memo is not None and isinstance(query_arg, ast.AST):
+            _cid = id(call_node) if isinstance(call_node, ast.AST) else 0
+            key = ("c89_orm", id(query_arg), _cid, scope_id, lineno)
+            cached = memo.get(key)
+            if cached is not None and cached[0] is query_arg and cached[1] is call_node:
+                return cached[2]
+            res = self._cwe89_is_sqlalchemy_orm_or_helper_call_uncached(call_node, query_arg, scope_id, lineno)
+            memo[key] = (query_arg, call_node, res)
+            return res
+        return self._cwe89_is_sqlalchemy_orm_or_helper_call_uncached(call_node, query_arg, scope_id, lineno)
+
+    def _cwe89_is_sqlalchemy_orm_or_helper_call_uncached(self, call_node: Optional[ast.Call],
+                                                          query_arg: Optional[ast.AST],
+                                                          scope_id: str = "", lineno: int = 0) -> bool:
         if self.audit_all or query_arg is None or not scope_id:
             return False
         mod_name = scope_module(scope_id)
@@ -21369,6 +21443,26 @@ class TaintTracker:
             _sc_mod = self._c89_module_of(scope_module(scope_id))
             if _sc_mod in self.modules and _sc_mod not in _trm:
                 return False
+        memo = getattr(self, "_cascade_node_memo", None)
+        if memo is not None and depth == 0 and visited is None and isinstance(expr, ast.AST):
+            key = ("http_req", id(expr), scope_id, lineno, allow_path_attrs)
+            cached = memo.get(key)
+            if cached is not None and cached[0] is expr:
+                return cached[1]
+            res = self._expr_has_direct_http_request_taint_uncached(
+                expr, scope_id, lineno, depth, None, allow_path_attrs
+            )
+            memo[key] = (expr, res)
+            return res
+        return self._expr_has_direct_http_request_taint_uncached(
+            expr, scope_id, lineno, depth, visited, allow_path_attrs
+        )
+
+    def _expr_has_direct_http_request_taint_uncached(
+        self, expr: Optional[ast.AST], scope_id: str = "",
+        lineno: int = 0, depth: int = 0, visited: Optional[set] = None,
+        allow_path_attrs: bool = True,
+    ) -> bool:
         if visited is None:
             visited = set()
         route_params: set[str] = set()
@@ -32301,6 +32395,21 @@ class TaintTracker:
             _sc_mod = self._c89_module_of(scope_module(scope_id))
             if _sc_mod in self.modules and _sc_mod not in _trm:
                 return False
+        memo = getattr(self, "_cascade_node_memo", None)
+        if memo is not None and depth == 0 and visited is None and isinstance(expr, ast.AST):
+            key = ("c601_http", id(expr), scope_id, lineno)
+            cached = memo.get(key)
+            if cached is not None and cached[0] is expr:
+                return cached[1]
+            res = self._c601_has_raw_http_redirect_input_uncached(expr, scope_id, lineno, depth, None)
+            memo[key] = (expr, res)
+            return res
+        return self._c601_has_raw_http_redirect_input_uncached(expr, scope_id, lineno, depth, visited)
+
+    def _c601_has_raw_http_redirect_input_uncached(
+        self, expr: Optional[ast.AST], scope_id: str = "", lineno: int = 0,
+        depth: int = 0, visited: Optional[set] = None,
+    ) -> bool:
         if visited is None:
             visited = set()
         for sub in ast.walk(expr):
@@ -32505,6 +32614,21 @@ class TaintTracker:
                                    scope_id: str = "", lineno: int = 0,
                                    depth: int = 0, visited: Optional[set] = None) -> bool:
         """True when an HTTP/socket connection targets localhost, loopback, Unix socket, or local IPC/cluster host."""
+        memo = getattr(self, "_cascade_node_memo", None)
+        if memo is not None and depth == 0 and visited is None and isinstance(target_expr, ast.AST):
+            _nid = id(node) if isinstance(node, ast.AST) else 0
+            key = ("c319_local", id(target_expr), _nid, scope_id, lineno)
+            cached = memo.get(key)
+            if cached is not None and cached[0] is target_expr and cached[1] is node:
+                return cached[2]
+            res = self._c319_targets_local_or_ipc_uncached(node, target_expr, scope_id, lineno, depth, None)
+            memo[key] = (target_expr, node, res)
+            return res
+        return self._c319_targets_local_or_ipc_uncached(node, target_expr, scope_id, lineno, depth, visited)
+
+    def _c319_targets_local_or_ipc_uncached(self, node: Optional[ast.AST], target_expr: Optional[ast.AST],
+                                            scope_id: str = "", lineno: int = 0,
+                                            depth: int = 0, visited: Optional[set] = None) -> bool:
         if depth > 4:
             return False
         if visited is None:
@@ -39404,6 +39528,10 @@ class TaintTracker:
         rule_node_types = (ast.Call, ast.Assign, ast.AnnAssign, ast.Subscript)
 
         for mod_name, tree in self.modules.items():
+            if self.low_ram_wave_size is None and not tree.__dict__.get("_has_dead_nodes"):
+                _p3_gf = self._module_gate_facts(tree, mod_name)
+                if not ((_p3_gf.call_leaves_lower | _p3_gf.import_tokens_lower) & _P3_TRIGGER_TOKENS):
+                    continue
             seen.clear()
             dynamic_response_vars: dict[tuple[str, str], list[int]] = {}
             # One physical traversal, every reachable node in it, and both rules passes below run
@@ -39966,6 +40094,12 @@ class TaintTracker:
             return False
 
         for mod_name, tree in self.modules.items():
+            if self.low_ram_wave_size is None and not tree.__dict__.get("_has_dead_nodes"):
+                _p4_gf = self._module_gate_facts(tree, mod_name)
+                _p4_tokens = _p4_gf.call_leaves_lower | _p4_gf.call_roots_lower | _p4_gf.import_tokens_lower
+                if not ((_p4_tokens & _P4_TRIGGER_TOKENS)
+                        or any(tok.endswith("bashoperator") for tok in _p4_tokens)):
+                    continue
             seen.clear()
             for node in self._reachable_nodes(tree):
                 if not isinstance(node, ast.Call) or not isinstance(node.func, ast.AST):
@@ -40700,6 +40834,10 @@ class TaintTracker:
             return candidates
 
         for mod_name, tree in self.modules.items():
+            if self.low_ram_wave_size is None and not tree.__dict__.get("_has_dead_nodes"):
+                _ib_gf = self._module_gate_facts(tree, mod_name)
+                if not ((_ib_gf.call_leaves_lower | _ib_gf.import_tokens_lower) & _INTRA_BRIDGE_TRIGGER_TOKENS):
+                    continue
             call_sites_by_name: dict[str, list[tuple[ast.Call, str]]] = {}
             funcs_by_name: dict[str, list] = {}
             for node in self._reachable_nodes(tree):
@@ -41077,6 +41215,20 @@ class TaintTracker:
         """True when every interpolated hole in a SQL template is explicitly identifier-quoted
         (`identifier_preparer.format_table`, `identifier_preparer.quote`, `quote_identifier`,
         `quote_name`, `sql.Identifier`, ...) with zero untrusted HTTP/CLI taint."""
+        memo = getattr(self, "_cascade_node_memo", None)
+        if memo is not None and depth == 0 and seen is None and isinstance(expr, ast.AST):
+            key = ("c89_holes", id(expr), scope_id, lineno)
+            cached = memo.get(key)
+            if cached is not None and cached[0] is expr:
+                return cached[1]
+            res = self._c89_interpolated_holes_are_safe_quoted_or_orm_uncached(expr, scope_id, lineno, depth, None)
+            memo[key] = (expr, res)
+            return res
+        return self._c89_interpolated_holes_are_safe_quoted_or_orm_uncached(expr, scope_id, lineno, depth, seen)
+
+    def _c89_interpolated_holes_are_safe_quoted_or_orm_uncached(
+        self, expr: Optional[ast.AST], scope_id: str, lineno: int, depth: int = 0, seen: Optional[set] = None
+    ) -> bool:
         if expr is None or depth > 3:
             return False
         if seen is None:
@@ -44276,6 +44428,10 @@ class TaintTracker:
             ))
 
         for mod_name, tree in self.modules.items():
+            if self.low_ram_wave_size is None and not tree.__dict__.get("_has_dead_nodes"):
+                _p5_gf = self._module_gate_facts(tree, mod_name)
+                if not ((_p5_gf.call_leaves_lower | _p5_gf.import_tokens_lower) & _P5_TRIGGER_TOKENS):
+                    continue
             seen.clear()
             archive_vars: dict[tuple[str, str], str] = {}
             # Both loops below re-test the node type at their head (Assign/AnnAssign with a Call
@@ -44689,6 +44845,10 @@ class TaintTracker:
             return found_bound
 
         for mod_name, tree in self.modules.items():
+            if self.low_ram_wave_size is None and not tree.__dict__.get("_has_dead_nodes"):
+                _p6_gf = self._module_gate_facts(tree, mod_name)
+                if not ((_p6_gf.call_leaves_lower | _p6_gf.import_tokens_lower) & _P6_TRIGGER_TOKENS):
+                    continue
             seen.clear()
             _mod_imports_sa = any(
                 isinstance(n, ast.Import) and any((a.name or "").split(".")[0] in ("sqlalchemy", "sqlmodel") for a in n.names)
@@ -45220,8 +45380,44 @@ class TaintTracker:
             finally:
                 _p7_mark("add_finding", _p7_time.perf_counter() - _p7_t0)
 
+        _p7_cwe89_files: Optional[set[str]] = None
+        _p7_cwe502_files: Optional[set[str]] = None
+        _p7_cwe79_files: Optional[set[str]] = None
+        _p7_any_sink_files: Optional[set[str]] = None
+        if self.low_ram_wave_size is None:
+            _p7_cwe89_files = set()
+            _p7_cwe502_files = set()
+            _p7_cwe79_files = set()
+            _p7_any_sink_files = set()
+            for _r7 in self.sink_records:
+                _s7 = _r7.security_node
+                _cwe7 = _s7.metadata.get("cwe")
+                _fp7 = _s7.location.file
+                if _cwe7 == "CWE-89":
+                    _p7_cwe89_files.add(_fp7)
+                    _p7_any_sink_files.add(_fp7)
+                elif _cwe7 == "CWE-502":
+                    _p7_cwe502_files.add(_fp7)
+                    _p7_any_sink_files.add(_fp7)
+                elif _cwe7 == "CWE-79":
+                    _p7_cwe79_files.add(_fp7)
+                    _p7_any_sink_files.add(_fp7)
+                elif _cwe7 in ("CWE-611", "CWE-776", "CWE-22", "CWE-918", "CWE-1336"):
+                    _p7_any_sink_files.add(_fp7)
+
         _p7_loop_t0 = _p7_time.perf_counter()
         for mod_name, tree in self.modules.items():
+            _p7_file = self.file_paths.get(mod_name, "unknown.py")
+            if self.low_ram_wave_size is None and not tree.__dict__.get("_has_dead_nodes"):
+                if _p7_file not in _p7_any_sink_files:
+                    _p7_gf = self._module_gate_facts(tree, mod_name)
+                    _p7_toks = _p7_gf.call_leaves_lower | _p7_gf.import_tokens_lower
+                    if not ((_p7_toks & _P7_TRIGGER_TOKENS)
+                            or any(tok.endswith(("xmlparser", "environment", "defused")) for tok in _p7_toks)):
+                        continue
+            _p7_cwe89_mod = (_p7_cwe89_files is None) or (_p7_file in _p7_cwe89_files)
+            _p7_cwe502_mod = (_p7_cwe502_files is None) or (_p7_file in _p7_cwe502_files)
+            _p7_cwe79_mod = (_p7_cwe79_files is None) or (_p7_file in _p7_cwe79_files)
             seen.clear()
             sax_parser_vars: set[tuple[str, str]] = set()
             environment_vars: set[tuple[str, str]] = set()
@@ -45298,38 +45494,41 @@ class TaintTracker:
 
                 # CWE-89: a statement made only of literals has no hole for input, no
                 # matter how many `+=` steps were used to assemble it.
-                query_arg = node.args[0] if node.args else next(
-                    (kw.value for kw in node.keywords
-                     if kw.arg in {"statement", "sql", "query"}), None)
-                _remove_existing_if_defusable(
-                    node, {"CWE-89"}, mod_name,
-                    lambda: _literal7(query_arg, scope_id, lineno) is not None
-                    # The same conclusion by a different road: a ternary whose two answers are both
-                    # literals has no hole, whatever the dataflow graph says about the condition.
-                    or _literal_only7(query_arg, scope_id, lineno)
-                    # Or no text at all -- an ORM/Core statement object compiles to SQL later, with
-                    # every value leaving as a bound parameter.
-                    or _statement_object7(query_arg, scope_id, lineno)
-                    or self._cwe89_dynamic_parts_are_trusted_self_attrs(query_arg, scope_id, lineno)
-                    or self._cwe89_is_sqlalchemy_orm_or_helper_call(node, query_arg, scope_id, lineno))
+                if _p7_cwe89_mod:
+                    query_arg = node.args[0] if node.args else next(
+                        (kw.value for kw in node.keywords
+                         if kw.arg in {"statement", "sql", "query"}), None)
+                    _remove_existing_if_defusable(
+                        node, {"CWE-89"}, mod_name,
+                        lambda: _literal7(query_arg, scope_id, lineno) is not None
+                        # The same conclusion by a different road: a ternary whose two answers are both
+                        # literals has no hole, whatever the dataflow graph says about the condition.
+                        or _literal_only7(query_arg, scope_id, lineno)
+                        # Or no text at all -- an ORM/Core statement object compiles to SQL later, with
+                        # every value leaving as a bound parameter.
+                        or _statement_object7(query_arg, scope_id, lineno)
+                        or self._cwe89_dynamic_parts_are_trusted_self_attrs(query_arg, scope_id, lineno)
+                        or self._cwe89_is_sqlalchemy_orm_or_helper_call(node, query_arg, scope_id, lineno))
 
                 # CWE-502: a payload that is a literal, or bytes read from a literal
                 # path, cannot carry attacker-controlled pickle/yaml structure.
-                payload_arg = node.args[0] if node.args else next(
-                    (kw.value for kw in node.keywords if kw.arg in {"data", "file", "stream"}), None)
-                _remove_existing_if_defusable(
-                    node, {"CWE-502"}, mod_name,
-                    lambda: _literal7(payload_arg, scope_id, lineno) is not None
-                    or _fixed_path_read(payload_arg, scope_id, lineno))
+                if _p7_cwe502_mod:
+                    payload_arg = node.args[0] if node.args else next(
+                        (kw.value for kw in node.keywords if kw.arg in {"data", "file", "stream"}), None)
+                    _remove_existing_if_defusable(
+                        node, {"CWE-502"}, mod_name,
+                        lambda: _literal7(payload_arg, scope_id, lineno) is not None
+                        or _fixed_path_read(payload_arg, scope_id, lineno))
 
                 # CWE-79: a body is markup only if the response says so. A JSON
                 # content_type means the browser never parses it, and a structured literal
                 # is not markup in the first place.
-                _p7_t0 = _p7_time.perf_counter()
-                _json_body = _json_or_structured_body(node, self.assignments_by_scope, scope_id, lineno)
-                _p7_mark("json_or_structured_body", _p7_time.perf_counter() - _p7_t0)
-                if _json_body:
-                    _remove_existing(node, {"CWE-79"}, mod_name)
+                if _p7_cwe79_mod:
+                    _p7_t0 = _p7_time.perf_counter()
+                    _json_body = _json_or_structured_body(node, self.assignments_by_scope, scope_id, lineno)
+                    _p7_mark("json_or_structured_body", _p7_time.perf_counter() - _p7_t0)
+                    if _json_body:
+                        _remove_existing(node, {"CWE-79"}, mod_name)
 
                 is_xml_parser = any(name.endswith("XMLParser") for name in names)
                 if is_xml_parser:
@@ -46501,7 +46700,23 @@ class TaintTracker:
                 scope_id=scope_id,
             ))
 
+        _p8_sink_files: Optional[set[str]] = None
+        if self.low_ram_wave_size is None:
+            _p8_sink_files = {
+                _r8.security_node.location.file
+                for _r8 in self.sink_records
+                if _r8.security_node.metadata.get("cwe") in ("CWE-601", "CWE-79", "CWE-328")
+            }
+
         for mod_name, tree in self.modules.items():
+            if self.low_ram_wave_size is None and not tree.__dict__.get("_has_dead_nodes"):
+                if self.file_paths.get(mod_name, "unknown.py") not in _p8_sink_files:
+                    _p8_gf = self._module_gate_facts(tree, mod_name)
+                    _p8_toks = _p8_gf.call_leaves_lower | _p8_gf.import_tokens_lower
+                    if not ((_p8_toks & _P8_TRIGGER_TOKENS)
+                            or any(tok.endswith(("redirect", "httpresponseredirect", "httpresponsepermanentredirect"))
+                                   for tok in _p8_toks)):
+                        continue
             seen.clear()
             for node in self._reachable_nodes(tree):
                 if not isinstance(node, ast.Call) or not isinstance(node.func, ast.AST):
@@ -46810,43 +47025,61 @@ class TaintTracker:
                 scope_id=scope_id,
             ))
 
+        _p9_c1333_files: Optional[set[str]] = None
+        if self.low_ram_wave_size is None:
+            _p9_c1333_files = {
+                _r9.security_node.location.file
+                for _r9 in self.sink_records
+                if _r9.security_node.metadata.get("cwe") == "CWE-1333"
+            }
+
         for mod_name, tree in self.modules.items():
             seen.clear()
             # Both loops below re-test the type at their head (Assign/AnnAssign for the CWE-798
             # branch, Call for the CWE-1333 branch) and those same two branches are the only
             # callers of `_remove_existing`, so a dropped node could never reach a removal visit
-            # either. The `key_used` / `loaded` pass under this line walks `_module_nodes`, a
-            # different list, and is untouched by this filter.
+            # either. The `key_used` / `loaded` pass under this line walks `_module_nodes` lazily
+            # only when CWE-798 finds a sensitive literal assignment.
             scoped_nodes = [(node, _scope_for(node, mod_name))
                             for node in self._reachable_nodes(tree)
                             if isinstance(node, (ast.Call, ast.Assign, ast.AnnAssign))]
-            # Proof (2) of `_c798_value_is_storage_key`: what the file does with the name. Names are
-            # lower-cased here because `_target_name()` lower-cases them.
-            key_used: set = set()
-            loaded: set = set()
-            for sub in self._module_nodes(tree):
-                # One isinstance call for both shapes, so adding the `ast.Dict` case costs no extra
-                # per-node test: this loop visits every node of every module.
-                if isinstance(sub, (ast.Subscript, ast.Dict)):
-                    if isinstance(sub, ast.Subscript) and isinstance(sub.slice, (ast.Name, ast.Attribute)):
-                        key_used.add((sub.slice.id if isinstance(sub.slice, ast.Name)
-                                      else sub.slice.attr).lower())
-                    # `{X_LITELLM_API_KEY: value}` puts the constant in the key slot, which is the
-                    # same evidence as indexing with it. Only `keys` are collected, never `values`.
-                    elif isinstance(sub, ast.Dict):
-                        for dict_key in sub.keys:
-                            if isinstance(dict_key, (ast.Name, ast.Attribute)):
-                                key_used.add((dict_key.id if isinstance(dict_key, ast.Name)
-                                              else dict_key.attr).lower())
-                elif (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute)
-                      and sub.func.attr in ("get", "getenv", "pop", "setdefault") and len(sub.args) == 1
-                      and isinstance(sub.args[0], (ast.Name, ast.Attribute))):
-                    key_used.add((sub.args[0].id if isinstance(sub.args[0], ast.Name)
-                                  else sub.args[0].attr).lower())
-                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
-                    loaded.add(sub.id.lower())
-                elif isinstance(sub, ast.Attribute) and isinstance(sub.ctx, ast.Load):
-                    loaded.add(sub.attr.lower())
+            key_used: Optional[set] = None
+            loaded: Optional[set] = None
+
+            def _ensure_c798_usage() -> tuple[set, set]:
+                nonlocal key_used, loaded
+                if key_used is None or loaded is None:
+                    # Proof (2) of `_c798_value_is_storage_key`: what the file does with the name. Names are
+                    # lower-cased here because `_target_name()` lower-cases them.
+                    _ku: set = set()
+                    _ld: set = set()
+                    for sub in self._module_nodes(tree):
+                        # One isinstance call for both shapes, so adding the `ast.Dict` case costs no extra
+                        # per-node test: this loop visits every node of every module.
+                        if isinstance(sub, (ast.Subscript, ast.Dict)):
+                            if isinstance(sub, ast.Subscript) and isinstance(sub.slice, (ast.Name, ast.Attribute)):
+                                _ku.add((sub.slice.id if isinstance(sub.slice, ast.Name)
+                                         else sub.slice.attr).lower())
+                            # `{X_LITELLM_API_KEY: value}` puts the constant in the key slot, which is the
+                            # same evidence as indexing with it. Only `keys` are collected, never `values`.
+                            elif isinstance(sub, ast.Dict):
+                                for dict_key in sub.keys:
+                                    if isinstance(dict_key, (ast.Name, ast.Attribute)):
+                                        _ku.add((dict_key.id if isinstance(dict_key, ast.Name)
+                                                 else dict_key.attr).lower())
+                        elif (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute)
+                              and sub.func.attr in ("get", "getenv", "pop", "setdefault") and len(sub.args) == 1
+                              and isinstance(sub.args[0], (ast.Name, ast.Attribute))):
+                            _ku.add((sub.args[0].id if isinstance(sub.args[0], ast.Name)
+                                     else sub.args[0].attr).lower())
+                        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                            _ld.add(sub.id.lower())
+                        elif isinstance(sub, ast.Attribute) and isinstance(sub.ctx, ast.Load):
+                            _ld.add(sub.attr.lower())
+                    key_used = _ku
+                    loaded = _ld
+                return key_used, loaded
+
             for node, scope_id in scoped_nodes:
                 if isinstance(node, (ast.Assign, ast.AnnAssign)):
                     value_node = node.value
@@ -46857,11 +47090,12 @@ class TaintTracker:
                     if isinstance(value_node, ast.Constant) and isinstance(value_node.value, str):
                         cred_literal = value_node.value
                         cred_name = _target_name(sensitive[0])
+                        _ku_set, _ld_set = _ensure_c798_usage()
                         if (_credential_is_concrete(cred_literal, cred_name)
                                 and not self._c798_is_regex_or_scanner_definition(
                                     cred_literal, cred_name, self.file_paths.get(mod_name, ""))
                                 and not self._c798_value_is_storage_key(
-                                    cred_literal, cred_name, key_used, loaded)
+                                    cred_literal, cred_name, _ku_set, _ld_set)
                                 and not self._c798_value_is_identifier_nameplate(cred_literal, cred_name)
                                 and not self._c798_value_is_non_credential_constant(
                                     cred_literal, cred_name, self.file_paths.get(mod_name, ""))
@@ -46873,6 +47107,12 @@ class TaintTracker:
                             )
                         else:
                             _remove_existing(node, "CWE-798", mod_name)
+
+            if self.low_ram_wave_size is None and not tree.__dict__.get("_has_dead_nodes"):
+                if self.file_paths.get(mod_name, "unknown.py") not in _p9_c1333_files:
+                    _p9_gf = self._module_gate_facts(tree, mod_name)
+                    if not ((_p9_gf.call_leaves_lower | _p9_gf.import_tokens_lower) & _P9_REGEX_TOKENS):
+                        continue
 
             for node, scope_id in scoped_nodes:
                 if not isinstance(node, ast.Call) or not isinstance(node.func, ast.AST):
@@ -47840,6 +48080,21 @@ class TaintTracker:
             _sc_mod = self._c89_module_of(scope_module(scope_id))
             if _sc_mod in self.modules and _sc_mod not in _trm:
                 return False
+        memo = getattr(self, "_cascade_node_memo", None)
+        if memo is not None and depth == 0 and visited is None and isinstance(expr, ast.AST):
+            key = ("ext_taint", id(expr), scope_id, lineno, allow_env)
+            cached = memo.get(key)
+            if cached is not None and cached[0] is expr:
+                return cached[1]
+            res = self._expr_has_proven_external_taint_uncached(expr, scope_id, lineno, sink, allow_env, depth, None)
+            memo[key] = (expr, res)
+            return res
+        return self._expr_has_proven_external_taint_uncached(expr, scope_id, lineno, sink, allow_env, depth, visited)
+
+    def _expr_has_proven_external_taint_uncached(self, expr: Optional[ast.AST], scope_id: str,
+                                                 lineno: int, sink: Optional[SecurityNode] = None,
+                                                 allow_env: bool = True, depth: int = 0,
+                                                 visited: Optional[set] = None) -> bool:
         if visited is None:
             visited = set()
         if self._expr_has_direct_http_request_taint(expr, scope_id, lineno) or self._c78_expr_has_request_taint(expr):
@@ -49490,6 +49745,7 @@ class TaintTracker:
         _dropped_sink_ids: set[str] = set()
         _removed_sink_obj_ids: set[int] = set()
         self._taint_reachable_modules = _taint_reachable_modules
+        self._cascade_node_memo = {}
         try:
             for record in _cascade_records:
                 sink = record.security_node
@@ -50103,9 +50359,11 @@ class TaintTracker:
                         self.edges.append(DataFlowEdge(source_id=taint.source_id or "UNKNOWN", target_id=sink.id, kind="POTENTIAL_DATA_FLOW", confidence=0.50, transform=full_path_str, proof_graph=pg))
         finally:
             self._taint_reachable_modules = None
+            self._cascade_node_memo = None
             for _m_tree in self.modules.values():
                 _m_tree.__dict__.pop("_tcs_c22_mod_untrusted_src", None)
                 _m_tree.__dict__.pop("_tcs_module_unparse", None)
+            gc.collect()
 
         if _removed_sink_obj_ids:
             self.sinks = [s for s in self.sinks if id(s) not in _removed_sink_obj_ids]

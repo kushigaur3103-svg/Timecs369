@@ -1143,26 +1143,29 @@ def _merge_exact_site(group):
 
 def consolidate_findings(findings):
     """Collapse same-site CWE families and exact same-site duplicates across all engines."""
+    if not findings:
+        return []
     buckets = {}
+    ordered_keys = []
     for finding in findings:
         norm_file = _norm_dedup_path(finding.get("file", ""))
-        family = FAMILY_OF_CWE.get(finding["cwe"])
-        key = (("FAMILY", family, norm_file, finding["line"]) if family else ("EXACT", finding["cwe"], norm_file, finding["line"]))
-        buckets.setdefault(key, []).append(finding)
+        cwe = finding["cwe"]
+        family = FAMILY_OF_CWE.get(cwe)
+        key = (("FAMILY", family, norm_file, finding["line"]) if family else ("EXACT", cwe, norm_file, finding["line"]))
+        bucket = buckets.get(key)
+        if bucket is None:
+            buckets[key] = [finding]
+            ordered_keys.append((key, family, norm_file))
+        else:
+            bucket.append(finding)
 
-    emitted = set()
     consolidated = []
-    for finding in findings:
-        norm_file = _norm_dedup_path(finding.get("file", ""))
-        family = FAMILY_OF_CWE.get(finding["cwe"])
-        key = (("FAMILY", family, norm_file, finding["line"]) if family else ("EXACT", finding["cwe"], norm_file, finding["line"]))
-        if key in emitted:
-            continue
-        emitted.add(key)
+    for key, family, norm_file in ordered_keys:
+        group = buckets[key]
         if family:
-            item = _consolidate_family(family, buckets[key])
+            item = _consolidate_family(family, group)
             item["file"] = norm_file
-            for member in buckets[key]:
+            for member in group:
                 if not item.get("proof_graph") and member.get("proof_graph"):
                     item["proof_graph"] = member["proof_graph"]
                 if not item.get("flow_trace") and member.get("flow_trace"):
@@ -1178,8 +1181,12 @@ def consolidate_findings(findings):
                     if not cur_exp or _EXPOSURE_RANK.get(member["exposure"], -1) > _EXPOSURE_RANK.get(cur_exp, -1):
                         item["exposure"] = member["exposure"]
             consolidated.append(item)
+        elif len(group) == 1:
+            single = dict(group[0])
+            single["file"] = norm_file
+            consolidated.append(single)
         else:
-            consolidated.append(_merge_exact_site(buckets[key]))
+            consolidated.append(_merge_exact_site(group))
     return sorted(consolidated, key=lambda item: (item["file"], item["line"], item["cwe"]))
 
 
@@ -1196,7 +1203,7 @@ _KNOWN_DATAFLOW_SOURCE_RE = re.compile(
 )
 
 
-def _nearest_source_for_finding(sources_by_id, edge, sink_location):
+def _nearest_source_for_finding(sources_by_id, edge, sink_location, sources_by_file=None):
     """Resolve concrete source node for an edge without a proof_graph when it represents dataflow."""
     source_node = sources_by_id.get(edge.source_id)
     if (
@@ -1211,8 +1218,9 @@ def _nearest_source_for_finding(sources_by_id, edge, sink_location):
     source_id = str(getattr(edge, "source_id", "") or "")
     if not (source_id.startswith("SRC-") or _KNOWN_DATAFLOW_SOURCE_RE.search(f"{source_id} {transform}")):
         return None
+    pool = sources_by_file.get(sink_location.file, ()) if sources_by_file is not None else sources_by_id.values()
     candidates = [
-        src for src in sources_by_id.values()
+        src for src in pool
         if getattr(src, "location", None) is not None
         and src.location.file == sink_location.file
         and getattr(src, "symbol", "") not in _GENERIC_SOURCE_SYMBOLS
@@ -1224,6 +1232,11 @@ def _nearest_source_for_finding(sources_by_id, edge, sink_location):
 def _findings_for(tracker, edges):
     sinks = {sink.id: sink for sink in tracker.sinks}
     sources = {src.id: src for src in tracker.sources}
+    sources_by_file = {}
+    for src in tracker.sources:
+        loc = getattr(src, "location", None)
+        if loc is not None and getattr(src, "symbol", "") not in _GENERIC_SOURCE_SYMBOLS:
+            sources_by_file.setdefault(loc.file, []).append(src)
     by_identity = {}
     for edge in edges:
         sink = sinks.get(edge.target_id)
@@ -1263,7 +1276,7 @@ def _findings_for(tracker, edges):
         if edge.proof_graph is not None and getattr(edge.proof_graph, "nodes", None):
             finding["proof_graph"] = edge.proof_graph.to_dict()
         else:
-            source_node = _nearest_source_for_finding(sources, edge, location)
+            source_node = _nearest_source_for_finding(sources, edge, location, sources_by_file=sources_by_file)
             if source_node is not None:
                 finding["source_file"] = source_node.location.file.replace("\\", "/")
                 finding["source_line"] = source_node.location.line_start
@@ -2218,10 +2231,19 @@ def _suppress_cross_file_sanitized(findings, engine):
     A failure here is fatal, not ignored: returning the findings unchanged would silently
     re-introduce every sanitizer false positive and still report a successful scan.
     """
+    if not findings:
+        return findings
+    candidate_files = {
+        _normalize_compare_path(finding["file"])
+        for finding in findings
+        if finding.get("category") != "cross_file" and finding.get("file")
+    }
+    if not candidate_files:
+        return findings
     try:
         sanitized_sites = {
             (_normalize_compare_path(file_path), lineno)
-            for file_path, lineno in engine.sanitized_sink_locations()
+            for file_path, lineno in engine.sanitized_sink_locations(candidate_files=candidate_files)
         }
     except Exception as exc:
         print(f"[FATAL] CrossFileTaintEngine sanitizer analysis crashed: {exc}", file=sys.stderr)
@@ -2648,8 +2670,6 @@ def _scan(args):
                 if not templates and not iac and not manifests and not secrets:
                     raise
         _clock.mark("CollectPy")
-        inline_suppressions = _extract_inline_suppressions(
-            files, templates, iac, manifests, secrets)
         has_python_scan = bool(files)
         autofix_source_paths = list(files) if getattr(args, "with_autofix", False) else []
         if ux:
@@ -2883,6 +2903,21 @@ def _scan(args):
             finding.setdefault("confidence", "MEDIUM")
         _clock.mark("Merge+Consolidate")
         _PARTIAL["findings"] = findings
+        # Restrict inline-suppression tokenization strictly to files with candidate findings
+        # before `_release_python_scan_state` clears in-memory sources.
+        inline_suppressions = {}
+        _suppression_checked_files = set()
+        if findings:
+            _cand_supp_files = {str(f.get("file", "")) for f in findings if f.get("file")}
+            _cand_supp_norm = {_norm_dedup_path(p) for p in _cand_supp_files}
+            _supp_subset = {}
+            for _smap in (files, templates, iac, manifests, secrets):
+                for _sp, _scontent in _smap.items():
+                    if _sp in _cand_supp_files or _norm_dedup_path(_sp) in _cand_supp_norm:
+                        _supp_subset[_sp] = _scontent
+                        _suppression_checked_files.add(_norm_dedup_path(_sp))
+            if _supp_subset:
+                inline_suppressions = _extract_inline_suppressions(_supp_subset)
         cross_ast_trees = None
         if (has_python_scan and scope in ("all", "python")
                 and getattr(tracker, "low_ram_wave_size", None) is None):
@@ -2890,6 +2925,7 @@ def _scan(args):
         if has_python_scan:
             _release_python_scan_state(tracker, files)
             tracker = None
+        cross_findings = []
         if scope in ("all", "python"):
             cross_findings, cross_engine = _run_cross_scan(
                 args.path, ast_trees=cross_ast_trees)
@@ -2913,14 +2949,30 @@ def _scan(args):
 
         # Opt-in tree-sitter JS/TS pass. Off by default: the grammar is a native
         # extension whose access violation takes the whole process down.
+        _js_ran = False
         if getattr(args, "include_js", False) and _JS_TS_SCANNER_AVAILABLE and js_ts_available():
             findings = _merge_findings(findings, _js_ts_findings(args.path))
-        findings = consolidate_findings(findings)
+            _js_ran = True
+        if cross_findings or _js_ran:
+            findings = consolidate_findings(findings)
 
         # Root `.tcs.yaml`: path exclusions and per-rule path overrides from the working
         # directory. Applied after every producer so cross-file and JS rows obey it too.
         findings = _apply_config_filters(findings, config, path_excludes=tree_scan,
                                          scan_root=_config_root, aux_scopes=aux_scopes)
+        if findings:
+            _extra_supp = {}
+            for _ef in findings:
+                _efp = str(_ef.get("file", ""))
+                _efp_norm = _norm_dedup_path(_efp)
+                if _efp and _efp_norm not in _suppression_checked_files:
+                    _suppression_checked_files.add(_efp_norm)
+                    try:
+                        _extra_supp[_efp] = Path(_efp).read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        pass
+            if _extra_supp:
+                inline_suppressions.update(_extract_inline_suppressions(_extra_supp))
         findings = _apply_inline_suppressions(findings, inline_suppressions)
 
         # --diff narrows *reporting* to added/modified lines. The analysis above already
@@ -3014,7 +3066,7 @@ def _scan(args):
     if ux:
         banner.print_phase(4, 4, "reporting", stream=sys.stderr)
     if args.format == "json":
-        print(json.dumps({
+        sys.stdout.write(json.dumps({
             "scope": scope,
             "line_filter": [list(r) for r in line_ranges] if line_ranges else None,
             "diff_ref": diff_ref,
@@ -3034,7 +3086,7 @@ def _scan(args):
             "findings_by_scope": _scope_breakdown(findings, aux_scopes),
             "findings": findings,
             "sca_fix_plan": _sca_fix_plan(findings),
-        }, indent=2))
+        }, indent=2) + "\n")
         # A scope note belongs on stderr for a machine run: the payload and its keys stay exactly
         # as they are, so nothing that parses this output changes behaviour.
         scope_note = non_production_scope_note()

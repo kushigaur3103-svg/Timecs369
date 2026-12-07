@@ -14,7 +14,7 @@ import os
 import pathlib
 import sys
 import time
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
@@ -234,9 +234,13 @@ def _parse_single_file(args: Tuple[str, Optional[str]]) -> Dict[str, Any]:
             tree = ast.parse(source, filename=filepath)
         
         # Link parent pointers (required for TaintTracker)
-        for parent in ast.walk(tree):
+        stack = [tree]
+        while stack:
+            parent = stack.pop()
             for child in ast.iter_child_nodes(parent):
                 child.parent = parent
+                if type(child) not in (ast.Constant, ast.Name):
+                    stack.append(child)
         
         return {
             "filepath": filepath,
@@ -312,11 +316,21 @@ def parse_files_parallel(
             modules[result["mod_name"]] = result["tree"]
             file_paths[result["mod_name"]] = result["filepath"]
 
-    # `ast.parse` is a single C-level operation holding the GIL for its useful work, so a thread
-    # fan-out cannot overlap it and only adds scheduling and temporary containers. Parse directly in
-    # discovery order: module insertion order, and every sink id derived from it, stays deterministic.
-    for filepath, source in file_items:
-        _merge(_parse_single_file((filepath, source)))
+    # Use a bounded ThreadPoolExecutor for >= 100 files (when workers_initial > 1) because
+    # C-level ast.parse / UTF-8 decode and I/O scale cleanly without multiprocessing AST pickling,
+    # and executor.map preserves discovery insertion order deterministically.
+    if total_files >= 100 and workers_initial > 1:
+        t_workers = min(4, os.cpu_count() or 1)
+        if t_workers > 1:
+            with ThreadPoolExecutor(max_workers=t_workers) as pool:
+                for res in pool.map(_parse_single_file, file_items, chunksize=max(1, total_files // (t_workers * 4))):
+                    _merge(res)
+        else:
+            for filepath, source in file_items:
+                _merge(_parse_single_file((filepath, source)))
+    else:
+        for filepath, source in file_items:
+            _merge(_parse_single_file((filepath, source)))
 
     elapsed = time.time() - start_time
 

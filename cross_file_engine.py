@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 import io
+import os
 import sys
 import time
 import tokenize
@@ -1149,7 +1150,7 @@ class CrossFileTaintEngine:
                         return True
         return False
 
-    def sanitized_sink_locations(self) -> Set[tuple[str, int]]:
+    def sanitized_sink_locations(self, candidate_files: Optional[Set[str]] = None) -> Set[tuple[str, int]]:
         """Call sites whose locally-assigned arguments were all neutralized by a
         cross-file sanitizer contract.
 
@@ -1161,6 +1162,10 @@ class CrossFileTaintEngine:
             if self._sanitizer_sites_cache is not None:
                 return set(self._sanitizer_sites_cache)
             suppressed: Set[tuple[str, int]] = set()
+            if candidate_files is not None and not candidate_files:
+                print(f"TimeCodeSecurity [PROFILE] CrossSanitizers: scan={time.perf_counter() - _t_s0:.2f}s "
+                      f"(no candidate findings; 0 trees walked) sites=0", file=sys.stderr)
+                return suppressed
             if not any(summary.is_sanitizer for summary in self.contracts.values()):
                 print(f"TimeCodeSecurity [PROFILE] CrossSanitizers: scan={time.perf_counter() - _t_s0:.2f}s "
                       f"(no sanitizer contracts; 0 trees walked) sites=0", file=sys.stderr)
@@ -1179,10 +1184,12 @@ class CrossFileTaintEngine:
                 mod_idx = self.indexer.modules.get(mod_name)
                 if mod_idx is None:
                     continue
+                file_key = str(Path(mod_idx.file_path).resolve())
+                if candidate_files is not None and os.path.normcase(file_key) not in candidate_files:
+                    continue
                 tree = self._tree_for(mod_name)
                 if tree is None:
                     continue
-                file_key = str(Path(mod_idx.file_path).resolve())
                 qualnames = {id(node): name for node, name in _contracted_functions(tree)}
                 for node in _function_defs(tree):
                     suppressed.update(
@@ -1192,7 +1199,8 @@ class CrossFileTaintEngine:
                     )
                 self._sanitizer_modules += 1
                 del tree
-            self._sanitizer_sites_cache = frozenset(suppressed)
+            if candidate_files is None:
+                self._sanitizer_sites_cache = frozenset(suppressed)
             print(f"TimeCodeSecurity [PROFILE] CrossSanitizers: "
                   f"scan={time.perf_counter() - _t_s0:.2f}s "
                   f"(trees_walked={self._sanitizer_modules}/{len(self.indexer.modules)}) "
