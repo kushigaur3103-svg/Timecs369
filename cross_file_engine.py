@@ -606,11 +606,14 @@ class CrossFileTaintEngine:
 
     def __init__(self, root_dir: str | Path,
                  reuse_trees: Optional[dict] = None,
-                 prune_non_production: bool = True):
+                 prune_non_production: bool = True,
+                 ast_trees: Optional[dict] = None):
         self.root_dir = Path(root_dir).resolve()
         # Scanner-parsed (source, tree) snapshots keyed by resolved absolute path string;
         # the indexer re-verifies each against disk before reuse (see GlobalSymbolIndex.build).
         self.reuse_trees = reuse_trees
+        # Pre-filtered {abs_path: tree} passed directly from cli.py after parsing.
+        self.ast_trees = ast_trees
         # Scope parity with the single-file walker, whose default prunes `tests/`, `testutils/`,
         # `fixtures/`, `examples/`, `samples/` and `debug/`. A chain whose caller lives in that
         # surface is test tooling driving the product, not product surface, and it is not a finding.
@@ -660,7 +663,8 @@ class CrossFileTaintEngine:
         # symbol resolution already sees the whole project), then parses one file at a time,
         # hands the tree to the callback below, and releases it before reading the next.
         self.summarizer = FunctionSummarizer(self.indexer)
-        self.indexer.build(reuse_trees=self.reuse_trees, on_indexed=self._on_module_indexed)
+        self.indexer.build(reuse_trees=self.reuse_trees, on_indexed=self._on_module_indexed,
+                           ast_trees=self.ast_trees)
         self.contracts = self.summarizer.summaries
         _t1 = time.perf_counter()
         self._propagate_transitive_sink_contracts()
@@ -711,6 +715,10 @@ class CrossFileTaintEngine:
         if path is None:
             return None
         path_str = str(path)
+        if self.ast_trees:
+            direct = self.ast_trees.get(path_str)
+            if direct is not None:
+                return direct[1] if isinstance(direct, tuple) else direct
         try:
             source = Path(path_str).read_text(encoding="utf-8", errors="replace")
         except Exception:

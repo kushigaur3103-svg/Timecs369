@@ -141,7 +141,10 @@ class GlobalSymbolIndex:
 
     def _file_to_modname(self, file_path: Path) -> str:
         """Derive standard dotted module name from relative project path."""
-        rel = file_path.resolve().relative_to(self.root_dir)
+        try:
+            rel = file_path.relative_to(self.root_dir)
+        except ValueError:
+            rel = file_path.resolve().relative_to(self.root_dir)
         parts = list(rel.with_suffix("").parts)
         if parts and parts[-1] == "__init__":
             parts.pop()
@@ -153,7 +156,8 @@ class GlobalSymbolIndex:
 
     def build(self, max_workers: Optional[int] = None,
               reuse_trees: Optional[dict[str, tuple[str, ast.AST]]] = None,
-              on_indexed=None) -> GlobalSymbolIndex:
+              on_indexed=None,
+              ast_trees: Optional[dict[str, object]] = None) -> GlobalSymbolIndex:
         """Pass 1: Discover and index all Python definitions and imports.
 
         `reuse_trees` optionally maps a resolved absolute path string to the scanner's own
@@ -175,22 +179,46 @@ class GlobalSymbolIndex:
             _MATCH_STATS[_k] = 0
         self._suffix_index = {}
         py_files: list[Path] = []
-        for root, dirs, files in os.walk(self.root_dir, followlinks=False):
-            # Symlinked dirs are pruned before descending: a link into an ancestor
-            # would otherwise make this crawl loop and never reach the analysis.
-            dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
-            for f in files:
-                if f.endswith(".py"):
-                    full_p = Path(root) / f
-                    # Skip common virtual environments and cache directories
-                    parts = full_p.parts
-                    if any(x in parts for x in (".venv", "venv", "env", "__pycache__", ".git")):
+        _direct_trees: dict[Path, ast.AST] = {}
+        _using_ast_trees = False
+        if ast_trees and self.root_dir.is_dir():
+            for raw_path in sorted(ast_trees, key=str):
+                val = ast_trees[raw_path]
+                tree = val[1] if isinstance(val, tuple) else val
+                if tree is None:
+                    continue
+                full_p = Path(raw_path)
+                try:
+                    rel = full_p.relative_to(self.root_dir)
+                except ValueError:
+                    try:
+                        full_p = full_p.resolve()
+                        rel = full_p.relative_to(self.root_dir)
+                    except ValueError:
                         continue
-                    if (self.prune_non_production
-                            and is_non_production_path(full_p, self.root_dir)
-                            and not (reuse_trees and str(full_p) in reuse_trees)):
-                        continue
-                    py_files.append(full_p)
+                if not rel.parts:
+                    continue
+                py_files.append(full_p)
+                _direct_trees[full_p] = tree
+            _using_ast_trees = bool(py_files)
+
+        if not _using_ast_trees:
+            for root, dirs, files in os.walk(self.root_dir, followlinks=False):
+                # Symlinked dirs are pruned before descending: a link into an ancestor
+                # would otherwise make this crawl loop and never reach the analysis.
+                dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
+                for f in files:
+                    if f.endswith(".py"):
+                        full_p = Path(root) / f
+                        # Skip common virtual environments and cache directories
+                        parts = full_p.parts
+                        if any(x in parts for x in (".venv", "venv", "env", "__pycache__", ".git")):
+                            continue
+                        if (self.prune_non_production
+                                and is_non_production_path(full_p, self.root_dir)
+                                and not (reuse_trees and str(full_p) in reuse_trees)):
+                            continue
+                        py_files.append(full_p)
 
         # 1. Register module namespace
         for p in py_files:
@@ -210,7 +238,12 @@ class GlobalSymbolIndex:
             for p in py_files:
                 mod_name = self.file_to_module[p]
                 entry = None
-                if reuse_trees:
+                if _using_ast_trees:
+                    direct_tree = _direct_trees.pop(p, None)
+                    if direct_tree is not None:
+                        entry = {"tree": direct_tree, "source": ""}
+                        reused += 1
+                if entry is None and reuse_trees:
                     cached = reuse_trees.pop(str(p), None)
                     if cached is not None and cached[1] is not None:
                         try:
@@ -252,27 +285,32 @@ class GlobalSymbolIndex:
         # preserved because `modules` and `_ast_cache` are built by inserting these results and the
         # cross-file engine walks that insertion order.
         _t_walk1 = time.perf_counter()
-        paths = [str(p) for p in py_files]
-        reusable: dict[int, ast.AST] = {}
-        if reuse_trees:
-            for i, path_str in enumerate(paths):
-                cached = reuse_trees.get(path_str)
-                if cached is None:
-                    continue
-                source, tree = cached
-                if tree is None:
-                    continue
-                try:
-                    if Path(path_str).read_text(encoding="utf-8", errors="replace") != source:
+        if _using_ast_trees:
+            entries = [{"tree": _direct_trees.get(p), "source": ""} for p in py_files]
+            reusable = {i: e["tree"] for i, e in enumerate(entries) if e["tree"] is not None}
+            _direct_trees.clear()
+        else:
+            paths = [str(p) for p in py_files]
+            reusable: dict[int, ast.AST] = {}
+            if reuse_trees:
+                for i, path_str in enumerate(paths):
+                    cached = reuse_trees.get(path_str)
+                    if cached is None:
                         continue
-                except Exception:
-                    continue
-                reusable[i] = tree
-        parsed = self._read_and_parse([p for i, p in enumerate(paths)
-                                       if i not in reusable], max_workers)
-        _it = iter(parsed)
-        entries = [({"tree": reusable[i], "source": ""} if i in reusable else next(_it))
-                   for i in range(len(paths))]
+                    source, tree = cached
+                    if tree is None:
+                        continue
+                    try:
+                        if Path(path_str).read_text(encoding="utf-8", errors="replace") != source:
+                            continue
+                    except Exception:
+                        continue
+                    reusable[i] = tree
+            parsed = self._read_and_parse([p for i, p in enumerate(paths)
+                                           if i not in reusable], max_workers)
+            _it = iter(parsed)
+            entries = [({"tree": reusable[i], "source": ""} if i in reusable else next(_it))
+                       for i in range(len(paths))]
         _t_read1 = time.perf_counter()
         # Phase-1 counters: this is the duplicated read+parse pass over the whole tree
         # (`source` only exists in-process on the serial path; the fan-out returns trees, so

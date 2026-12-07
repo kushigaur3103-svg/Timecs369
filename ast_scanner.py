@@ -4283,6 +4283,182 @@ _GATE_CLUSTER3 = frozenset({
 _GATE_CWE93 = frozenset({ast.Assign, ast.Call})
 _GATE_BATCH3B = frozenset({ast.Call, ast.Assign, ast.AnnAssign, ast.Return})
 _GATE_CWE319_VARS = frozenset({ast.FunctionDef, ast.AsyncFunctionDef})
+_GATE_CLUSTER3_NO_ATTR = frozenset({
+    ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign, ast.AugAssign,
+    ast.FunctionDef, ast.AsyncFunctionDef, ast.Dict, ast.Call,
+})
+_GATE_BATCH3A_DISPATCH = frozenset({
+    ast.Call, ast.BinOp, ast.Assign, ast.AnnAssign, ast.FunctionDef, ast.Compare, ast.If,
+})
+
+
+class _ModuleGateFacts:
+    """Compact per-module O(1) index of call, import, and structural trigger facts."""
+    __slots__ = (
+        "call_leaves_lower",
+        "call_attrs",
+        "call_names",
+        "call_roots_lower",
+        "call_kws_lower",
+        "import_tokens_lower",
+        "call_import_tokens",
+        "has_cwe319_vars_candidate",
+        "has_except_handler",
+        "has_str_assign_ge8",
+        "has_mod_binop",
+        "has_batch3a_config_assign",
+        "has_batch3a_compare",
+        "has_batch3a_deco_func",
+        "has_debug_if",
+        "has_cwe384_session_assign",
+        "has_return",
+        "has_cwe200_diag_signal",
+        "has_return_tuple",
+        "has_augassign",
+        "has_request_ident",
+        "has_cluster2_cors_assign",
+        "has_cluster2_ssl_override",
+        "has_cluster2_route_deco",
+        "has_dict_verify_sig",
+        "has_cluster3_attr_or_name",
+        "has_cluster3_wtf_csrf_assign",
+        "has_cluster3_func",
+    )
+
+    def __init__(
+        self,
+        call_leaves_lower,
+        call_attrs,
+        call_names,
+        call_roots_lower,
+        call_kws_lower,
+        import_tokens_lower,
+        call_import_tokens,
+        has_cwe319_vars_candidate,
+        has_except_handler,
+        has_str_assign_ge8,
+        has_mod_binop,
+        has_batch3a_config_assign,
+        has_batch3a_compare,
+        has_batch3a_deco_func,
+        has_debug_if,
+        has_cwe384_session_assign,
+        has_return,
+        has_cwe200_diag_signal,
+        has_return_tuple,
+        has_augassign,
+        has_request_ident,
+        has_cluster2_cors_assign,
+        has_cluster2_ssl_override,
+        has_cluster2_route_deco,
+        has_dict_verify_sig,
+        has_cluster3_attr_or_name,
+        has_cluster3_wtf_csrf_assign,
+        has_cluster3_func,
+    ):
+        self.call_leaves_lower = call_leaves_lower
+        self.call_attrs = call_attrs
+        self.call_names = call_names
+        self.call_roots_lower = call_roots_lower
+        self.call_kws_lower = call_kws_lower
+        self.import_tokens_lower = import_tokens_lower
+        self.call_import_tokens = call_import_tokens
+        self.has_cwe319_vars_candidate = has_cwe319_vars_candidate
+        self.has_except_handler = has_except_handler
+        self.has_str_assign_ge8 = has_str_assign_ge8
+        self.has_mod_binop = has_mod_binop
+        self.has_batch3a_config_assign = has_batch3a_config_assign
+        self.has_batch3a_compare = has_batch3a_compare
+        self.has_batch3a_deco_func = has_batch3a_deco_func
+        self.has_debug_if = has_debug_if
+        self.has_cwe384_session_assign = has_cwe384_session_assign
+        self.has_return = has_return
+        self.has_cwe200_diag_signal = has_cwe200_diag_signal
+        self.has_return_tuple = has_return_tuple
+        self.has_augassign = has_augassign
+        self.has_request_ident = has_request_ident
+        self.has_cluster2_cors_assign = has_cluster2_cors_assign
+        self.has_cluster2_ssl_override = has_cluster2_ssl_override
+        self.has_cluster2_route_deco = has_cluster2_route_deco
+        self.has_dict_verify_sig = has_dict_verify_sig
+        self.has_cluster3_attr_or_name = has_cluster3_attr_or_name
+        self.has_cluster3_wtf_csrf_assign = has_cluster3_wtf_csrf_assign
+        self.has_cluster3_func = has_cluster3_func
+
+
+_BATCH2_CALL_TOKENS = frozenset({
+    "mktemp", "chmod", "set_cookie", "generate", "generate_private_key",
+})
+_BATCH3A_CALL_TOKENS = frozenset({
+    "set_cookie", "md5", "sha1", "sha256", "sha512", "save", "exempt", "csrf_exempt",
+    "get_object_or_404", "get", "filter_by", "requests", "httpx", "urllib", "urlopen",
+    "run", "write", "dump", "execute", "format",
+})
+_BATCH3A_EXACT_CALL_ATTRS = frozenset({
+    "set_cookie", "md5", "sha1", "sha256", "sha512", "save", "exempt",
+    "get", "filter_by", "urlopen", "run", "write", "dump", "execute", "format",
+})
+_BATCH3B_CALL_TOKENS = frozenset({
+    "ldap", "ldap3", "search", "search_s", "search_st",
+    "fromstring", "parsestring", "parse", "read", "recv",
+    "run", "run_simple", "bind", "start_server", "setuid", "seteuid",
+    "xpath", "requests", "httpx", "urllib", "telnet", "ftp",
+})
+_CWE319_VARS_SINK_VERBS = frozenset({
+    "get", "post", "put", "delete", "head", "options", "patch",
+    "request", "Request", "urlopen", "urlretrieve", "open", "retrieve",
+})
+_CWE319_VARS_DIRECT_CALLEES = frozenset({
+    "urlopen", "urlretrieve", "Request",
+    "URLopener", "FancyURLopener", "OpenerDirector", "build_opener", "Session",
+})
+_CWE319_VARS_MODULE_ROOTS = frozenset({"requests", "httpx"})
+_CWE89_QB_ALL_ATTRS = frozenset({
+    "execute", "executemany", "executescript",
+    "run", "fetch", "fetchall", "fetchrow", "fetchval", "cursor",
+    "distinct", "having", "group_by", "order_by", "filter", "where", "join",
+    "raw", "extra",
+})
+_CLUSTER2_DIRECT_CALL_TOKENS = frozenset({
+    "httpsconnection", "poolmanager", "httpconnectionpool", "urlopen",
+    "redirect", "httpresponseredirect", "setattr", "add_middleware",
+    "cors", "cross_origin", "parse", "parsestring", "fromstring",
+    "iterparse", "make_parser", "create_parser", "xmlparser", "expat",
+})
+_CLUSTER2_HTTP_CLIENT_TOKENS = frozenset({
+    "requests", "httpx", "urllib3", "session", "aiohttp", "urllib", "clientsession",
+})
+_CLUSTER2_NAN_CALL_NAMES = frozenset({"float", "bool", "complex"})
+_CLUSTER3_ATTR_OR_NAME_TOKENS = frozenset({
+    "PROTOCOL_SSLv2", "PROTOCOL_SSLv3", "PROTOCOL_SSLv23",
+    "PROTOCOL_TLSv1", "PROTOCOL_TLSv1_1",
+    "SSLv2_METHOD", "SSLv3_METHOD", "TLSv1_METHOD", "TLSv1_1_METHOD",
+    "Blowfish", "ARC4", "IDEA",
+})
+_CLUSTER3_DIRECT_CALL_TOKENS = frozenset({
+    "mode_ecb", "ecb", "new", "cipher", "md5", "md4", "md2", "sha1",
+    "setpassword", "set_password", "uuid1", "urlopen", "retrieve",
+    "system", "popen", "popen2", "popen3", "getoutput", "getstatus",
+    "check_call", "check_output", "url_for", "client", "resource", "session",
+    "generate_private_key", "unsafe_load", "load_all", "yaml", "loads",
+})
+_CLUSTER3_LOGGER_ROOTS_LOWER = frozenset({"logger", "logging", "log"})
+_CLUSTER3_LOGGER_METHODS_LOWER = frozenset({
+    "info", "debug", "warn", "warning", "error", "exception", "critical",
+})
+_CLUSTER3_OPENER_OR_SHELVE_TOKENS = frozenset({
+    "urlopener", "fancyurlopener", "build_opener", "shelve",
+})
+_CLUSTER3_SUBPROCESS_CALL_LEAVES = frozenset({"run", "call"})
+_CLUSTER3_TOKEN_LIBRARY_ROOTS_LOWER = frozenset({"jwt", "jose", "authlib", "itsdangerous", "oauth2"})
+_CLUSTER3_TOKEN_PAYLOAD_LEAVES_LOWER = frozenset({"encode", "encrypt", "sign"})
+_CLUSTER3_CONFIG_UPDATE_KWS = frozenset({"debug", "secret_key", "env"})
+_CLUSTER3_ALL_CALL_LEAVES_LOWER = (
+    _CLUSTER3_DIRECT_CALL_TOKENS
+    | _CLUSTER3_LOGGER_METHODS_LOWER
+    | _CLUSTER3_SUBPROCESS_CALL_LEAVES
+    | frozenset({"open", "load", "update"})
+)
 
 CLUSTER3_STRUCTURAL_SOURCE_IDS = {
     "WEAK_HASH_NEW": "WEAK_HASH_NEW",
@@ -7272,7 +7448,7 @@ def _phase2_ordered_modules(tracker) -> list:
                   key=lambda mod: (tracker.file_paths.get(mod, ""), mod))
 
 
-_PHASE2_PARALLEL_MIN_MODULES = 6000
+_PHASE2_PARALLEL_MIN_MODULES = 3000
 
 
 def _phase2_worker_count(module_count: int) -> int:
@@ -27377,12 +27553,18 @@ class TaintTracker:
         Appends sinks + sink_records; analyze() emits synthetic edges for them.
         """
         for mod_name, tree in self.modules.items():
+            facts = self._module_gate_facts(tree, mod_name)
+            has_batch2_calls = bool(facts.call_import_tokens & _BATCH2_CALL_TOKENS)
+            if not has_batch2_calls and not facts.has_str_assign_ge8 and not facts.has_except_handler:
+                continue
             file_path = self.file_paths.get(mod_name, "unknown.py")
             scope_id = f"{mod_name}:global"
             seen: set[tuple[str, int, int]] = set()
             for node in self._reachable_nodes(tree):
                 cwe_meta = None
                 if isinstance(node, ast.Call):
+                    if not has_batch2_calls:
+                        continue
                     name = dotted_name(node.func) or ""
                     canon = self.resolve_canonical_name(node.func, scope_id) or ""
                     names = {name, canon} - {"", None}
@@ -27447,6 +27629,8 @@ class TaintTracker:
                                             "cwe": "CWE-1004"}
 
                 elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                    if not facts.has_str_assign_ge8:
+                        continue
                     # CWE-798: hardcoded credential literal assigned to a sensitive target
                     value_node = node.value
                     if isinstance(value_node, ast.Constant) and isinstance(value_node.value, str) and len(value_node.value) >= 8:
@@ -27483,6 +27667,8 @@ class TaintTracker:
                                     break
 
                 elif isinstance(node, ast.ExceptHandler):
+                    if not facts.has_except_handler:
+                        continue
                     # CWE-209: sensitive error exposure from except handler (require web HTTP route/handler outside corpus)
                     handler_name = getattr(node, "name", None)
                     handler_body = list(node.body)
@@ -27847,6 +28033,48 @@ class TaintTracker:
         self._sink_line_tail = records[-1] if records else None
         return index.get((file_path, line_start), [])
 
+    def _prune_sink_records(self, removed: list) -> None:
+        """Remove `removed` records from `self.sink_records` and `self.sinks`, keeping `_sink_line_index` incremental."""
+        if not removed:
+            return
+        removed_ids = {id(record) for record in removed}
+        old_records = self.sink_records
+        line_index_valid = (
+            old_records is self._sink_line_list
+            and self._sink_line_len <= len(old_records)
+            and (not self._sink_line_len or old_records[self._sink_line_len - 1] is self._sink_line_tail)
+        )
+        if line_index_valid:
+            index = self._sink_line_index
+            for i in range(self._sink_line_len, len(old_records)):
+                loc = old_records[i].security_node.location
+                key = (loc.file, loc.line_start)
+                bucket = index.get(key)
+                if bucket is None:
+                    bucket = index[key] = []
+                bucket.append(old_records[i])
+            for record in removed:
+                loc = record.security_node.location
+                key = (loc.file, loc.line_start)
+                bucket = index.get(key)
+                if bucket is not None:
+                    kept_bucket = [r for r in bucket if id(r) not in removed_ids]
+                    if kept_bucket:
+                        index[key] = kept_bucket
+                    else:
+                        index.pop(key, None)
+        new_records = [record for record in old_records if id(record) not in removed_ids]
+        self.sink_records = new_records
+        if line_index_valid:
+            self._sink_line_list = new_records
+            self._sink_line_len = len(new_records)
+            self._sink_line_tail = new_records[-1] if new_records else None
+        remaining_nodes = {id(other.security_node) for other in new_records}
+        for record in removed:
+            sink = record.security_node
+            if id(sink) not in remaining_nodes and sink in self.sinks:
+                self.sinks.remove(sink)
+
     def _sink_records_at(self, node_location, cwe=None) -> list:
         """Every `sink_records` entry whose security node sits at exactly `node_location`.
 
@@ -28182,6 +28410,7 @@ class TaintTracker:
             cache = tree.__dict__
             cache.pop("_cached_reachable_nodes", None)
             cache.pop("_cached_callee_tokens", None)
+            cache.pop("_cached_gate_facts", None)
             cache.pop("_cached_node_buckets", None)
             cache.pop("_cached_node_type_buckets", None)
             cache.pop("_cached_node_type_views", None)
@@ -28189,6 +28418,239 @@ class TaintTracker:
             cache.pop("_cached_preorder_nodes", None)
         self._module_text_token_cache = {}
         gc.collect()
+
+    def _module_gate_facts(self, tree: ast.AST, mod_name: str) -> _ModuleGateFacts:
+        """Single-pass per-module call, import, and structural trigger summary for collector gates."""
+        cached = tree.__dict__.get("_cached_gate_facts")
+        if cached is not None:
+            return cached
+        call_leaves_lower: set[str] = set()
+        call_attrs: set[str] = set()
+        call_names: set[str] = set()
+        call_roots_lower: set[str] = set()
+        call_kws_lower: set[str] = set()
+        import_tokens_lower: set[str] = set()
+        for alias, path in (self.imports.get(mod_name) or {}).items():
+            import_tokens_lower.add(str(alias).lower())
+            if isinstance(path, str):
+                for segment in path.split("."):
+                    if segment:
+                        import_tokens_lower.add(segment.lower())
+
+        has_except_handler = False
+        has_str_assign_ge8 = False
+        has_mod_binop = False
+        has_batch3a_config_assign = False
+        has_batch3a_compare = False
+        has_batch3a_deco_func = False
+        has_debug_if = False
+        has_cwe384_session_assign = False
+        has_return = False
+        has_cwe200_diag_signal = False
+        has_return_tuple = False
+        has_augassign = False
+        has_request_ident = False
+        has_cluster2_cors_assign = False
+        has_cluster2_ssl_override = False
+        has_cluster2_route_deco = False
+        has_dict_verify_sig = False
+        has_cluster3_attr_or_name = False
+        has_cluster3_wtf_csrf_assign = False
+        has_cluster3_func = False
+
+        for node in self._reachable_nodes(tree):
+            ntype = type(node)
+            if ntype is ast.Call:
+                func = node.func
+                if type(func) is ast.Attribute:
+                    attr = func.attr
+                    call_attrs.add(attr)
+                    leaf_l = attr.lower()
+                    call_leaves_lower.add(leaf_l)
+                    if ("format_exc" in leaf_l or "format_exception" in leaf_l
+                            or "exc_info" in leaf_l):
+                        has_cwe200_diag_signal = True
+                    if "start_server" in leaf_l:
+                        call_leaves_lower.add("start_server")
+                    cur = func.value
+                    while type(cur) is ast.Attribute:
+                        cur = cur.value
+                    if type(cur) is ast.Name:
+                        call_roots_lower.add(cur.id.lower())
+                elif type(func) is ast.Name:
+                    fid = func.id
+                    call_names.add(fid)
+                    leaf_l = fid.lower()
+                    call_leaves_lower.add(leaf_l)
+                    call_roots_lower.add(leaf_l)
+                    if ("format_exc" in leaf_l or "format_exception" in leaf_l
+                            or "exc_info" in leaf_l):
+                        has_cwe200_diag_signal = True
+                    if "start_server" in leaf_l:
+                        call_leaves_lower.add("start_server")
+                for kw in node.keywords:
+                    if kw.arg:
+                        call_kws_lower.add(kw.arg.lower())
+            elif ntype is ast.Name:
+                nid = node.id
+                if nid in ("request", "req", "flask_request", "web_request"):
+                    has_request_ident = True
+                if nid in _CLUSTER3_ATTR_OR_NAME_TOKENS:
+                    has_cluster3_attr_or_name = True
+            elif ntype is ast.Attribute:
+                attr = node.attr
+                if attr == "request":
+                    has_request_ident = True
+                elif attr == "environ":
+                    has_cwe200_diag_signal = True
+                if attr in _CLUSTER3_ATTR_OR_NAME_TOKENS:
+                    has_cluster3_attr_or_name = True
+            elif ntype is ast.Assign or ntype is ast.AnnAssign:
+                val = node.value
+                if (not has_str_assign_ge8
+                        and isinstance(val, ast.Constant)
+                        and isinstance(val.value, str)
+                        and len(val.value) >= 8):
+                    has_str_assign_ge8 = True
+                targets = node.targets if ntype is ast.Assign else (node.target,)
+                for target in targets:
+                    ttype = type(target)
+                    if ttype is ast.Name:
+                        tid = target.id
+                        if tid in _BATCH3A_VAL_CONST_NAMES:
+                            has_batch3a_config_assign = True
+                        if tid == "WTF_CSRF_ENABLED":
+                            has_cluster3_wtf_csrf_assign = True
+                    elif ttype is ast.Attribute:
+                        tattr = target.attr
+                        if tattr in ("DEBUG", "SECRET_KEY", "ENV", "debug"):
+                            has_batch3a_config_assign = True
+                        if tattr == "WTF_CSRF_ENABLED":
+                            has_cluster3_wtf_csrf_assign = True
+                        if tattr == "_create_default_https_context":
+                            has_cluster2_ssl_override = True
+                    elif ttype is ast.Subscript:
+                        sl = target.slice
+                        if isinstance(sl, ast.Constant):
+                            sval = str(sl.value)
+                            if sval in _BATCH3A_VAL_CONST_SUBSCRIPTS:
+                                has_batch3a_config_assign = True
+                            if sval == "WTF_CSRF_ENABLED":
+                                has_cluster3_wtf_csrf_assign = True
+                            if isinstance(sl.value, str) and sl.value.lower() == "access-control-allow-origin":
+                                has_cluster2_cors_assign = True
+                            if sval in CWE3B_SESSION_KEYS:
+                                has_cwe384_session_assign = True
+            elif ntype is ast.ExceptHandler:
+                has_except_handler = True
+            elif ntype is ast.FunctionDef or ntype is ast.AsyncFunctionDef:
+                if node.decorator_list:
+                    for dec in node.decorator_list:
+                        d_expr = dec.func if isinstance(dec, ast.Call) else dec
+                        d_leaf = (d_expr.id if isinstance(d_expr, ast.Name)
+                                  else (d_expr.attr if isinstance(d_expr, ast.Attribute) else ""))
+                        if ntype is ast.FunctionDef and d_leaf in ("csrf_exempt", "exempt", "route"):
+                            has_batch3a_deco_func = True
+                        if d_leaf == "csrf_exempt":
+                            has_cluster3_func = True
+                        if isinstance(dec, ast.Call) and d_leaf in CLUSTER2_ROUTE_DECORATOR_SEGMENTS:
+                            has_cluster2_route_deco = True
+                if not has_cluster3_func:
+                    args_obj = node.args
+                    if args_obj.defaults or any(d is not None for d in args_obj.kw_defaults):
+                        positional = list(args_obj.posonlyargs) + list(args_obj.args)
+                        padded = [None] * (len(positional) - len(args_obj.defaults)) + list(args_obj.defaults)
+                        for arg_node, dflt in list(zip(positional, padded)) + list(zip(args_obj.kwonlyargs, args_obj.kw_defaults)):
+                            if dflt is None:
+                                continue
+                            if isinstance(dflt, (ast.List, ast.Dict, ast.Set)):
+                                has_cluster3_func = True
+                                break
+                            if isinstance(dflt, ast.Call) and not dflt.args:
+                                head = getattr(dflt.func, "id", None) or getattr(dflt.func, "attr", None)
+                                if head in CLUSTER3_MUTABLE_DEFAULT_CONTAINER_NAMES:
+                                    has_cluster3_func = True
+                                    break
+                            if (isinstance(dflt, ast.Constant) and isinstance(dflt.value, str)
+                                    and len(dflt.value) >= 3
+                                    and arg_node.arg.lower() in CLUSTER3_PASSWORD_PARAM_NAMES):
+                                has_cluster3_func = True
+                                break
+            elif ntype is ast.Return:
+                if node.value is not None:
+                    has_return = True
+                    if isinstance(node.value, ast.Tuple) and len(node.value.elts) >= 2:
+                        has_return_tuple = True
+            elif ntype is ast.BinOp:
+                if isinstance(node.op, ast.Mod):
+                    has_mod_binop = True
+            elif ntype is ast.AugAssign:
+                has_augassign = True
+            elif ntype is ast.If:
+                if isinstance(node.test, ast.Name) and node.test.id == "DEBUG_MODE":
+                    has_debug_if = True
+            elif ntype is ast.Compare:
+                if not has_batch3a_compare and any(isinstance(op, (ast.Eq, ast.Is)) for op in node.ops):
+                    if ((isinstance(node.left, ast.Constant) and isinstance(node.left.value, str))
+                            or any(isinstance(c, ast.Constant) and isinstance(c.value, str)
+                                   for c in node.comparators)):
+                        has_batch3a_compare = True
+            elif ntype is ast.Dict:
+                if not has_dict_verify_sig and any(
+                        isinstance(k, ast.Constant) and k.value == "verify_signature"
+                        for k in node.keys):
+                    has_dict_verify_sig = True
+
+        has_cwe319_vars_candidate = False
+        for call in self._module_calls(tree):
+            fn = call.func
+            if isinstance(fn, ast.Name):
+                if fn.id in _CWE319_VARS_DIRECT_CALLEES:
+                    has_cwe319_vars_candidate = True
+                    break
+            elif isinstance(fn, ast.Attribute):
+                if fn.attr in _CWE319_VARS_DIRECT_CALLEES:
+                    has_cwe319_vars_candidate = True
+                    break
+                if (isinstance(fn.value, ast.Name)
+                        and fn.value.id in _CWE319_VARS_MODULE_ROOTS
+                        and fn.attr in _CWE319_VARS_SINK_VERBS):
+                    has_cwe319_vars_candidate = True
+                    break
+
+        call_import_tokens = call_leaves_lower | call_roots_lower | import_tokens_lower
+        facts = _ModuleGateFacts(
+            call_leaves_lower=call_leaves_lower,
+            call_attrs=call_attrs,
+            call_names=call_names,
+            call_roots_lower=call_roots_lower,
+            call_kws_lower=call_kws_lower,
+            import_tokens_lower=import_tokens_lower,
+            call_import_tokens=call_import_tokens,
+            has_cwe319_vars_candidate=has_cwe319_vars_candidate,
+            has_except_handler=has_except_handler,
+            has_str_assign_ge8=has_str_assign_ge8,
+            has_mod_binop=has_mod_binop,
+            has_batch3a_config_assign=has_batch3a_config_assign,
+            has_batch3a_compare=has_batch3a_compare,
+            has_batch3a_deco_func=has_batch3a_deco_func,
+            has_debug_if=has_debug_if,
+            has_cwe384_session_assign=has_cwe384_session_assign,
+            has_return=has_return,
+            has_cwe200_diag_signal=has_cwe200_diag_signal,
+            has_return_tuple=has_return_tuple,
+            has_augassign=has_augassign,
+            has_request_ident=has_request_ident,
+            has_cluster2_cors_assign=has_cluster2_cors_assign,
+            has_cluster2_ssl_override=has_cluster2_ssl_override,
+            has_cluster2_route_deco=has_cluster2_route_deco,
+            has_dict_verify_sig=has_dict_verify_sig,
+            has_cluster3_attr_or_name=has_cluster3_attr_or_name,
+            has_cluster3_wtf_csrf_assign=has_cluster3_wtf_csrf_assign,
+            has_cluster3_func=has_cluster3_func,
+        )
+        tree.__dict__["_cached_gate_facts"] = facts
+        return facts
 
     def _sink_node_unrecorded(self, node) -> bool:
         """True when no entry of `sink_records` holds this exact node -- O(1), was an O(sinks) scan.
@@ -34119,6 +34581,18 @@ class TaintTracker:
 
         for mod_name, tree in self.modules.items():
             try:
+                facts = self._module_gate_facts(tree, mod_name)
+                has_taint_ctx = facts.has_request_ident or facts.has_cluster2_route_deco
+                has_c2_calls = bool(
+                    (facts.call_import_tokens & _CLUSTER2_DIRECT_CALL_TOKENS)
+                    or (facts.call_import_tokens & _CLUSTER2_HTTP_CLIENT_TOKENS)
+                    or (has_taint_ctx and (facts.call_names & _CLUSTER2_NAN_CALL_NAMES))
+                )
+                if (not has_c2_calls
+                        and not facts.has_cluster2_cors_assign
+                        and not facts.has_cluster2_ssl_override
+                        and not (has_taint_ctx and (facts.has_return_tuple or facts.has_augassign))):
+                    continue
                 file_path = self.file_paths.get(mod_name, "unknown.py")
                 mod_scope = f"{mod_name}:global"
                 # Every sweep below reads the loop node itself, and none of them can use a type
@@ -35072,13 +35546,57 @@ class TaintTracker:
 
         for mod_name, tree in self.modules.items():
             try:
+                facts = self._module_gate_facts(tree, mod_name)
+                has_c3_logger = bool(
+                    (facts.call_leaves_lower & _CLUSTER3_LOGGER_METHODS_LOWER)
+                    and (facts.call_roots_lower & _CLUSTER3_LOGGER_ROOTS_LOWER
+                         or facts.import_tokens_lower & _CLUSTER3_LOGGER_ROOTS_LOWER)
+                )
+                has_c3_open = bool(
+                    "open" in facts.call_leaves_lower
+                    and (facts.call_import_tokens & _CLUSTER3_OPENER_OR_SHELVE_TOKENS)
+                )
+                has_c3_load = bool(
+                    "load" in facts.call_leaves_lower
+                    and "yaml" in facts.call_import_tokens
+                )
+                has_c3_subp = bool(
+                    (facts.call_leaves_lower & _CLUSTER3_SUBPROCESS_CALL_LEAVES)
+                    and "subprocess" in facts.call_import_tokens
+                )
+                has_c3_cfg_update = bool(
+                    "update" in facts.call_leaves_lower
+                    and (facts.call_kws_lower & _CLUSTER3_CONFIG_UPDATE_KWS)
+                )
+                has_c3_token_call = bool(
+                    (facts.import_tokens_lower & _CLUSTER3_TOKEN_LIBRARY_ROOTS_LOWER)
+                    and (facts.call_leaves_lower & _CLUSTER3_TOKEN_PAYLOAD_LEAVES_LOWER)
+                )
+                has_c3_calls = bool(
+                    (facts.call_import_tokens & _CLUSTER3_DIRECT_CALL_TOKENS)
+                    or has_c3_logger
+                    or has_c3_open
+                    or has_c3_load
+                    or has_c3_subp
+                    or has_c3_cfg_update
+                    or (facts.call_kws_lower & {"twiml", "wtf_csrf_enabled"})
+                )
+                if (not has_c3_calls
+                        and not has_c3_token_call
+                        and not facts.has_cluster3_attr_or_name
+                        and not facts.has_cluster3_wtf_csrf_assign
+                        and not facts.has_dict_verify_sig
+                        and not facts.has_cluster3_func):
+                    continue
                 file_path = self.file_paths.get(mod_name, "unknown.py")
                 mod_scope = f"{mod_name}:global"
                 # Same as cluster 2: the main sweep, the rule A function list and the rule B
                 # token sweeps all read the loop node directly, and every type they test is in
                 # _GATE_CLUSTER3, so one filter replaces seven full passes over the raw list.
+                _c3_gate_types = (_GATE_CLUSTER3 if facts.has_cluster3_attr_or_name
+                                  else _GATE_CLUSTER3_NO_ATTR)
                 reachable = [node for node in self._reachable_nodes(tree)
-                             if type(node) in _GATE_CLUSTER3]
+                             if type(node) in _c3_gate_types]
                 seen: set[tuple[str, int, int]] = set()
 
                 bindings: dict[str, list[tuple[int, str, str]]] = {}
@@ -35158,15 +35676,18 @@ class TaintTracker:
                             existing.metadata["p3_source_id"] = source_id
                             return
 
-                nosec_lines: set[int] = set()
-                mod_source = self._module_source_text(mod_name) or ""
-                for _idx, _text in enumerate(mod_source.splitlines(), 1):
-                    if CLUSTER3_NOSEC_RE.search(_text):
-                        nosec_lines.add(_idx)
+                nosec_lines: Optional[set[int]] = None
 
                 def _add(node: ast.AST, operation: str, category: str, cwe: str) -> None:
+                    nonlocal nosec_lines
                     line = getattr(node, "lineno", 1)
                     column = getattr(node, "col_offset", 0)
+                    if nosec_lines is None:
+                        nosec_lines = set()
+                        mod_source = self._module_source_text(mod_name) or ""
+                        for _idx, _text in enumerate(mod_source.splitlines(), 1):
+                            if CLUSTER3_NOSEC_RE.search(_text):
+                                nosec_lines.add(_idx)
                     if line in nosec_lines or (line - 1) in nosec_lines:
                         return
                     key = (cwe, line, column)
@@ -35429,6 +35950,13 @@ class TaintTracker:
                                 _add(node, "INSECURE_CIPHER_MODE_ECB", "WEAK_CRYPTOGRAPHY", "CWE-327")
 
                     if not isinstance(node, ast.Call):
+                        continue
+                    if not has_c3_calls:
+                        continue
+                    _c3_fn = node.func
+                    if (isinstance(_c3_fn, ast.Attribute)
+                            and _c3_fn.attr.lower() not in _CLUSTER3_ALL_CALL_LEAVES_LOWER
+                            and not (facts.call_kws_lower & {"twiml", "wtf_csrf_enabled"})):
                         continue
 
                     scope = _scope_for(node, mod_name)
@@ -35888,56 +36416,58 @@ class TaintTracker:
                             sites.append((sub, "augassign"))
                     return sites
 
-                for func in [node for node in reachable
-                             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]:
-                    if _nested_in_function(func):
-                        continue
-                    for param, _default in _mutable_default_parameters(func):
-                        rebound = _fresh_rebind_lines(func, param)
-                        for mut_node, _kind in _shared_object_mutations(func, param):
-                            if any(rb <= getattr(mut_node, "lineno", 0) for rb in rebound):
-                                continue
-                            _add(mut_node, "MUTABLE_DEFAULT_ARGUMENT",
-                                 "INSECURE_DEFAULT_INITIALIZATION", "CWE-1188")
+                if facts.has_cluster3_func:
+                    for func in [node for node in reachable
+                                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]:
+                        if _nested_in_function(func):
+                            continue
+                        for param, _default in _mutable_default_parameters(func):
+                            rebound = _fresh_rebind_lines(func, param)
+                            for mut_node, _kind in _shared_object_mutations(func, param):
+                                if any(rb <= getattr(mut_node, "lineno", 0) for rb in rebound):
+                                    continue
+                                _add(mut_node, "MUTABLE_DEFAULT_ARGUMENT",
+                                     "INSECURE_DEFAULT_INITIALIZATION", "CWE-1188")
 
                 # ---- Cluster 3 rule B: credential key in a dictionary that reaches a token call ----
                 # A password inside a payload only becomes a leak when that payload is what gets
                 # encoded into the token, so the dictionary must be an argument of an encode/sign
                 # call -- inline, or one assignment away. HTTP request bodies with the same keys are
                 # another CWE's business and are deliberately not matched here.
-                module_roots: set[str] = set()
-                for sub in reachable:
-                    if isinstance(sub, ast.Import):
-                        module_roots.update(alias.name.split(".")[0] for alias in sub.names)
-                    elif isinstance(sub, ast.ImportFrom) and sub.module:
-                        module_roots.add(sub.module.split(".")[0])
-                if module_roots & CLUSTER3_TOKEN_LIBRARY_ROOTS:
-                    payload_dict_ids: set[int] = set()
-                    payload_names: set[str] = set()
+                if has_c3_token_call:
+                    module_roots: set[str] = set()
                     for sub in reachable:
-                        if not isinstance(sub, ast.Call):
-                            continue
-                        segs = _segments(sub.func)
-                        if not segs or segs[-1] not in CLUSTER3_TOKEN_PAYLOAD_FUNCTION_NAMES:
-                            continue
-                        for arg in list(sub.args) + [kw.value for kw in sub.keywords]:
-                            if isinstance(arg, ast.Dict):
-                                payload_dict_ids.add(id(arg))
-                            elif isinstance(arg, ast.Name):
-                                payload_names.add(arg.id)
-                    if payload_names:
+                        if isinstance(sub, ast.Import):
+                            module_roots.update(alias.name.split(".")[0] for alias in sub.names)
+                        elif isinstance(sub, ast.ImportFrom) and sub.module:
+                            module_roots.add(sub.module.split(".")[0])
+                    if module_roots & CLUSTER3_TOKEN_LIBRARY_ROOTS:
+                        payload_dict_ids: set[int] = set()
+                        payload_names: set[str] = set()
                         for sub in reachable:
-                            if isinstance(sub, ast.Assign) and isinstance(sub.value, ast.Dict) and \
-                                    any(isinstance(t, ast.Name) and t.id in payload_names
-                                        for t in sub.targets):
-                                payload_dict_ids.add(id(sub.value))
-                    for node in [n for n in reachable if isinstance(n, ast.Dict)]:
-                        keys = [key.value for key in node.keys
-                                if isinstance(key, ast.Constant) and isinstance(key.value, str)]
-                        if id(node) in payload_dict_ids and \
-                                any(key.lower() in CLUSTER3_SENSITIVE_PAYLOAD_KEYS for key in keys):
-                            _add(node, "HARDCODED_CREDENTIAL_IN_PAYLOAD", "HARDCODED_CREDENTIAL",
-                                 "CWE-522")
+                            if not isinstance(sub, ast.Call):
+                                continue
+                            segs = _segments(sub.func)
+                            if not segs or segs[-1] not in CLUSTER3_TOKEN_PAYLOAD_FUNCTION_NAMES:
+                                continue
+                            for arg in list(sub.args) + [kw.value for kw in sub.keywords]:
+                                if isinstance(arg, ast.Dict):
+                                    payload_dict_ids.add(id(arg))
+                                elif isinstance(arg, ast.Name):
+                                    payload_names.add(arg.id)
+                        if payload_names:
+                            for sub in reachable:
+                                if isinstance(sub, ast.Assign) and isinstance(sub.value, ast.Dict) and \
+                                        any(isinstance(t, ast.Name) and t.id in payload_names
+                                            for t in sub.targets):
+                                    payload_dict_ids.add(id(sub.value))
+                        for node in [n for n in reachable if isinstance(n, ast.Dict)]:
+                            keys = [key.value for key in node.keys
+                                    if isinstance(key, ast.Constant) and isinstance(key.value, str)]
+                            if id(node) in payload_dict_ids and \
+                                    any(key.lower() in CLUSTER3_SENSITIVE_PAYLOAD_KEYS for key in keys):
+                                _add(node, "HARDCODED_CREDENTIAL_IN_PAYLOAD", "HARDCODED_CREDENTIAL",
+                                     "CWE-522")
             finally:
                 _scope_memo.clear()
 
@@ -36180,6 +36710,15 @@ class TaintTracker:
             return value
 
         for mod_name, tree in self.modules.items():
+            facts = self._module_gate_facts(tree, mod_name)
+            has_b3a_calls = bool(facts.call_import_tokens & _BATCH3A_CALL_TOKENS)
+            if (not has_b3a_calls
+                    and not facts.has_mod_binop
+                    and not facts.has_batch3a_config_assign
+                    and not facts.has_batch3a_deco_func
+                    and not facts.has_batch3a_compare
+                    and not facts.has_debug_if):
+                continue
             file_path = self.file_paths.get(mod_name, "unknown.py")
             scope_id = f"{mod_name}:global"
             seen: set[tuple[str, int, int]] = set()
@@ -36374,6 +36913,18 @@ class TaintTracker:
 
                 # ─── 1. Calls ───
                 if isinstance(node, ast.Call):
+                    if not has_b3a_calls:
+                        continue
+                    _b3a_fn = node.func
+                    if (isinstance(_b3a_fn, ast.Attribute)
+                            and _b3a_fn.attr not in _BATCH3A_EXACT_CALL_ATTRS
+                            and not (isinstance(_b3a_fn.value, ast.Name)
+                                     and _b3a_fn.value.id in ("requests", "httpx"))
+                            and not (isinstance(_b3a_fn.value, ast.Attribute)
+                                     and _b3a_fn.value.attr == "request"
+                                     and isinstance(_b3a_fn.value.value, ast.Name)
+                                     and _b3a_fn.value.value.id == "urllib")):
+                        continue
                     name = dotted_name(node.func) or ""
                     canon = self.resolve_canonical_name(node.func, scope_id) or ""
                     names = {name, canon} - {"", None}
@@ -37157,6 +37708,9 @@ class TaintTracker:
         suppress_re = CLUSTER3_NOSEC_RE
 
         for mod_name, tree in self.modules.items():
+            facts = self._module_gate_facts(tree, mod_name)
+            if not facts.has_cwe319_vars_candidate:
+                continue
             file_path = self.file_paths.get(mod_name, "unknown.py")
             source_lines = self._source_lines_by_file.get(file_path, [])
 
@@ -37642,6 +38196,12 @@ class TaintTracker:
         Appends sinks + sink_records; analyze() emits synthetic edges for them.
         """
         for mod_name, tree in self.modules.items():
+            facts = self._module_gate_facts(tree, mod_name)
+            has_b3b_calls = bool(facts.call_import_tokens & _BATCH3B_CALL_TOKENS)
+            if (not has_b3b_calls
+                    and not facts.has_cwe384_session_assign
+                    and not (facts.has_return and facts.has_cwe200_diag_signal)):
+                continue
             file_path = self.file_paths.get(mod_name, "unknown.py")
             scope_id = f"{mod_name}:global"
             seen: set[tuple[str, int, int]] = set()
@@ -41617,19 +42177,18 @@ class TaintTracker:
         # Every rule in the walk below is entered through `attr in execute_attrs | driver_attrs |
         # builder_attrs | django_attrs`, and that membership test is exact, so the four tables
         # themselves answer the gate -- derived here, never copied, so it cannot drift from them.
-        query_builder_gate = frozenset(
-            attr.lower() for attr in (execute_attrs | driver_attrs | builder_attrs | django_attrs))
         for mod_name, tree in self.modules.items():
-            if not query_builder_gate & self._module_callee_tokens(tree, mod_name):
+            facts = self._module_gate_facts(tree, mod_name)
+            if not (facts.call_attrs & _CWE89_QB_ALL_ATTRS):
                 continue
             mod_file = self.file_paths.get(mod_name, "")
             for node in self._reachable_nodes(tree):
-                if not isinstance(node, ast.Call) or not isinstance(node.func, ast.AST):
+                if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                    continue
+                attr = node.func.attr
+                if attr not in _CWE89_QB_ALL_ATTRS:
                     continue
                 scope_id = _scope_for(node, mod_name)
-                attr = node.func.attr if isinstance(node.func, ast.Attribute) else None
-                if attr is None:
-                    continue
                 call_line = getattr(node, "lineno", 1)
                 # O(1) by (file, line, CWE) -- same first-record-wins answer as the walk of
                 # self.sink_records this replaces, without the O(C_attr x R) re-scan.
@@ -44266,11 +44825,7 @@ class TaintTracker:
                     return
                 _rm_stats["removed"] = len(removed)
                 _rm_stats["rebinds"] = 1
-                self.sink_records = [record for record in self.sink_records if record not in removed]
-                for record in removed:
-                    if not any(other.security_node is record.security_node for other in self.sink_records):
-                        if record.security_node in self.sinks:
-                            self.sinks.remove(record.security_node)
+                self._prune_sink_records(removed)
             finally:
                 self._profile_removal(_rm_stats["removed"], _rm_stats["visited"],
                                       _rm_stats["rebinds"], _rm_t0)
@@ -45869,15 +46424,9 @@ class TaintTracker:
                                 "INSECURE_COOKIE_STORAGE",
                             )
 
-        # Apply every batched removal once: one rebind, one cache invalidation for the whole pass.
+        # Apply every batched removal once: one rebind, one incremental index update for the pass.
         if _p8_pending:
-            self.sink_records = [record for record in self.sink_records
-                                 if id(record) not in _p8_pending]
-            remaining_nodes = {id(record.security_node) for record in self.sink_records}
-            for record in _p8_pending.values():
-                sink = record.security_node
-                if id(sink) not in remaining_nodes and sink in self.sinks:
-                    self.sinks.remove(sink)
+            self._prune_sink_records(list(_p8_pending.values()))
 
     def _collect_phase9_structural_findings(self) -> None:
         """Collect concrete hardcoded credentials and catastrophic regex patterns."""
@@ -46019,11 +46568,7 @@ class TaintTracker:
                     return
                 _rm_stats["removed"] = len(removed)
                 _rm_stats["rebinds"] = 1
-                self.sink_records = [record for record in self.sink_records if record not in removed]
-                for record in removed:
-                    if not any(other.security_node is record.security_node for other in self.sink_records):
-                        if record.security_node in self.sinks:
-                            self.sinks.remove(record.security_node)
+                self._prune_sink_records(removed)
             finally:
                 self._profile_removal(_rm_stats["removed"], _rm_stats["visited"],
                                       _rm_stats["rebinds"], _rm_t0)
@@ -48245,7 +48790,7 @@ class TaintTracker:
             # Phase 2: Statement collection (per-module, parallelizable)
             self._checkpoint_phase = "Phase 2 (Statement collection)"
             _t0 = _time.perf_counter()
-            _p2_workers = _phase2_worker_count(len(self.modules))
+            _p2_workers = 1 if self.max_workers == 1 else _phase2_worker_count(len(self.modules))
             if _p2_workers > 1:
                 try:
                     _phase2_collect_parallel(self, _p2_workers)

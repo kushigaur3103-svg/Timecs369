@@ -2155,7 +2155,28 @@ def _cross_scan_reuse_trees(tracker, files=None):
     return reuse or None
 
 
-def _run_cross_scan(target_path, reuse_trees=None):
+def _cross_scan_ast_trees(tracker):
+    """Return pre-parsed {abs_path: tree} for GlobalSymbolIndex without retaining raw source text."""
+    if tracker is None or not getattr(tracker, "modules", None):
+        return None
+    if getattr(tracker, "execution_mode", None) == "treesitter":
+        return None
+    cwd = Path.cwd()
+    excluded = (set(tracker.skipped_files) | set(tracker.recovered_files)
+                | set(tracker.rescued_files))
+    trees = {}
+    for mod, tree in tracker.modules.items():
+        key = tracker.file_paths.get(mod)
+        if key is None or key in excluded or tree is None:
+            continue
+        try:
+            trees[str((cwd / key).resolve())] = tree
+        except (KeyError, OSError):
+            continue
+    return trees or None
+
+
+def _run_cross_scan(target_path, reuse_trees=None, ast_trees=None):
     """Executes CrossFileTaintEngine. Returns (findings, engine).
 
     An engine failure is fatal rather than empty: swallowing the exception made a broken
@@ -2163,7 +2184,7 @@ def _run_cross_scan(target_path, reuse_trees=None):
     cross-file findings and the sanitizer suppression that depends on the engine.
     """
     try:
-        engine = CrossFileTaintEngine(target_path, reuse_trees=reuse_trees)
+        engine = CrossFileTaintEngine(target_path, reuse_trees=reuse_trees, ast_trees=ast_trees)
         raw_findings = engine.run()
     except Exception as exc:
         print(f"[FATAL] CrossFileTaintEngine crashed: {exc}", file=sys.stderr)
@@ -2862,17 +2883,17 @@ def _scan(args):
             finding.setdefault("confidence", "MEDIUM")
         _clock.mark("Merge+Consolidate")
         _PARTIAL["findings"] = findings
-        cross_reuse_trees = None
+        cross_ast_trees = None
         if (has_python_scan and scope in ("all", "python")
                 and getattr(tracker, "low_ram_wave_size", None) is None):
-            cross_reuse_trees = _cross_scan_reuse_trees(tracker, files)
+            cross_ast_trees = _cross_scan_ast_trees(tracker)
         if has_python_scan:
             _release_python_scan_state(tracker, files)
             tracker = None
         if scope in ("all", "python"):
             cross_findings, cross_engine = _run_cross_scan(
-                args.path, reuse_trees=cross_reuse_trees)
-            cross_reuse_trees = None
+                args.path, ast_trees=cross_ast_trees)
+            cross_ast_trees = None
             _clock.mark("CrossScan")
             findings = _suppress_cross_file_sanitized(findings, cross_engine)
             _clock.mark("Suppression")
