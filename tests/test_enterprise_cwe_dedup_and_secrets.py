@@ -3650,3 +3650,20 @@ class TestV423Step1ScanCacheAndFpPruning(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCleartextProtocolConsolidation(unittest.TestCase):
+    def test_cwe319_cwe937_same_line_dedup_and_sca_isolation(self):
+        code_findings = [
+            {"file": "homeassistant/components/denon/media_player.py", "line": 159, "cwe": "CWE-319", "severity": "HIGH", "confidence": "HIGH", "message": "CWE-319: INSECURE_TELNET"},
+            {"file": "homeassistant/components/denon/media_player.py", "line": 159, "cwe": "CWE-937", "severity": "MEDIUM", "confidence": "HIGH", "message": "CWE-937: DEPRECATED_INSECURE_PROTOCOL"},
+        ]
+        out = consolidate_findings(code_findings)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["cwe"], "CWE-319")
+        self.assertEqual(out[0]["consolidated_from"], ["CWE-937@159"])
+        sca_findings = [
+            {"file": "pyproject.toml", "line": 52, "cwe": "CWE-319", "category": "SCA", "severity": "HIGH", "confidence": "HIGH", "message": "CWE-319: pkg ==1.0 allows only versions below the fix"},
+            {"file": "pyproject.toml", "line": 52, "cwe": "CWE-937", "category": "SCA", "severity": "HIGH", "confidence": "HIGH", "message": "CWE-937: pkg ==1.0 allows only versions below the fix"},
+        ]
+        self.assertEqual(len(consolidate_findings(sca_findings)), 2)

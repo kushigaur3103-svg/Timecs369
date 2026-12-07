@@ -1081,6 +1081,7 @@ FAMILY_PRIORITY = {
     "CRYPTO_HASH": ("CWE-327", "CWE-916", "CWE-759", "CWE-328"),
     "INSECURE_COOKIE": ("CWE-614", "CWE-1004", "CWE-1275"),
     "RESOURCE_EXHAUSTION": ("CWE-770", "CWE-400"),
+    "CLEARTEXT_PROTOCOL": ("CWE-319", "CWE-937"),
 }
 FAMILY_OF_CWE = {
     cwe: family for family, members in FAMILY_PRIORITY.items() for cwe in members
@@ -1190,6 +1191,8 @@ def consolidate_findings(findings):
         norm_file = _norm_dedup_path(finding.get("file", ""))
         cwe = finding["cwe"]
         family = FAMILY_OF_CWE.get(cwe)
+        if family == "CLEARTEXT_PROTOCOL" and (finding.get("category") == "SCA" or "allows only versions below" in str(finding.get("message", ""))):
+            family = None
         key = (("FAMILY", family, norm_file, finding["line"]) if family else ("EXACT", cwe, norm_file, finding["line"]))
         bucket = buckets.get(key)
         if bucket is None:
