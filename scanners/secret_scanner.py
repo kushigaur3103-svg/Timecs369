@@ -66,6 +66,18 @@ VENDOR_PATTERNS: Tuple[Tuple[str, "re.Pattern[str]", str], ...] = (
     ("PEM Private Key",
      re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----"), "CRITICAL"),
 )
+_VENDOR_PATTERNS_WITH_MARKERS = (
+    ("AWS Access Key ID", "AKIA", VENDOR_PATTERNS[0][1], "HIGH"),
+    ("GitHub Personal Access Token", "ghp_", VENDOR_PATTERNS[1][1], "HIGH"),
+    ("GitHub Fine-Grained Token", "github_pat_", VENDOR_PATTERNS[2][1], "HIGH"),
+    ("GitHub OAuth Token", "gho_", VENDOR_PATTERNS[3][1], "HIGH"),
+    ("Stripe Live Secret Key", "sk_live_", VENDOR_PATTERNS[4][1], "CRITICAL"),
+    ("Slack Token", "xox", VENDOR_PATTERNS[5][1], "HIGH"),
+    ("Slack Incoming Webhook", "hooks.slack.com", VENDOR_PATTERNS[6][1], "HIGH"),
+    ("PEM Private Key", "-----BEGIN ", VENDOR_PATTERNS[7][1], "CRITICAL"),
+)
+_VENDOR_MARKERS = tuple(item[1] for item in _VENDOR_PATTERNS_WITH_MARKERS)
+_SENSITIVE_WORDS = ("KEY", "TOKEN", "SECRET", "PASSWORD")
 
 SERVICE_URL = re.compile(
     r"(?:postgres|postgresql|mysql|mongodb|redis|amqp)://[^:\s]+:([^@\s]{6,})@[^/\s]+")
@@ -342,37 +354,50 @@ def _redact(text: str) -> str:
 
 def _iter_hits(source: str) -> Iterator[Tuple[int, str, str, str, str]]:
     """(lineno, label, severity, redacted, kind) for every credential the line proves."""
+    has_vendor = any(marker in source for marker in _VENDOR_MARKERS)
+    has_url = "://" in source and "@" in source
+    upper_source = source.upper()
+    has_generic = any(word in upper_source for word in _SENSITIVE_WORDS)
+    if not (has_vendor or has_url or has_generic):
+        return
     for lineno, line in enumerate(source.splitlines(), start=1):
         if not line.strip():
             continue
         # A commented-out assignment configures nothing; the credential it shows is documentation.
         if line.lstrip().startswith("#"):
             continue
-        for label, pattern, severity in VENDOR_PATTERNS:
-            match = pattern.search(line)
-            if match and not is_refused(match.group(0), named=True):
-                yield lineno, label, severity, _redact(match.group(0)), "vendor"
-        for match in SERVICE_URL.finditer(line):
-            if is_refused(match.group(1), named=True):
+        if has_vendor:
+            for label, marker, pattern, severity in _VENDOR_PATTERNS_WITH_MARKERS:
+                if marker in line:
+                    match = pattern.search(line)
+                    if match and not is_refused(match.group(0), named=True):
+                        yield lineno, label, severity, _redact(match.group(0)), "vendor"
+        if has_url and "://" in line and "@" in line:
+            for match in SERVICE_URL.finditer(line):
+                if is_refused(match.group(1), named=True):
+                    continue
+                if _service_credential_is_dev_default(match.group(0)):
+                    continue
+                yield (lineno, "Service URL With Embedded Password", "HIGH",
+                       _redact(match.group(1)), "service_url")
+        if has_generic and (":" in line or "=" in line):
+            line_upper = line.upper()
+            if not any(word in line_upper for word in _SENSITIVE_WORDS):
                 continue
-            if _service_credential_is_dev_default(match.group(0)):
-                continue
-            yield (lineno, "Service URL With Embedded Password", "HIGH",
-                   _redact(match.group(1)), "service_url")
-        for match in ASSIGNMENT.finditer(line):
-            name = _sensitive_name(match.group("key"))
-            if name is None:
-                continue
-            value = _unquote(match.group("value"))
-            if is_refused(value, named=True):
-                continue
-            if not _is_literal_credential(value):
-                continue
-            if len(value) < MIN_GENERIC_LENGTH or _character_classes(value) < 2:
-                continue
-            if shannon_entropy(value) < MIN_GENERIC_ENTROPY:
-                continue
-            yield (lineno, f"Hard-coded {name}", "HIGH", _redact(value), "generic")
+            for match in ASSIGNMENT.finditer(line):
+                name = _sensitive_name(match.group("key"))
+                if name is None:
+                    continue
+                value = _unquote(match.group("value"))
+                if is_refused(value, named=True):
+                    continue
+                if not _is_literal_credential(value):
+                    continue
+                if len(value) < MIN_GENERIC_LENGTH or _character_classes(value) < 2:
+                    continue
+                if shannon_entropy(value) < MIN_GENERIC_ENTROPY:
+                    continue
+                yield (lineno, f"Hard-coded {name}", "HIGH", _redact(value), "generic")
 
 
 def audit_secret_files(files: Dict[str, str]) -> List[Dict[str, Any]]:

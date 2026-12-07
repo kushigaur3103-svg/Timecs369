@@ -9,7 +9,7 @@ import re
 import sys
 import tempfile
 import tokenize
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field, asdict
 from enum import Enum
 from typing import Optional, List, Dict, Any, Union, Tuple, Set
@@ -4324,6 +4324,9 @@ class _ModuleGateFacts:
         "has_cluster3_wtf_csrf_assign",
         "has_cluster3_func",
         "has_local_taint_source_signal",
+        "has_log_call",
+        "has_http_scheme_str",
+        "has_c117_endpoint_signal",
     )
 
     def __init__(
@@ -4357,6 +4360,9 @@ class _ModuleGateFacts:
         has_cluster3_wtf_csrf_assign,
         has_cluster3_func,
         has_local_taint_source_signal=True,
+        has_log_call=False,
+        has_http_scheme_str=False,
+        has_c117_endpoint_signal=False,
     ):
         self.call_leaves_lower = call_leaves_lower
         self.call_attrs = call_attrs
@@ -4387,6 +4393,9 @@ class _ModuleGateFacts:
         self.has_cluster3_wtf_csrf_assign = has_cluster3_wtf_csrf_assign
         self.has_cluster3_func = has_cluster3_func
         self.has_local_taint_source_signal = has_local_taint_source_signal
+        self.has_log_call = has_log_call
+        self.has_http_scheme_str = has_http_scheme_str
+        self.has_c117_endpoint_signal = has_c117_endpoint_signal
 
 
 _BATCH2_CALL_TOKENS = frozenset({
@@ -7543,11 +7552,52 @@ _PHASE2_PARENT_OWNED = frozenset({
     # Per-module derivation caches. They key on `id(tree)`, and a worker's trees are its own
     # unpickled copies, so grafting them in would register ids of objects the parent never holds.
     "_assignment_map_cache", "_function_ranges_cache",
+    # Incremental index caches owned by the parent tracker.
+    "_sink_index", "_sink_index_list", "_sink_index_len", "_sink_index_tail",
+    "_sink_buckets", "_sink_buckets_list", "_sink_buckets_len", "_sink_buckets_tail",
+    "_sink_node_seen", "_sink_node_list", "_sink_node_len", "_sink_node_tail",
+    "_sink_line_index", "_sink_line_list", "_sink_line_len", "_sink_line_tail",
+    "_ssti_scope_lines", "_ssti_list", "_ssti_len", "_ssti_tail",
+    "_sink_node_rec_index", "_sink_node_rec_list", "_sink_node_rec_len", "_sink_node_rec_tail",
+    "_sink_nodes_by_line", "_sink_nodes_list", "_sink_nodes_len", "_sink_nodes_tail",
+    "_funcs_by_mod", "_funcs_index_list", "_funcs_index_len",
+    "_guards_by_var", "_guards_index_list", "_guards_index_len",
+    "_source_loc_index", "_source_loc_index_len",
+    "_source_id_index", "_source_id_index_len",
+    "_file_to_mod_cache", "_file_to_mod_lower_cache", "_file_to_mod_len",
+    "_c89_owner_index_cache", "_taint_reachable_modules", "_cascade_node_memo",
     # Checkpoint telemetry. A child is a fresh tracker, so its `_checkpoint_t0` is still None and
     # `_phase2_grant`'s scalar branch would stamp that over the parent's real start time, which
     # `_analyze_pipeline` never writes again. Nothing in the engine reads these three back.
     "_checkpoint_phase", "_checkpoint_collector", "_checkpoint_t0",
+    "_profile_scope", "_removal_profile", "_cache_profile", "_collector_profile",
+    "_phase7_secs", "_phase7_calls", "_phase7_volumes",
 })
+
+
+def _fast_link_ast_parents(tree: ast.AST) -> None:
+    """Attach `.parent` links via `_fields` traversal, skipping if already linked."""
+    if tree is None or tree.__dict__.get("_tcs_parents_linked"):
+        return
+    tree.parent = None
+    stack = [tree]
+    _ast_cls = ast.AST
+    _leaf_types = (ast.Constant, ast.Name, ast.Load, ast.Store, ast.Del)
+    while stack:
+        parent = stack.pop()
+        for fname in parent._fields:
+            val = getattr(parent, fname, None)
+            if isinstance(val, _ast_cls):
+                val.parent = parent
+                if type(val) not in _leaf_types:
+                    stack.append(val)
+            elif type(val) is list:
+                for item in val:
+                    if isinstance(item, _ast_cls):
+                        item.parent = parent
+                        if type(item) not in _leaf_types:
+                            stack.append(item)
+    tree.__dict__["_tcs_parents_linked"] = True
 
 
 def _phase2_ordered_modules(tracker) -> list:
@@ -7562,7 +7612,7 @@ def _phase2_ordered_modules(tracker) -> list:
                   key=lambda mod: (tracker.file_paths.get(mod, ""), mod))
 
 
-_PHASE2_PARALLEL_MIN_MODULES = 3000
+_PHASE2_PARALLEL_MIN_MODULES = 200
 
 
 def _phase2_worker_count(module_count: int) -> int:
@@ -7602,7 +7652,8 @@ def _phase2_worker_count(module_count: int) -> int:
         print(f"TimeCodeSecurity [PHASE2] 1 worker: free RAM "
               f"{'unmeasurable' if free is None else f'{free:.0f} MB'} "
               f"across {_os.cpu_count()} CPU(s)", file=sys.stderr)
-    return workers
+        return 1
+    return min(4, os.cpu_count() or 1, workers)
 
 
 # A worker's copy of the parent's Phase 1 import table, installed by `_phase2_child_context`.
@@ -7938,6 +7989,22 @@ def _is_phase2_skippable_pure_data_module(tree: Optional[ast.AST]) -> bool:
     return True
 
 
+def _phase2_module_thread_batch(args):
+    """Collect statements for one module in a bounded thread pool without pickling."""
+    parent, mod_name = args
+    tree = parent.modules[mod_name]
+    fpath = parent.file_paths[mod_name]
+    child = TaintTracker(files={fpath: ""}, audit_all=parent.audit_all)
+    child.modules = {mod_name: tree}
+    child.file_paths = {mod_name: fpath}
+    child.imports = parent.imports
+    child.dead_node_ids = parent.dead_node_ids
+    child.collect_statements(tree.body, scope_id=f"{mod_name}:global", is_conditional=False)
+    state = {name: value for name, value in vars(child).items()
+             if name not in _PHASE2_PARENT_OWNED}
+    return mod_name, tree, state
+
+
 def _phase2_collect_parallel(tracker, workers):
     """Run Phase 2 across `workers` and graft the results back in serial module order.
 
@@ -7990,14 +8057,28 @@ def _phase2_collect_parallel(tracker, workers):
             if hasattr(gc, "unfreeze"):
                 gc.unfreeze()
     else:
-        # On platforms without fork (e.g., Windows), run Phase 2 inline in-process
-        # to eliminate multi-hundred-MB AST IPC pickling bloat and spawn overhead.
-        for mod_name in ordered:
-            tracker.collect_statements(
-                tracker.modules[mod_name].body,
-                scope_id=f"{mod_name}:global",
-                is_conditional=False,
+        # On platforms without fork (e.g., Windows), use a bounded ThreadPoolExecutor on
+        # shared AST trees (no multiprocessing pickling) and merge in deterministic sorted order.
+        thread_workers = min(4, os.cpu_count() or 1, max(1, workers))
+        if thread_workers <= 1:
+            for mod_name in ordered:
+                tracker.collect_statements(
+                    tracker.modules[mod_name].body,
+                    scope_id=f"{mod_name}:global",
+                    is_conditional=False,
+                )
+            gc.collect()
+            return True
+        with concurrent.futures.ThreadPoolExecutor(max_workers=thread_workers) as pool:
+            thread_results = list(
+                pool.map(_phase2_module_thread_batch, ((tracker, m) for m in ordered))
             )
+        for mod_name, tree, state in thread_results:
+            _phase2_grant(tracker, mod_name, tree, state)
+        for sink in tracker.sinks:
+            sink.id = tracker.next_sink_id()
+        for source in tracker.sources:
+            source.id = tracker.next_source_id()
         gc.collect()
         return True
 
@@ -8543,9 +8624,7 @@ class TaintTracker:
                         # sees an identical reason string in every mode.
                         self.skipped_files[fpath] = f"{type(exc).__name__}: {exc}"[:200]
                         continue
-                for p in ast.walk(tree):
-                    for child in ast.iter_child_nodes(p):
-                        child.parent = p
+                _fast_link_ast_parents(tree)
                 self.modules[mod_name] = tree
                 self.file_paths[mod_name] = fpath
             self.parse_stats = {
@@ -8571,9 +8650,7 @@ class TaintTracker:
                 if mod_name.endswith(".__init__"): mod_name = mod_name[:-9]
                 try:
                     tree = _ast_parse_compat(code, filename=fpath)
-                    for p in ast.walk(tree):
-                        for child in ast.iter_child_nodes(p):
-                            child.parent = p
+                    _fast_link_ast_parents(tree)
                     self.modules[mod_name] = tree
                     self.file_paths[mod_name] = fpath
                 except (SyntaxError, ValueError, UnicodeDecodeError) as exc:
@@ -8624,9 +8701,7 @@ class TaintTracker:
                 # A name already taken by a file that parsed cleanly: two modules with one name would
                 # silently shadow it, so the broken file stays skipped.
                 continue
-            for _p in ast.walk(_tree):
-                for _child in ast.iter_child_nodes(_p):
-                    _child.parent = _p
+            _fast_link_ast_parents(_tree)
             self.modules[_mod] = _tree
             self.file_paths[_mod] = _fpath
             del self.skipped_files[_fpath]
@@ -8750,6 +8825,17 @@ class TaintTracker:
         self._sink_nodes_list: Optional[list] = None
         self._sink_nodes_len = 0
         self._sink_nodes_tail: Optional[object] = None
+        self._funcs_by_mod: dict[str, list[str]] = {}
+        self._funcs_index_list: Optional[dict] = None
+        self._funcs_index_len = 0
+        self._guards_by_var: dict[str, list[dict]] = {}
+        self._guards_index_list: Optional[list] = None
+        self._guards_index_len = 0
+        self._source_id_index: dict[str, "SecurityNode"] = {}
+        self._source_id_index_len = 0
+        self._file_to_mod_cache: dict[str, str] = {}
+        self._file_to_mod_lower_cache: dict[str, str] = {}
+        self._file_to_mod_len = 0
         # Termination telemetry, read by the SIGTERM/SIGINT flush in cli.py before it writes the
         # partial JSON/SARIF. Only `_analyze_pipeline` writes these and nothing in the engine reads
         # them, so they cannot influence a sink, an edge or a finding.
@@ -8828,9 +8914,7 @@ class TaintTracker:
             tree = _treesitter_packer.clean_parse(source, fpath) if _treesitter_packer is not None else None
             if tree is None:
                 tree = _ast_parse_compat(source, filename=fpath)
-            for parent in ast.walk(tree):
-                for child in ast.iter_child_nodes(parent):
-                    child.parent = parent
+            _fast_link_ast_parents(tree)
             return tree, []
         if PARALLEL_PARSING_AVAILABLE and len(self.files) > 10:
             result = _parse_single_file((fpath, source))
@@ -8847,9 +8931,7 @@ class TaintTracker:
             if not recover:
                 raise
             return parse_source_tolerant(source, fpath, parser_mode=self.parser_mode)
-        for parent in ast.walk(tree):
-            for child in ast.iter_child_nodes(parent):
-                child.parent = parent
+        _fast_link_ast_parents(tree)
         return tree, []
 
     def _init_wave_parse_plan(self):
@@ -8875,9 +8957,7 @@ class TaintTracker:
                             tree = _ast_parse_compat(source, filename=fpath)
                     else:
                         tree = _ast_parse_compat(source, filename=fpath)
-                    for parent in ast.walk(tree):
-                        for child in ast.iter_child_nodes(parent):
-                            child.parent = parent
+                    _fast_link_ast_parents(tree)
                 modules[module] = fpath
             except (SyntaxError, ValueError, UnicodeDecodeError) as exc:
                 skipped[fpath] = f"{type(exc).__name__}: {exc}"[:200]
@@ -8895,9 +8975,7 @@ class TaintTracker:
             module = self._wave_module_name(fpath)
             if module in modules:
                 continue
-            for parent in ast.walk(tree):
-                for child in ast.iter_child_nodes(parent):
-                    child.parent = parent
+            _fast_link_ast_parents(tree)
             modules[module] = fpath
             del skipped[fpath]
             if bypassed:
@@ -9684,8 +9762,41 @@ class TaintTracker:
         if name and name.startswith("flask.") and name[6:] in SOURCE_REGISTRY: return True
         return False
 
-    def get_or_create_source(self, node: ast.AST, file_path: str, scope_id: str = "") -> SecurityNode:
-        loc = location(node, file_path)
+    def _ensure_funcs_by_mod(self) -> dict[str, list[str]]:
+        funcs = self.functions
+        cur_len = len(funcs)
+        if self._funcs_index_list is not funcs or cur_len != self._funcs_index_len:
+            if self._funcs_index_list is funcs and cur_len > self._funcs_index_len:
+                by_mod = self._funcs_by_mod
+                for sc in list(funcs.keys())[self._funcs_index_len:]:
+                    by_mod.setdefault(scope_module(sc), []).append(sc)
+            else:
+                by_mod = {}
+                for sc in funcs:
+                    by_mod.setdefault(scope_module(sc), []).append(sc)
+                self._funcs_by_mod = by_mod
+                self._funcs_index_list = funcs
+            self._funcs_index_len = cur_len
+        return self._funcs_by_mod
+
+    def _ensure_guards_by_var(self) -> dict[str, list[dict]]:
+        guards = self.containment_guards
+        cur_len = len(guards)
+        if self._guards_index_list is not guards or cur_len != self._guards_index_len:
+            if self._guards_index_list is guards and cur_len > self._guards_index_len:
+                by_var = self._guards_by_var
+                for g in guards[self._guards_index_len:]:
+                    by_var.setdefault(g["var_name"], []).append(g)
+            else:
+                by_var = {}
+                for g in guards:
+                    by_var.setdefault(g["var_name"], []).append(g)
+                self._guards_by_var = by_var
+                self._guards_index_list = guards
+            self._guards_index_len = cur_len
+        return self._guards_by_var
+
+    def _find_source_by_loc(self, loc: CodeLocation) -> Optional["SecurityNode"]:
         index = self._source_loc_index
         current = len(self.sources)
         if current != self._source_loc_index_len:
@@ -9697,7 +9808,65 @@ class TaintTracker:
             for existing in self.sources[start:]:
                 index.setdefault(existing.location, existing)
             self._source_loc_index_len = current
-        existing = index.get(loc)
+        return index.get(loc)
+
+    def _find_source_by_id(self, source_id: Optional[str]) -> Optional["SecurityNode"]:
+        if not source_id:
+            return None
+        index = self._source_id_index
+        current = len(self.sources)
+        if current != self._source_id_index_len:
+            if current < self._source_id_index_len:
+                index.clear()
+                start = 0
+            else:
+                start = self._source_id_index_len
+            for existing in self.sources[start:]:
+                index.setdefault(existing.id, existing)
+            self._source_id_index_len = current
+        return index.get(source_id)
+
+    def _mod_for_file(self, filename: str, *, normalize_sep: bool = False, ignore_case: bool = False) -> str:
+        if not filename:
+            return ""
+        fp_len = len(self.file_paths)
+        if self._file_to_mod_len != fp_len:
+            exact = {}
+            lower = {}
+            for m, fp in self.file_paths.items():
+                if not fp:
+                    continue
+                exact.setdefault(fp, m)
+                norm = fp.replace("\\", "/")
+                exact.setdefault(norm, m)
+                lower.setdefault(norm.lower(), m)
+            self._file_to_mod_cache = exact
+            self._file_to_mod_lower_cache = lower
+            self._file_to_mod_len = fp_len
+        if ignore_case:
+            return self._file_to_mod_lower_cache.get(filename.replace("\\", "/").lower(), "")
+        res = self._file_to_mod_cache.get(filename)
+        if res is None and normalize_sep:
+            res = self._file_to_mod_cache.get(filename.replace("\\", "/"))
+        return res or ""
+
+    def _memo_unparse(self, node: Optional[ast.AST]) -> str:
+        if node is None or not hasattr(ast, "unparse"):
+            return ""
+        memo = getattr(self, "_cascade_node_memo", None)
+        if memo is not None:
+            key = ("unparse", id(node))
+            entry = memo.get(key)
+            if entry is not None and entry[0] is node:
+                return entry[1]
+            res = ast.unparse(node)
+            memo[key] = (node, res)
+            return res
+        return ast.unparse(node)
+
+    def get_or_create_source(self, node: ast.AST, file_path: str, scope_id: str = "") -> SecurityNode:
+        loc = location(node, file_path)
+        existing = self._find_source_by_loc(loc)
         if existing is not None:
             return existing
         source_id = self.next_source_id()
@@ -9724,7 +9893,7 @@ class TaintTracker:
             metadata=source_meta
         )
         self.sources.append(source)
-        index.setdefault(loc, source)
+        self._source_loc_index.setdefault(loc, source)
         self._source_loc_index_len = len(self.sources)
         return source
 
@@ -16787,6 +16956,19 @@ class TaintTracker:
         """True for `base / "aliases.json"` or `os.path.join(d, listdir_item)` with no external taint."""
         if expr is None:
             return False
+        _memo = getattr(self, "_cascade_node_memo", None)
+        if _memo is not None:
+            _mkey = ("_c22fix", id(expr), scope_id, lineno, mod_name)
+            _ment = _memo.get(_mkey)
+            if _ment is not None and _ment[0] is expr:
+                return _ment[1]
+            _res = self._c22_is_fixed_filename_or_listdir_path_impl(expr, scope_id, lineno, mod_name)
+            _memo[_mkey] = (expr, _res)
+            return _res
+        return self._c22_is_fixed_filename_or_listdir_path_impl(expr, scope_id, lineno, mod_name)
+
+    def _c22_is_fixed_filename_or_listdir_path_impl(self, expr: ast.AST, scope_id: str = "",
+                                                    lineno: int = 0, mod_name: str = "") -> bool:
         if not mod_name and scope_id:
             mod_name = scope_module(scope_id)
         resolved = expr
@@ -17228,6 +17410,18 @@ class TaintTracker:
         return False
 
     def _c22_is_test_suite_or_cached_path(self, expr: ast.AST, scope_id: str, lineno: int, file_path: str = "", node: ast.AST = None) -> bool:
+        _memo = getattr(self, "_cascade_node_memo", None)
+        if _memo is not None and expr is not None:
+            _mkey = ("_c22tsp", id(expr), scope_id, lineno, file_path, id(node) if node is not None else 0)
+            _ment = _memo.get(_mkey)
+            if _ment is not None and _ment[0] is expr and _ment[1] is node:
+                return _ment[2]
+            _res = self._c22_is_test_suite_or_cached_path_impl(expr, scope_id, lineno, file_path, node)
+            _memo[_mkey] = (expr, node, _res)
+            return _res
+        return self._c22_is_test_suite_or_cached_path_impl(expr, scope_id, lineno, file_path, node)
+
+    def _c22_is_test_suite_or_cached_path_impl(self, expr: ast.AST, scope_id: str, lineno: int, file_path: str = "", node: ast.AST = None) -> bool:
         fn_lower = file_path.replace("\\", "/").lower()
         if "create_circleci_config.py" in fn_lower:
             return True
@@ -17929,23 +18123,35 @@ class TaintTracker:
         scope comes up empty and an explainable sink looks unexplained. Recovering the
         enclosing scope makes the record's own context usable again.
         """
+        _memo = getattr(self, "_cascade_node_memo", None)
+        _mkey = None
+        if _memo is not None and node is not None:
+            _mkey = ("_nes", id(node), scope_id)
+            _ment = _memo.get(_mkey)
+            if _ment is not None and _ment[0] is node:
+                return _ment[1]
         mod_name = scope_module(scope_id) if scope_id else ""
         current = getattr(node, "parent", None)
+        res = scope_id
         while current is not None:
             if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 candidate = f"{mod_name}:function:{current.name}"
                 if candidate in self.functions:
-                    return candidate
-                for known in self.functions:
-                    if mod_name and scope_module(known) != mod_name:
-                        continue
-                    if (known.endswith(f":function:{current.name}")
-                            or known.endswith(f".{current.name}")
-                            or known.endswith(f":function:{current.name}.")):
-                        return known
-                return scope_id
+                    res = candidate
+                    break
+                _cand_pool = self._ensure_funcs_by_mod().get(mod_name, ()) if mod_name else self.functions
+                _s1 = f":function:{current.name}"
+                _s2 = f".{current.name}"
+                _s3 = f":function:{current.name}."
+                for known in _cand_pool:
+                    if known.endswith(_s1) or known.endswith(_s2) or known.endswith(_s3):
+                        res = known
+                        break
+                break
             current = getattr(current, "parent", None)
-        return scope_id
+        if _mkey is not None:
+            _memo[_mkey] = (node, res)
+        return res
 
     def _read_subordinate_to_traversal(self, node: ast.Call, scope_id: str = "") -> bool:
         """True when an unbounded read is the second half of a traversal already reported.
@@ -18157,6 +18363,21 @@ class TaintTracker:
         as a function parameter or the result of an imported callable, is treated as
         attacker-controlled so the finding stays.
         """
+        if expr is None or depth > 8:
+            return False
+        _memo = getattr(self, "_cascade_node_memo", None)
+        if _memo is not None and depth == 0:
+            _mkey = ("_ucl", id(expr), scope_id, lineno)
+            _ment = _memo.get(_mkey)
+            if _ment is not None and _ment[0] is expr:
+                return _ment[1]
+            _res = self._has_untrusted_command_lineage_impl(expr, scope_id, lineno, depth)
+            _memo[_mkey] = (expr, _res)
+            return _res
+        return self._has_untrusted_command_lineage_impl(expr, scope_id, lineno, depth)
+
+    def _has_untrusted_command_lineage_impl(self, expr: Optional[ast.AST], scope_id: str = "",
+                                            lineno: int = 0, depth: int = 0) -> bool:
         if expr is None or depth > 8:
             return False
         if isinstance(expr, ast.Name):
@@ -21817,16 +22038,26 @@ class TaintTracker:
         import or HTTP server request taint is present."""
         if self.audit_all:
             return False
+        _memo = getattr(self, "_cascade_node_memo", None)
+        if _memo is not None and node is not None:
+            _mkey = ("_locli", id(node), file_path, scope_id, lineno)
+            _ment = _memo.get(_mkey)
+            if _ment is not None and _ment[0] is node:
+                return _ment[1]
+            _res = self._is_local_operator_cli_module_without_http_impl(file_path, node, scope_id, lineno)
+            _memo[_mkey] = (node, _res)
+            return _res
+        return self._is_local_operator_cli_module_without_http_impl(file_path, node, scope_id, lineno)
+
+    def _is_local_operator_cli_module_without_http_impl(self, file_path: str, node: Optional[ast.AST],
+                                                        scope_id: str = "", lineno: int = 0) -> bool:
         raw_mod = scope_module(scope_id) if scope_id else ""
         mod_name = self._c89_module_of(raw_mod) if raw_mod else ""
         fp = (file_path or (self.file_paths.get(mod_name, "") if mod_name else "") or "").replace("\\", "/").lower()
         if not fp or any(tok in fp for tok in CWE22_CORPUS_SHIELD_TOKENS):
             return False
         if not mod_name:
-            for m_cand, fp_cand in self.file_paths.items():
-                if (fp_cand or "").replace("\\", "/").lower() == fp:
-                    mod_name = m_cand
-                    break
+            mod_name = self._mod_for_file(fp, ignore_case=True)
         if scope_id and scope_id.endswith(":global") and isinstance(node, ast.AST) and mod_name:
             scope_id = self._node_enclosing_scope(node, f"{mod_name}:global")
         encl_fn = self.functions.get(scope_id) if scope_id else None
@@ -22023,6 +22254,20 @@ class TaintTracker:
         """True when a logger f-string or `%`-formatted call has NO unsanitized HTTP request taint."""
         if not isinstance(node, ast.Call):
             return False
+        _memo = getattr(self, "_cascade_node_memo", None)
+        if _memo is not None and taint is None:
+            _mkey = ("_c117fmt", id(node), id(target_expr) if target_expr is not None else 0, scope_id, lineno)
+            _ment = _memo.get(_mkey)
+            if _ment is not None and _ment[0] is node and _ment[1] is target_expr:
+                return _ment[2]
+            _res = self._c117_format_lacks_untrusted_taint_impl(node, target_expr, scope_id, lineno, taint)
+            _memo[_mkey] = (node, target_expr, _res)
+            return _res
+        return self._c117_format_lacks_untrusted_taint_impl(node, target_expr, scope_id, lineno, taint)
+
+    def _c117_format_lacks_untrusted_taint_impl(self, node: ast.Call, target_expr: Optional[ast.AST],
+                                                scope_id: str, lineno: int,
+                                                taint: Optional[TaintValue] = None) -> bool:
         args_to_check: List[ast.AST] = []
         is_fmt_call = False
         if node.args:
@@ -23540,9 +23785,7 @@ class TaintTracker:
 
         sink_line = sink.location.line_start if (sink and hasattr(sink, "location") and sink.location) else lineno
 
-        for guard in self.containment_guards:
-            if guard["var_name"] != var_name:
-                continue
+        for guard in self._ensure_guards_by_var().get(var_name, ()):
             if not (guard["scope_id"] == scope_id or scope_id.startswith(guard["scope_id"] + ".")):
                 continue
             is_early_exit = guard.get("guard_kind") == "early_exit"
@@ -23902,21 +24145,52 @@ class TaintTracker:
         need this set to keep dead branches silent.
         """
         dead: set = set()
+        _if_type = ast.If
+        _try_types = (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+        _match_type = getattr(ast, "Match", None)
+        _stmt_branch_types = (
+            ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+            ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith,
+        )
         for tree in self.modules.values():
-            for node in ast.walk(tree):
-                if not isinstance(node, ast.If):
-                    continue
-                if self._is_unreachable_test(node.test):
-                    unreachable = node.body
-                elif self._is_tautology_test(node.test):
-                    unreachable = node.orelse
-                else:
-                    continue
-                for stmt in unreachable:
-                    for descendant in ast.walk(stmt):
-                        dead.add(id(descendant))
-                if unreachable:
-                    tree.__dict__["_has_dead_nodes"] = True
+            stack = list(getattr(tree, "body", ()))
+            while stack:
+                node = stack.pop()
+                t = type(node)
+                if t is _if_type:
+                    if self._is_unreachable_test(node.test):
+                        unreachable = node.body
+                        live = node.orelse
+                    elif self._is_tautology_test(node.test):
+                        unreachable = node.orelse
+                        live = node.body
+                    else:
+                        unreachable = None
+                        stack.extend(node.orelse)
+                        stack.extend(node.body)
+                    if unreachable is not None:
+                        if unreachable:
+                            tree.__dict__["_has_dead_nodes"] = True
+                            for stmt in unreachable:
+                                for descendant in ast.walk(stmt):
+                                    dead.add(id(descendant))
+                        stack.extend(live)
+                elif t in _stmt_branch_types:
+                    orelse = getattr(node, "orelse", None)
+                    if orelse:
+                        stack.extend(orelse)
+                    stack.extend(node.body)
+                elif t in _try_types:
+                    if node.finalbody:
+                        stack.extend(node.finalbody)
+                    if node.orelse:
+                        stack.extend(node.orelse)
+                    for h in node.handlers:
+                        stack.extend(h.body)
+                    stack.extend(node.body)
+                elif _match_type is not None and t is _match_type:
+                    for c in node.cases:
+                        stack.extend(c.body)
         return dead
 
     def _in_dead_code(self, node: ast.AST) -> bool:
@@ -24286,9 +24560,7 @@ class TaintTracker:
                                     record = AssignmentRecord(target_name=comp_key, value_node=val_node, lineno=stmt.lineno, scope_id=scope_id, is_conditional=is_conditional)
                                     self.assignments_by_scope.setdefault((scope_id, comp_key), []).append(record)
                 if not isinstance(stmt.value, (ast.Constant, ast.Name)):
-                    self.scan_for_sinks(stmt.value, scope_id, stmt.lineno)
-                    self._collect_calls_in_expr(stmt.value, scope_id, stmt.lineno)
-                    self._collect_named_exprs(stmt.value, scope_id, stmt.lineno, is_conditional=is_conditional)
+                    self._scan_expr_phase2(stmt.value, scope_id, stmt.lineno, is_conditional=is_conditional)
                 # CWE-295: detect `session.verify = False` / `obj.verify = False`
                 for target in stmt.targets:
                     if (isinstance(target, ast.Attribute)
@@ -24321,9 +24593,7 @@ class TaintTracker:
                                 record = AssignmentRecord(target_name=comp_key, value_node=stmt.value, lineno=stmt.lineno, scope_id=scope_id, is_conditional=is_conditional)
                                 self.class_field_assignments.setdefault((cls_scope, comp_key), []).append(record)
                 if stmt.value and not isinstance(stmt.value, (ast.Constant, ast.Name)):
-                    self.scan_for_sinks(stmt.value, scope_id, stmt.lineno)
-                    self._collect_calls_in_expr(stmt.value, scope_id, stmt.lineno)
-                    self._collect_named_exprs(stmt.value, scope_id, stmt.lineno, is_conditional=is_conditional)
+                    self._scan_expr_phase2(stmt.value, scope_id, stmt.lineno, is_conditional=is_conditional)
             elif isinstance(stmt, ast.AugAssign):
                 # x += rhs: taint on rhs must propagate onto the existing target x.
                 # Model the Name target as `x <op> rhs` so that prior taint on x and
@@ -24363,14 +24633,10 @@ class TaintTracker:
                         cls_scope = self._get_enclosing_class_scope(scope_id)
                         if cls_scope:
                             self.instance_field_writes.setdefault((cls_scope, stmt.target.value.attr), []).append((stmt.lineno, stmt.value, scope_id))
-                self.scan_for_sinks(stmt.value, scope_id, stmt.lineno)
-                self._collect_calls_in_expr(stmt.value, scope_id, stmt.lineno)
+                self._scan_expr_phase2(stmt.value, scope_id, stmt.lineno, is_conditional=is_conditional)
                 self._record_container_mutation(stmt.value, scope_id, stmt.lineno)
-                self._collect_named_exprs(stmt.value, scope_id, stmt.lineno, is_conditional=is_conditional)
             elif isinstance(stmt, ast.If):
-                self.scan_for_sinks(stmt.test, scope_id, stmt.lineno)
-                self._collect_calls_in_expr(stmt.test, scope_id, stmt.lineno)
-                self._collect_named_exprs(stmt.test, scope_id, stmt.lineno, is_conditional=False)
+                self._scan_expr_phase2(stmt.test, scope_id, stmt.lineno, is_conditional=False)
                 # Dead-code pruning: a statically False test never enters its body, a
                 # statically True test never enters its else, and neither can register a guard.
                 test_dead = self._is_unreachable_test(stmt.test)
@@ -24526,13 +24792,9 @@ class TaintTracker:
                     self.collect_statements(stmt.orelse, scope_id=scope_id, is_conditional=True)
             elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
                 if isinstance(stmt, ast.While):
-                    self.scan_for_sinks(stmt.test, scope_id, stmt.lineno)
-                    self._collect_calls_in_expr(stmt.test, scope_id, stmt.lineno)
-                    self._collect_named_exprs(stmt.test, scope_id, stmt.lineno, is_conditional=False)
+                    self._scan_expr_phase2(stmt.test, scope_id, stmt.lineno, is_conditional=False)
                 else:
-                    self.scan_for_sinks(stmt.iter, scope_id, stmt.lineno)
-                    self._collect_calls_in_expr(stmt.iter, scope_id, stmt.lineno)
-                    self._collect_named_exprs(stmt.iter, scope_id, stmt.lineno, is_conditional=is_conditional)
+                    self._scan_expr_phase2(stmt.iter, scope_id, stmt.lineno, is_conditional=is_conditional)
                     targets = []
                     if isinstance(stmt.target, ast.Name):
                         targets.append(stmt.target.id)
@@ -24552,9 +24814,7 @@ class TaintTracker:
                 self.collect_statements(stmt.finalbody, scope_id=scope_id, is_conditional=False)
             elif isinstance(stmt, (ast.With, ast.AsyncWith)):
                 for item in stmt.items:
-                    self.scan_for_sinks(item.context_expr, scope_id, stmt.lineno)
-                    self._collect_calls_in_expr(item.context_expr, scope_id, stmt.lineno)
-                    self._collect_named_exprs(item.context_expr, scope_id, stmt.lineno, is_conditional=is_conditional)
+                    self._scan_expr_phase2(item.context_expr, scope_id, stmt.lineno, is_conditional=is_conditional)
                     if item.optional_vars:
                         targets = []
                         if isinstance(item.optional_vars, ast.Name):
@@ -24607,18 +24867,14 @@ class TaintTracker:
                             lineno=stmt.lineno,
                             scope_id=scope_id
                         ))
-                    self.scan_for_sinks(stmt.value, scope_id, stmt.lineno)
-                    self._collect_calls_in_expr(stmt.value, scope_id, stmt.lineno)
-                    self._collect_named_exprs(stmt.value, scope_id, stmt.lineno, is_conditional=is_conditional)
+                    self._scan_expr_phase2(stmt.value, scope_id, stmt.lineno, is_conditional=is_conditional)
             elif isinstance(stmt, ast.Expr):
                 if isinstance(stmt.value, ast.Constant):
                     continue
                 if isinstance(stmt.value, (ast.Yield, ast.YieldFrom)):
                     self.returns_by_scope.setdefault(scope_id, []).append(stmt.value)
                 self._record_container_mutation(stmt.value, scope_id, stmt.lineno)
-                self.scan_for_sinks(stmt.value, scope_id, stmt.lineno)
-                self._collect_calls_in_expr(stmt.value, scope_id, stmt.lineno)
-                self._collect_named_exprs(stmt.value, scope_id, stmt.lineno, is_conditional=is_conditional)
+                self._scan_expr_phase2(stmt.value, scope_id, stmt.lineno, is_conditional=is_conditional)
 
     def _record_container_mutation(self, expr: ast.AST, scope_id: str, lineno: int):
         """Record `container.append/extend/insert/add/update(x)` so a later
@@ -24706,6 +24962,104 @@ class TaintTracker:
         if not results:
             return None
         return self.merge_taints(results, f"{cls_scope}:{attr}:field_writes")
+
+    def _scan_expr_phase2(self, expr: ast.AST, scope_id: str, lineno: int, is_conditional: bool = False):
+        """Single BFS pass replacing three separate `ast.walk(expr)` passes per expression."""
+        if not expr or type(expr) in (ast.Constant, ast.Name):
+            return
+        mod_name = scope_module(scope_id) if scope_id else ""
+        file_path = self.file_paths.get(mod_name, "unknown.py")
+        calls: list[ast.Call] = []
+        expr_events: list[ast.AST] = []
+        named_exprs: list[ast.NamedExpr] = []
+        q = deque([expr])
+        _pop = q.popleft
+        _append = q.append
+        _ast_cls = ast.AST
+        _leaf_types = (ast.Constant, ast.Name, ast.Load, ast.Store, ast.Del)
+        _call_t = ast.Call
+        _assign_t = ast.Assign
+        _named_t = ast.NamedExpr
+        while q:
+            sub = _pop()
+            ts = type(sub)
+            if ts is _call_t:
+                calls.append(sub)
+                expr_events.append(sub)
+            elif ts is _assign_t:
+                expr_events.append(sub)
+            elif ts is _named_t:
+                named_exprs.append(sub)
+            if ts in _leaf_types:
+                continue
+            for fname in sub._fields:
+                val = getattr(sub, fname, None)
+                if isinstance(val, _ast_cls):
+                    _append(val)
+                elif type(val) is list:
+                    for item in val:
+                        if isinstance(item, _ast_cls):
+                            _append(item)
+
+        if calls:
+            for subnode in calls:
+                if self._in_dead_code(subnode):
+                    continue
+                call_lineno = getattr(subnode, "lineno", lineno)
+                if self.is_sink_call(subnode, scope_id, call_lineno):
+                    try:
+                        canon_name = self.resolve_canonical_name(subnode.func, scope_id)
+                    except RecursionError:
+                        canon_name = (getattr(subnode.func, "id", None)
+                                      or getattr(subnode.func, "attr", None))
+                    canon_name = canon_name or dotted_name(subnode.func) or ""
+                    if not self.check_sink_safety(subnode, canon_name, scope_id):
+                        sink_node = self.get_or_create_sink(subnode, file_path, scope_id)
+                        self.sink_records.append(SinkRecord(node=subnode, security_node=sink_node, lineno=call_lineno, scope_id=scope_id))
+                        if sink_node.metadata.get("cwe") != "CWE-295" and self._has_disabled_ssl(subnode, scope_id):
+                            ssl_sink = self.get_or_create_sink(subnode, file_path, scope_id, force_cwe="CWE-295")
+                            self.sink_records.append(SinkRecord(node=subnode, security_node=ssl_sink, lineno=call_lineno, scope_id=scope_id))
+
+        if expr_events:
+            call_lineno = lineno
+            for subnode in expr_events:
+                if type(subnode) is _call_t:
+                    for kw in subnode.keywords:
+                        if kw.arg is None:
+                            kw_repr = ast.unparse(kw.value) if hasattr(ast, "unparse") else ""
+                            if any(src in kw_repr for src in ("request.POST", "request.data", "request.GET")):
+                                sink_node = self.get_or_create_sink(subnode, file_path, scope_id, force_cwe="CWE-915")
+                                self.sink_records.append(SinkRecord(node=subnode, security_node=sink_node, lineno=call_lineno, scope_id=scope_id))
+                    self.raw_calls.append((subnode, scope_id, getattr(subnode, "lineno", lineno)))
+                else:
+                    for t in subnode.targets:
+                        t_name = getattr(t, "id", "")
+                        if t_name.upper() in {"SECRET_KEY", "JWT_SECRET", "PRIVATE_KEY", "API_SECRET"}:
+                            if isinstance(subnode.value, ast.Constant) and isinstance(subnode.value.value, str):
+                                if len(subnode.value.value) >= 8:
+                                    s_node = self.get_or_create_sink(subnode, file_path, scope_id, force_cwe="CWE-321")
+                                    self.sink_records.append(SinkRecord(node=subnode, security_node=s_node, lineno=call_lineno, scope_id=scope_id))
+                        if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name):
+                            if "response" in t.value.id.lower() or "header" in t.value.id.lower():
+                                val_repr = ast.unparse(subnode.value) if hasattr(ast, "unparse") else ""
+                                if any(src in val_repr for src in ("request.", "GET", "POST", "data")):
+                                    s_node = self.get_or_create_sink(subnode, file_path, scope_id, force_cwe="CWE-93")
+                                    self.sink_records.append(SinkRecord(node=subnode, security_node=s_node, lineno=call_lineno, scope_id=scope_id))
+
+        if named_exprs:
+            for subnode in named_exprs:
+                if isinstance(subnode.target, ast.Name):
+                    t_lineno = getattr(subnode, "lineno", lineno)
+                    record = AssignmentRecord(
+                        target_name=subnode.target.id,
+                        value_node=subnode.value,
+                        lineno=t_lineno,
+                        scope_id=scope_id,
+                        is_conditional=is_conditional
+                    )
+                    self.assignments_by_scope.setdefault((scope_id, subnode.target.id), []).append(record)
+                    if scope_id in self.classes:
+                        self.class_field_assignments.setdefault((scope_id, subnode.target.id), []).append(record)
 
     def scan_for_sinks(self, expr: ast.AST, scope_id: str, lineno: int):
         mod_name = scope_module(scope_id)
@@ -24895,6 +25249,20 @@ class TaintTracker:
         return False
 
     def resolve_expression(self, node: ast.AST, sink: SecurityNode, scope_id: str, current_lineno: int, visited: Optional[set[str]] = None, call_context: Optional[dict[str, TaintValue]] = None) -> TaintValue:
+        if isinstance(node, ast.Constant):
+            return TaintValue(state=TaintState.CLEAN, confidence=1.0, last_operation="constant")
+        _memo = getattr(self, "_cascade_node_memo", None)
+        if _memo is not None and not visited and not call_context and node is not None:
+            _mkey = ("resolve_expr", id(node), scope_id, current_lineno, id(sink) if sink is not None else 0)
+            _ment = _memo.get(_mkey)
+            if _ment is not None and _ment[0] is node:
+                return _ment[1]
+            _res = self._resolve_expression_impl(node, sink, scope_id, current_lineno, visited, call_context)
+            _memo[_mkey] = (node, _res)
+            return _res
+        return self._resolve_expression_impl(node, sink, scope_id, current_lineno, visited, call_context)
+
+    def _resolve_expression_impl(self, node: ast.AST, sink: SecurityNode, scope_id: str, current_lineno: int, visited: Optional[set[str]] = None, call_context: Optional[dict[str, TaintValue]] = None) -> TaintValue:
         if visited is None: visited = set()
         if call_context is None: call_context = {}
         mod_name = scope_module(scope_id)
@@ -24996,17 +25364,17 @@ class TaintTracker:
             norm_attr = canon_attr[6:] if (canon_attr and canon_attr.startswith("flask.")) else canon_attr
             if norm_attr in ("request.data", "request.json", "request.query_string", "request.body", "request.META", "request.FILES") or (attr_name in ("request.data", "request.json", "request.query_string", "request.body", "request.META", "request.FILES")):
                 loc = location(node, file_name)
-                for existing in self.sources:
-                    if existing.location == loc:
-                        src_pn = self.create_proof_node(
-                            step_index=0,
-                            node_type=ProofNodeType.SOURCE,
-                            file_path=file_name,
-                            node=node,
-                            symbol=norm_attr,
-                            scope_id=scope_id
-                        )
-                        return TaintValue(state=TaintState.TAINTED, source_id=existing.id, confidence=1.0, path=[existing.id], last_operation=norm_attr, proof_nodes=[src_pn], proof_edges=[])
+                existing = self._find_source_by_loc(loc)
+                if existing is not None:
+                    src_pn = self.create_proof_node(
+                        step_index=0,
+                        node_type=ProofNodeType.SOURCE,
+                        file_path=file_name,
+                        node=node,
+                        symbol=norm_attr,
+                        scope_id=scope_id
+                    )
+                    return TaintValue(state=TaintState.TAINTED, source_id=existing.id, confidence=1.0, path=[existing.id], last_operation=norm_attr, proof_nodes=[src_pn], proof_edges=[])
                 source_id = self.next_source_id()
                 src = SecurityNode(id=source_id, node_type=NodeType.SOURCE, symbol=norm_attr, operation="HTTP_BODY_ACCESS", location=loc, metadata={"source_type": "USER_CONTROLLED"})
                 self.sources.append(src)
@@ -26059,17 +26427,17 @@ class TaintTracker:
                     else "HTTP_BODY_PARAMETER_ACCESS" if is_req_data
                     else "HTTP_PARAMETER_ACCESS"
                 )
-                for existing in self.sources:
-                    if existing.location == loc:
-                        src_pn = self.create_proof_node(
-                            step_index=0,
-                            node_type=ProofNodeType.SOURCE,
-                            file_path=file_name,
-                            node=node,
-                            symbol=f"{norm_val}[]",
-                            scope_id=scope_id
-                        )
-                        return TaintValue(state=target_state, source_id=existing.id, confidence=target_conf, path=[existing.id], last_operation=f"{norm_val}[]", proof_nodes=[src_pn], proof_edges=[])
+                existing = self._find_source_by_loc(loc)
+                if existing is not None:
+                    src_pn = self.create_proof_node(
+                        step_index=0,
+                        node_type=ProofNodeType.SOURCE,
+                        file_path=file_name,
+                        node=node,
+                        symbol=f"{norm_val}[]",
+                        scope_id=scope_id
+                    )
+                    return TaintValue(state=target_state, source_id=existing.id, confidence=target_conf, path=[existing.id], last_operation=f"{norm_val}[]", proof_nodes=[src_pn], proof_edges=[])
                 source_id = self.next_source_id()
                 src_meta = {"source_type": "USER_CONTROLLED"}
                 if is_req_data:
@@ -26511,6 +26879,28 @@ class TaintTracker:
         depth: int = 0,
         # 50 recursive frames: typical real-world paths are < 20 hops (~2 frames each) and
         # resolve fully, while a runaway chain is cut far below Python's ~1000-frame limit.
+        max_depth: int = 50
+    ) -> ProvenanceValue:
+        _memo = getattr(self, "_cascade_node_memo", None)
+        if _memo is not None and depth == 0 and not visited and not call_context and node is not None:
+            _mkey = ("resolve_path", id(node), scope_id, current_lineno, id(sink) if sink is not None else 0, max_depth)
+            _ment = _memo.get(_mkey)
+            if _ment is not None and _ment[0] is node:
+                return _ment[1]
+            _res = self._resolve_path_provenance_impl(node, sink, scope_id, current_lineno, visited, call_context, depth, max_depth)
+            _memo[_mkey] = (node, _res)
+            return _res
+        return self._resolve_path_provenance_impl(node, sink, scope_id, current_lineno, visited, call_context, depth, max_depth)
+
+    def _resolve_path_provenance_impl(
+        self,
+        node: ast.AST,
+        sink: SecurityNode,
+        scope_id: str,
+        current_lineno: int,
+        visited: Optional[set[str]] = None,
+        call_context: Optional[dict[str, ProvenanceValue]] = None,
+        depth: int = 0,
         max_depth: int = 50
     ) -> ProvenanceValue:
         if depth >= max_depth:
@@ -28696,6 +29086,9 @@ class TaintTracker:
         has_cluster3_wtf_csrf_assign = False
         has_cluster3_func = False
         has_local_taint_source_signal = bool(import_tokens_lower & _CASCADE_SOURCE_IMPORTS)
+        has_log_call = False
+        has_http_scheme_str = False
+        has_c117_endpoint_signal = False
 
         for node in self._reachable_nodes(tree):
             ntype = type(node)
@@ -28721,12 +29114,22 @@ class TaintTracker:
                         call_roots_lower.add(root_l)
                         if not has_local_taint_source_signal and root_l in _CASCADE_SOURCE_ROOTS:
                             has_local_taint_source_signal = True
+                        if not has_log_call and attr in LOG_SINK_METHODS:
+                            if (root_l in ("logger", "logging", "log")
+                                    or root_l.endswith("_logger")
+                                    or (type(func.value) is ast.Attribute and func.value.attr.lower() == "logger")):
+                                has_log_call = True
+                    elif (not has_log_call and attr in LOG_SINK_METHODS
+                            and type(func.value) is ast.Attribute and func.value.attr.lower() == "logger"):
+                        has_log_call = True
                 elif type(func) is ast.Name:
                     fid = func.id
                     call_names.add(fid)
                     leaf_l = fid.lower()
                     call_leaves_lower.add(leaf_l)
                     call_roots_lower.add(leaf_l)
+                    if fid == "print":
+                        has_log_call = True
                     if not has_local_taint_source_signal and (
                             leaf_l in _CASCADE_SOURCE_LEAVES or leaf_l in _CASCADE_SOURCE_ROOTS):
                         has_local_taint_source_signal = True
@@ -28810,11 +29213,15 @@ class TaintTracker:
                             has_cluster3_func = True
                         if isinstance(dec, ast.Call) and d_leaf in CLUSTER2_ROUTE_DECORATOR_SEGMENTS:
                             has_cluster2_route_deco = True
-                        if not has_local_taint_source_signal and (
-                                d_leaf in WEB_HANDLER_DECORATOR_SEGMENTS
-                                or d_leaf in FASTAPI_ROUTE_DECORATOR_SEGMENTS
+                        if d_leaf in WEB_HANDLER_DECORATOR_SEGMENTS:
+                            has_c117_endpoint_signal = True
+                            has_local_taint_source_signal = True
+                        elif not has_local_taint_source_signal and (
+                                d_leaf in FASTAPI_ROUTE_DECORATOR_SEGMENTS
                                 or d_leaf in ENTERPRISE_ROUTE_DECORATOR_SEGMENTS):
                             has_local_taint_source_signal = True
+                if not has_c117_endpoint_signal and node.args.args and any(a.arg == "request" for a in node.args.args):
+                    has_c117_endpoint_signal = True
                 if not has_local_taint_source_signal:
                     args_obj = node.args
                     for a in (*getattr(args_obj, "posonlyargs", ()), *args_obj.args, *getattr(args_obj, "kwonlyargs", ())):
@@ -28863,6 +29270,11 @@ class TaintTracker:
                             or any(isinstance(c, ast.Constant) and isinstance(c.value, str)
                                    for c in node.comparators)):
                         has_batch3a_compare = True
+            elif ntype is ast.Constant:
+                if not has_http_scheme_str:
+                    _cval = node.value
+                    if isinstance(_cval, str) and len(_cval) >= 7 and _cval[:7].lower() == CLEARTEXT_SCHEME_PREFIX:
+                        has_http_scheme_str = True
             elif ntype is ast.Dict:
                 if not has_dict_verify_sig and any(
                         isinstance(k, ast.Constant) and k.value == "verify_signature"
@@ -28917,6 +29329,9 @@ class TaintTracker:
             has_cluster3_wtf_csrf_assign=has_cluster3_wtf_csrf_assign,
             has_cluster3_func=has_cluster3_func,
             has_local_taint_source_signal=has_local_taint_source_signal,
+            has_log_call=has_log_call,
+            has_http_scheme_str=has_http_scheme_str,
+            has_c117_endpoint_signal=has_c117_endpoint_signal,
         )
         tree.__dict__["_cached_gate_facts"] = facts
         return facts
@@ -29353,7 +29768,7 @@ class TaintTracker:
                 continue
             if not self._blindspot_is_dynamic_command(node.args[0], table, node.lineno):
                 continue
-            _c78_mod = next((m for m, fp in self.file_paths.items() if fp == filename), "")
+            _c78_mod = self._mod_for_file(filename)
             if _c78_mod and self._c78_is_build_or_install_script(_c78_mod, node, f"{_c78_mod}:global", node.lineno):
                 continue
             if self._blindspot_line_suppressed(source_lines, node):
@@ -29366,17 +29781,19 @@ class TaintTracker:
 
     # ── 2. CWE-532: credential value written into a log line or stdout ─────────────
     def _collect_cwe532_logging_leaks(self, tree, filename, source_lines, module=""):
-        func_ranges = [
-            (func.lineno, getattr(func, "end_lineno", None) or func.lineno)
-            for func in self._module_nodes_of_types(
-                tree, (ast.FunctionDef, ast.AsyncFunctionDef))
-        ]
+        func_ranges = None
         if not module:
-            module = next((mod for mod, path in self.file_paths.items() if path == filename), "")
+            module = self._mod_for_file(filename)
         for node in self._module_calls(tree):
             if not isinstance(node, ast.Call):
                 continue
-            if not self._blindspot_is_log_call(node, func_ranges):
+            _fn532 = node.func
+            if isinstance(_fn532, ast.Name) and _fn532.id == "print":
+                if func_ranges is None:
+                    func_ranges = [(start, end) for start, end, _params in self._memo_function_ranges(tree)]
+                if not self._blindspot_is_log_call(node, func_ranges):
+                    continue
+            elif not self._blindspot_is_log_call(node, ()):
                 continue
             if len(node.args) == 1 and isinstance(node.args[0], ast.Constant) and not node.keywords:
                 continue
@@ -30383,7 +30800,7 @@ class TaintTracker:
                 or fp94_low.startswith("tools/")
             )
         )
-        _mod94 = next((m for m, fp in self.file_paths.items() if fp == filename), "")
+        _mod94 = self._mod_for_file(filename)
         table = self._memo_assignment_map(tree)
         # This pass runs first in the module's blindspot iteration, so it builds the handle->open()
         # map from the module's cached walk; the CWE-312 pass, which asks for the same structure for
@@ -31720,7 +32137,7 @@ class TaintTracker:
         """
         table = self._memo_assignment_map(tree)
         func_ranges = [(start, end) for start, end, _params in self._memo_function_ranges(tree)]
-        _c117_mod = next((m for m, fp in self.file_paths.items() if fp == filename), "")
+        _c117_mod = self._mod_for_file(filename)
         _c117_is_corpus = any(tok in filename.replace("\\", "/") for tok in CWE22_CORPUS_SHIELD_TOKENS)
         _c117_has_web_fw = self._module_has_web_framework_import(_c117_mod) if _c117_mod else False
         endpoints = [
@@ -32122,7 +32539,7 @@ class TaintTracker:
         for node in ast.walk(handler):
             if not isinstance(node, ast.Call) or not self._blindspot_is_log_call(node, func_ranges):
                 continue
-            _eh_mod = next((m for m, fp in self.file_paths.items() if fp == filename), "")
+            _eh_mod = self._mod_for_file(filename)
             _eh_scope = self._node_enclosing_scope(node, f"{_eh_mod}:global" if _eh_mod else "")
             if _eh_scope and self._c117_is_local_cli_option_log(node, None, _eh_scope, filename):
                 continue
@@ -33010,7 +33427,7 @@ class TaintTracker:
                 disabled = False
             if not disabled or self._blindspot_line_suppressed(source_lines, node, cwe="CWE-79"):
                 continue
-            mod_name = next((m for m, p in self.file_paths.items() if p == filename), "")
+            mod_name = self._mod_for_file(filename)
             scope_id = f"{mod_name}:global" if mod_name else ""
             if not (self._cwe79_module_has_http_web_framework(mod_name)
                     or self._cwe79_jinja_targets_html_xml(node, scope_id, node.lineno)):
@@ -33469,7 +33886,7 @@ class TaintTracker:
         and a formatting operation whose hole is itself a constant all stay silent.
         """
         if not module:
-            module = next((mod for mod, path in self.file_paths.items() if path == filename), "")
+            module = self._mod_for_file(filename)
         if not module:
             return
         # One module at a time: this cache never outlives a single collector call.
@@ -48174,6 +48591,13 @@ class TaintTracker:
 
     def _cdp_enclosing_func(self, node, scope_id):
         """Resolve the enclosing FunctionDef for a cascade record, repairing a :global scope."""
+        _memo = getattr(self, "_cascade_node_memo", None)
+        _mkey = None
+        if _memo is not None and isinstance(node, ast.AST):
+            _mkey = ("_cef", id(node), scope_id)
+            _ment = _memo.get(_mkey)
+            if _ment is not None and _ment[0] is node:
+                return _ment[1]
         mod_name = scope_module(scope_id) if scope_id else ""
         if scope_id and scope_id.endswith(":global") and isinstance(node, ast.AST) and mod_name:
             scope_id = self._node_enclosing_scope(node, f"{self._c89_module_of(mod_name)}:global")
@@ -48185,7 +48609,10 @@ class TaintTracker:
                     fn = cur
                     break
                 cur = getattr(cur, "parent", None)
-        return fn, scope_id
+        res = (fn, scope_id)
+        if _mkey is not None:
+            _memo[_mkey] = (node, res)
+        return res
 
     def _cdp_http_reaches(self, node, target_expr, scope_id, lineno, fn) -> bool:
         """True when proven HTTP request input (`request.*`, route params) reaches the sink operand
@@ -48279,7 +48706,7 @@ class TaintTracker:
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "execute":
                 _t89 = self.modules.get(mod_name or "") or self.modules.get(self._c89_module_of(mod_name or ""))
                 _has_db89 = bool(_t89 is not None and any(isinstance(im, (ast.Import, ast.ImportFrom)) and any(db in ((im.module or "") if isinstance(im, ast.ImportFrom) else " ".join(a.name for a in im.names)).lower() for db in ("sql","sqlite","psycopg","mysql","odbc","oracle","asyncpg","peewee","duckdb","django.db","databases","dbapi","snowflake","bigquery","clickhouse","trino","pyhive","pymongo")) for im in self._module_nodes(_t89)))
-                _s89 = ast.unparse(node).upper() if hasattr(ast, "unparse") else ""
+                _s89 = self._memo_unparse(node).upper()
                 _rc89 = (dotted_name(node.func.value) or "").rsplit(".",1)[-1].lower()
                 _has_web89 = self._module_has_web_server_import(mod_name or "")
                 if not _has_db89 and _rc89 not in ("cursor","cur","conn","connection","db","engine","tx","txn") and (not _has_web89 or not self._expr_has_proven_external_taint(target_expr, scope_id, lineno, sink=sink)) and not any(kw in _s89 for kw in ("SELECT ","INSERT ","UPDATE ","DELETE ","CREATE ","DROP ","ALTER ")): return True
@@ -48295,14 +48722,14 @@ class TaintTracker:
         if cwe == "CWE-601":
             if target_expr is None: return True
             _sb601 = ("get_safe_redirect_to","get_safe_url","get_download_redirect_url","resolve_activeorg_redirect_url","resolve_redirect_url","url_for","reverse","reverse_lazy","resolve_url","get_url_for_index","get_url_for_login","get_login_redirect","get_redirect_url","safe_redirect","validate_redirect","sanitize_url","iri_to_uri","get_absolute_url","get_login_url","get_success_url","_get_referer_qs","get_next_url","append_url_query_string","construct_link_with_query","get_not_2fa_compliant_url")
-            _t601 = ast.unparse(target_expr) if hasattr(ast, "unparse") else ""
+            _t601 = self._memo_unparse(target_expr)
             if any(tok+"(" in _t601 for tok in _sb601) and " or " not in _t601: return True
             if isinstance(target_expr, ast.Call) and (dotted_name(target_expr.func) or "").rsplit(".",1)[-1] == "urljoin" and len(target_expr.args) >= 2 and not self._c601_has_raw_http_redirect_input(target_expr.args[0], scope_id, lineno) and not self._c601_has_raw_http_redirect_input(target_expr.args[1], scope_id, lineno): return True
             if isinstance(target_expr, ast.Name) and scope_id:
                 _r601 = _assignment_records(self.assignments_by_scope, target_expr.id, scope_id, lineno)
                 if _r601 and any(any(tok+"(" in (ast.unparse(r.value_node) if hasattr(ast, "unparse") else "") for tok in _sb601) for r in _r601) and not any(self._c601_has_raw_http_redirect_input(r.value_node, r.scope_id, r.lineno) for r in _r601 if r.value_node is not None): return True
             if isinstance(target_expr, ast.JoinedStr) and target_expr.values and isinstance(target_expr.values[0], ast.Constant) and isinstance(target_expr.values[0].value, str) and target_expr.values[0].value.startswith("/") and not target_expr.values[0].value.startswith("//"): return True
-            _fn601 = ast.unparse(fn) if (fn is not None and hasattr(ast, "unparse")) else ""
+            _fn601 = self._memo_unparse(fn)
             if _fn601 and any(tok+"(" in _fn601 for tok in ("_allow_redirect","allow_redirect","is_safe_url","url_has_allowed_host_and_scheme","get_safe_redirect_to","get_safe_url","is_safe_redirect","is_allowed_redirect","validate_next_url","is_valid_redirect","is_valid_redirect_url","validate_redirect_url","is_local_url","is_same_origin")): return True
             if self._c601_has_raw_http_redirect_input(target_expr, scope_id, lineno): return False
             static = _eval_static_constant(target_expr, self.assignments_by_scope, scope_id, lineno)
@@ -48315,7 +48742,7 @@ class TaintTracker:
                 _rc312 = (dotted_name(node.func.value) or "").rsplit(".",1)[-1].lower()
                 _cv312 = (self.resolve_canonical_name(node.func, scope_id) or "").lower()
                 if _rc312 in ("st","streamlit","console","stdout","stderr") or _cv312.startswith("streamlit."): return True
-                _fs312 = (ast.unparse(fn) if (fn is not None and hasattr(ast, "unparse")) else ast.unparse(node)).lower()
+                _fs312 = self._memo_unparse(fn if fn is not None else node).lower()
                 if not any(tok in _fs312 for tok in ("password","passwd","secret","token","api_key","apikey","credential","private_key","fernet","auth","cookie","session","self.get(","config.get(","conf.get(","os.environ")): return True
             if self._cdp_http_reaches(node, target_expr, scope_id, lineno, fn):
                 return False
@@ -48366,27 +48793,34 @@ class TaintTracker:
             if isinstance(node, ast.Call) and any(kw.arg and (kw.arg.lower() in ("code","token","key","uuid","secret","badge_key","ping_key","confirmation_key","activation_key") or kw.arg.lower().endswith(("_key","_token","_code","_secret","_uuid","_hash","_signature","__ping_key","__badge_key"))) for kw in node.keywords): return True
             if any(tok in _fn862 for tok in ("webhook","unauthed","device_code","refresh_token","unsubscribe","registration","signup","oauth","badge","ping_by_","bounces","avatar","embed","access_token","post_process")) or _fn862 == "dispatch" or _fn862 in ("process_request","process_view","process_response","process_exception","clean","get_serializer_context","get_serializer_class","get_queryset","has_permission","has_object_permission","authenticate") or _fn862.startswith(("clean_","filter_","_")) or _fn862.endswith(("_core","_helper")): return True
             if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                if fn.returns is not None and (ast.unparse(fn.returns) if hasattr(ast, "unparse") else "").strip().split("[")[0] in ("None","str","int","bool","dict","list","tuple","set","float"): return True
+                if fn.returns is not None and self._memo_unparse(fn.returns).strip().split("[")[0] in ("None","str","int","bool","dict","list","tuple","set","float"): return True
                 _p862 = {a.arg.lower() for a in (list(fn.args.posonlyargs)+list(fn.args.args)+list(fn.args.kwonlyargs))}
                 if _p862 & {"signed_token","signed_code","oauth_token"}: return True
                 for _d862 in fn.decorator_list:
-                    _ds862 = ast.unparse(_d862).lower() if hasattr(ast, "unparse") else ""
+                    _ds862 = self._memo_unparse(_d862).lower()
                     if any(tok in _ds862 for tok in ("login_required","permission_required","user_passes_test","staff_member_required","superuser_required","authenticated_","require_","authorize","webhook_view","shared_task",".task","@task","celery")): return True
-                _fsrc862 = ast.unparse(fn) if hasattr(ast, "unparse") else ""
+                _fsrc862 = self._memo_unparse(fn)
                 if any(tok in _fsrc862 for tok in ("is_authenticated","has_perm","has_permission","check_perm","PermissionDenied","HttpResponseForbidden","AuthenticationFailed","check_object_permissions","check_access","make_token(","check_token(","verify_token(","compare_digest(","verify_signature(","get_integration_from_jwt(","decode_jwt(","verify_jwt(","validate_token(","authenticate_request(","verify_webhook(")): return True
             _t862 = self.modules.get(mod_name or "") or self.modules.get(self._c89_module_of(mod_name or ""))
             if _t862 is not None and fn is not None:
                 _enc_cls_862 = getattr(fn, "parent", None)
-                _cls_cands_862 = [_enc_cls_862] if isinstance(_enc_cls_862, ast.ClassDef) else [
-                    _c for _c in ast.walk(_t862)
-                    if isinstance(_c, ast.ClassDef) and any(
-                        isinstance(_m862, (ast.FunctionDef, ast.AsyncFunctionDef)) and _m862.name == fn.name and _m862.lineno == fn.lineno
-                        for _m862 in _c.body
-                    )
-                ]
+                if isinstance(_enc_cls_862, ast.ClassDef):
+                    _cls_cands_862 = [_enc_cls_862]
+                else:
+                    _cls_list_862 = _t862.__dict__.get("_tcs_c862_classes")
+                    if _cls_list_862 is None:
+                        _cls_list_862 = [_c for _c in self._module_nodes(_t862) if isinstance(_c, ast.ClassDef)]
+                        _t862.__dict__["_tcs_c862_classes"] = _cls_list_862
+                    _cls_cands_862 = [
+                        _c for _c in _cls_list_862
+                        if any(
+                            isinstance(_m862, (ast.FunctionDef, ast.AsyncFunctionDef)) and _m862.name == fn.name and _m862.lineno == fn.lineno
+                            for _m862 in _c.body
+                        )
+                    ]
                 for _c862 in _cls_cands_862:
                     for _cd862 in _c862.decorator_list:
-                        _cds862 = ast.unparse(_cd862).lower() if hasattr(ast, "unparse") else ""
+                        _cds862 = self._memo_unparse(_cd862).lower()
                         if any(tok in _cds862 for tok in ("login_required","permission_required","user_passes_test","staff_member_required","superuser_required","authenticated_","require_","authorize","webhook_view")): return True
                     for _b862 in _c862.bases:
                         _bn862 = _b862.id if isinstance(_b862, ast.Name) else (_b862.attr if isinstance(_b862, ast.Attribute) else "")
@@ -48403,19 +48837,19 @@ class TaintTracker:
                     return True
 
         if cwe == "CWE-704":
-            _ns704 = ast.unparse(node) if (isinstance(node, ast.AST) and hasattr(ast, "unparse")) else ""
+            _ns704 = self._memo_unparse(node) if isinstance(node, ast.AST) else ""
             if ((isinstance(node, ast.Call) and (dotted_name(node.func) or "") == "bool") or (isinstance(target_expr, ast.Call) and (dotted_name(target_expr.func) or "") == "bool") or ("bool(" in _ns704 and "float(" not in _ns704 and "Decimal(" not in _ns704)): return True
             if isinstance(target_expr, ast.Call) and (dotted_name(target_expr.func) or "").rsplit(".", 1)[-1] in ("time", "monotonic", "perf_counter", "len"): return True
-            _fsrc704 = ast.unparse(fn) if (fn is not None and hasattr(ast, "unparse")) else ""
+            _fsrc704 = self._memo_unparse(fn)
             if _fsrc704 and any(tok in _fsrc704 for tok in ("isnan(", "isfinite(")): return True
             if self._c601_has_raw_http_redirect_input(target_expr, scope_id, lineno): return False
             _fn704 = (getattr(fn, "name", "") or "").lower()
             if any(tok in _fn704 for tok in ("bill","payment","transfer","amount","price","balance","invoice","refund","payout","withdraw","deposit","wallet","checkout")): return False
             return True
         if cwe == "CWE-209":
-            _src209 = ast.unparse(fn if fn is not None else node) if hasattr(ast, "unparse") else ""
+            _src209 = self._memo_unparse(fn if fn is not None else node)
             if any(tok in _src209 for tok in ("traceback","format_exc","print_exc","format_exception","exc_info","__traceback__","repr(")): return False
-            _nt209 = ast.unparse(node) if (isinstance(node, ast.AST) and hasattr(ast, "unparse")) else ""
+            _nt209 = self._memo_unparse(node) if isinstance(node, ast.AST) else ""
             if any(tok in _nt209 for tok in ("json_response","json_error","JsonResponse","Response(","HttpResponseBadRequest")): return True
             if not self._module_has_web_server_import(mod_name or "") and "HttpResponse" not in _nt209: return True
             if isinstance(node, ast.Call) and (dotted_name(node.func) or "").rsplit(".",1)[-1] == "render" and "str(" not in _nt209 and ".args" not in _nt209: return True
@@ -48425,8 +48859,8 @@ class TaintTracker:
             if not any(tok in _nt798 for tok in ("sk_live_","pk_live_","ghp_","gho_","github_pat_","AKIA","ASIA","eyJ","-----BEGIN","admin123","password123")): return True
             return False
         if cwe == "CWE-327":
-            _src327 = ast.unparse(fn if fn is not None else node).lower() if hasattr(ast, "unparse") else ""
-            _nt327 = ast.unparse(node).lower() if (isinstance(node, ast.AST) and hasattr(ast, "unparse")) else ""
+            _src327 = self._memo_unparse(fn if fn is not None else node).lower()
+            _nt327 = self._memo_unparse(node).lower() if isinstance(node, ast.AST) else ""
             if "usedforsecurity=false" in _nt327: return True
             if any(h in _nt327 for h in ("md5", "sha1")) and not any(tok in _src327 for tok in ("password", "passwd", "pwd", "secret", "token", "credential", "auth", "hmac", "sign", "jwt", "session", "otp", "salt")): return True
             return False
@@ -48452,7 +48886,7 @@ class TaintTracker:
             return False
         if cwe == "CWE-79" and isinstance(node, ast.Call):
             _lf79 = (dotted_name(node.func) or "").rsplit(".",1)[-1]
-            _nt79 = ast.unparse(node) if hasattr(ast, "unparse") else ""
+            _nt79 = self._memo_unparse(node)
             if _lf79 == "HttpResponse" and node.args and isinstance(node.args[0], ast.Call) and (dotted_name(node.args[0].func) or "").endswith(("get_token","csrf_token")): return True
             if _lf79 == "mark_safe" and "dumps_htmlsafe(" in _nt79: return True
             _t79 = self.modules.get(mod_name or "") or self.modules.get(self._c89_module_of(mod_name or ""))
@@ -48465,7 +48899,7 @@ class TaintTracker:
                 _ms79 = ""
             if _lf79 == "render_template" and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == "self" and "autoescape=False" not in _ms79 and "mark_safe" not in _nt79 and "Markup(" not in _nt79 and not self._expr_has_proven_external_taint(target_expr, scope_id, lineno, sink=sink): return True
             if _lf79 == "render" and fn is not None and "Jinja2Templates" in _ms79 and "autoescape=False" not in _ms79:
-                _fs79 = ast.unparse(fn) if hasattr(ast, "unparse") else ""
+                _fs79 = self._memo_unparse(fn)
                 if "get_template(" in _fs79 and "Mako" not in _fs79 and "from_string(" not in _fs79 and "mark_safe" not in _nt79: return True
             return False
         if cwe == "CWE-22" and isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "open":
@@ -48480,15 +48914,15 @@ class TaintTracker:
             _src937 = (self.files.get(fp) or self.files.get(mod_name or "") or self.files.get(self._c89_module_of(mod_name or "")) or "").splitlines()
             if 0 < lineno <= len(_src937) and "nosec" in _src937[lineno - 1].lower(): return True
         if cwe == "CWE-942" and isinstance(node, ast.AST):
-            _ns942 = ast.unparse(node) if hasattr(ast, "unparse") else ""
-            _fs942 = (ast.unparse(fn) if (fn is not None and hasattr(ast, "unparse")) else "").lower()
+            _ns942 = self._memo_unparse(node)
+            _fs942 = self._memo_unparse(fn).lower()
             _is_star942 = (isinstance(node, ast.Constant) and node.value == "*") or ("Access-Control-Allow-Origin" in _ns942 and (chr(34)+"*"+chr(34) in _ns942 or chr(39)+"*"+chr(39) in _ns942))
             if _is_star942 and "access-control-allow-credentials" not in _fs942 and "allow_credentials=true" not in _fs942.replace(" ","") and "supports_credentials=true" not in _fs942.replace(" ",""): return True
         if cwe == "CWE-918" and isinstance(node, ast.Call):
             if not self._module_has_web_server_import(mod_name or "") and not self._cdp_http_reaches(node, target_expr, scope_id, lineno, fn): return True
-            _nt918 = (ast.unparse(target_expr) if (target_expr is not None and hasattr(ast, "unparse")) else ast.unparse(node)).lower()
+            _nt918 = self._memo_unparse(target_expr if target_expr is not None else node).lower()
             if any(h in _nt918 for h in ("http://127.0.0.1","https://127.0.0.1","http://localhost","https://localhost","http://[::1]")) and not self._c601_has_raw_http_redirect_input(target_expr, scope_id, lineno): return True
-            _fs918 = (ast.unparse(fn) if (fn is not None and hasattr(ast, "unparse")) else "").lower()
+            _fs918 = self._memo_unparse(fn).lower()
             if "copy_with(host=" in _fs918 or "pinned_ip" in _fs918: return True
         if cwe == "CWE-295" and isinstance(node, ast.AST):
             _p295 = getattr(node, "parent", None)
@@ -48497,10 +48931,10 @@ class TaintTracker:
                 _p295 = getattr(_p295, "parent", None)
         if cwe == "CWE-502" and isinstance(node, ast.Call) and (dotted_name(node.func) or "").endswith("marshal.loads") and node.args and isinstance(node.args[0], ast.Subscript) and isinstance(node.args[0].slice, ast.Slice) and isinstance(node.args[0].slice.lower, ast.Constant) and node.args[0].slice.lower.value == 16: return True
         if cwe == "CWE-916" and isinstance(node, ast.Call):
-            _an916 = (ast.unparse(node) if hasattr(ast, "unparse") else "").lower()
+            _an916 = self._memo_unparse(node).lower()
             _f916 = (getattr(fn, "name", "") or "").lower()
             if not any(tok in _an916 for tok in ("password","passwd","passphrase","pwd")) and "hasher" not in fp_low and _f916 not in ("encode","make_password","hash_password","set_password","verify_password"):
-                if "email" in _an916 or "salted_encoded" in _an916 or ("ping_url" in (ast.unparse(fn) if (fn is not None and hasattr(ast, "unparse")) else "").lower()): return True
+                if "email" in _an916 or "salted_encoded" in _an916 or ("ping_url" in self._memo_unparse(fn).lower()): return True
         if cwe == "CWE-1336":
             _fn_leaf1336 = (dotted_name(node.func) or "").rsplit(".", 1)[-1] if isinstance(node, ast.Call) else ""
             if _fn_leaf1336 in ("render_template_string", "from_string"): return False
@@ -48866,9 +49300,9 @@ class TaintTracker:
             for sub in ast.walk(expr):
                 if isinstance(sub, ast.Attribute):
                     dname = dotted_name(sub)
-                    if dname and self._matching_containment_guard(dname, cur_scope, cur_line, sink=sink) is not None:
-                        guard = self._matching_containment_guard(dname, cur_scope, cur_line, sink=sink)
-                        if guard and guard.get("guard_kind") == "early_exit":
+                    guard = self._matching_containment_guard(dname, cur_scope, cur_line, sink=sink) if dname else None
+                    if guard is not None:
+                        if guard.get("guard_kind") == "early_exit":
                             has_safe_proof = True
                 elif isinstance(sub, ast.Name):
                     key = (cur_scope, sub.id, cur_line)
@@ -49009,17 +49443,12 @@ class TaintTracker:
                     classes.append(cur)
                 cur = getattr(cur, "parent", None)
         if not mod_name and sink.location and sink.location.file:
-            target_file = sink.location.file.replace("\\", "/")
-            for m, fp in self.file_paths.items():
-                if fp.replace("\\", "/") == target_file:
-                    mod_name = m
-                    break
+            mod_name = self._mod_for_file(sink.location.file, normalize_sep=True)
         if fn is None and mod_name and sink.location:
             s_line = sink.location.line_start
             best_span = None
-            for sc, f_node in self.functions.items():
-                if scope_module(sc) != mod_name:
-                    continue
+            for sc in self._ensure_funcs_by_mod().get(mod_name, ()):
+                f_node = self.functions[sc]
                 f_end = getattr(f_node, "end_lineno", None) or f_node.lineno
                 if f_node.lineno <= s_line <= f_end:
                     span = f_end - f_node.lineno
@@ -49466,22 +49895,28 @@ class TaintTracker:
                 _cl = _bs_facts.call_leaves_lower
                 _ck = _bs_facts.call_kws_lower
                 _cr = _bs_facts.call_roots_lower
-                _has_log = bool(_cl & _BS_LOG_LEAVES)
+                _has_log = _bs_facts.has_log_call
                 _has_write = "write" in _cl or "writelines" in _cl
                 _run_c78 = "shell" in _ck and bool(_cl & _BS_CWE78_LEAVES)
                 _run_c532 = _has_log
                 _run_c668 = "host" in _ck and bool(_cl & _BS_CWE668_LEAVES)
                 _run_c93 = _bs_facts.has_request_ident
                 _run_c22 = "open" in _cl
-                _run_c94 = _has_write
+                _run_c94 = _has_write and "open" in _cl
                 _run_c79 = bool(_cl & _BS_XSS_SAFE_WRAPPERS_LOWER)
                 _run_c209 = (
                     (_bs_facts.has_return and (_bs_facts.has_except_handler or _bs_facts.has_cwe200_diag_signal))
                     or (_bs_facts.has_except_handler and bool(_cl & _BS_C209_RESPONSE_LEAVES_LOWER))
                 )
-                _run_c117 = _has_log
+                _run_c117 = _has_log and (
+                    _bs_facts.has_request_ident
+                    or _bs_facts.has_c117_endpoint_signal
+                    or "get_json" in _cl
+                    or "get_data" in _cl
+                    or bool(set(_bs_file.replace("\\", "/").lower().split("/")[:-1]) & self.CWE117_PARAM_SOURCE_PACKAGES)
+                )
                 _run_c601 = bool(_cl & _BS_REDIRECT_LEAVES_LOWER)
-                _run_c319 = bool(_cl & _BS_TRANSPORT_LEAVES_LOWER) or "urllib" in _cr
+                _run_c319 = _bs_facts.has_http_scheme_str and (bool(_cl & _BS_TRANSPORT_LEAVES_LOWER) or "urllib" in _cr)
                 _run_c79j = bool(_cl & _BS_JINJA_LEAVES_LOWER)
                 _run_c89h = bool(_cl & _BS_HOOK_QUERY_LEAVES)
                 _run_c502 = (
@@ -49491,7 +49926,7 @@ class TaintTracker:
                 _run_c89t = "text" in _cl
                 _run_c117e = _bs_facts.has_except_handler and _has_log
                 _run_c312 = _has_write
-                _run_c319r = bool(_cl & _BS_RAW_SOCKET_LEAVES)
+                _run_c319r = "create_connection" in _cl or ("socket" in _cl and bool(_cl & _BS_RAW_SOCKET_LEAVES))
                 _run_c89o = "order" in _ck and bool(_cl & _BS_ORM_SEARCH_LEAVES)
                 if not (_run_c78 or _run_c532 or _run_c668 or _run_c93 or _run_c22 or _run_c94
                         or _run_c79 or _run_c209 or _run_c117 or _run_c601 or _run_c319
@@ -50363,6 +50798,7 @@ class TaintTracker:
             for _m_tree in self.modules.values():
                 _m_tree.__dict__.pop("_tcs_c22_mod_untrusted_src", None)
                 _m_tree.__dict__.pop("_tcs_module_unparse", None)
+                _m_tree.__dict__.pop("_tcs_c862_classes", None)
             gc.collect()
 
         if _removed_sink_obj_ids:
@@ -50386,6 +50822,17 @@ class TaintTracker:
         # part that would otherwise ride through dedup and reporting. Phase 2 above rebuilds the list
         # from the trees, so even a tracker asked to `analyze()` twice gets its call sites back.
         self.raw_calls = []
+        self._funcs_by_mod = {}
+        self._funcs_index_list = None
+        self._funcs_index_len = 0
+        self._guards_by_var = {}
+        self._guards_index_list = None
+        self._guards_index_len = 0
+        self._source_id_index = {}
+        self._source_id_index_len = 0
+        self._file_to_mod_cache = {}
+        self._file_to_mod_lower_cache = {}
+        self._file_to_mod_len = 0
         _module_count = len(self.modules)
         self.analyzed_module_count = _module_count
         if self.low_ram_wave_size is not None:
@@ -50416,7 +50863,7 @@ class TaintTracker:
         if taint.proof_nodes and taint.proof_nodes[0].node_type == ProofNodeType.SOURCE:
             graph_nodes.extend(taint.proof_nodes)
         else:
-            src_obj = next((s for s in self.sources if s.id == taint.source_id), None)
+            src_obj = self._find_source_by_id(taint.source_id)
             if src_obj:
                 s_file = src_obj.location.file
                 src_pn = self.create_proof_node(
@@ -50525,7 +50972,7 @@ class TaintTracker:
 
     def _build_cwe22_proof_graph(self, prov: ProvenanceValue, sink: SecurityNode, record: SinkRecord) -> ProofGraphIR:
         cwe22_nodes = []
-        src_obj = next((s for s in self.sources if s.id == prov.source_id), None)
+        src_obj = self._find_source_by_id(prov.source_id)
         if src_obj:
             s_file = src_obj.location.file
             src_pn = self.create_proof_node(

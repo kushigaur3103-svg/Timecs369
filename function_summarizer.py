@@ -201,6 +201,8 @@ class FunctionSummarizer:
         # assertion helper from becoming a cross-file taint hop.
         if node.name in TEST_ASSERTION_METHODS:
             return summary
+        if not params:
+            return summary
 
         # Intra-function variable flow tracking
         # Maps local_var -> set of param indices it was derived from
@@ -214,6 +216,9 @@ class FunctionSummarizer:
         sanitized: Set[str] = set()
         local_imports: dict[str, tuple[str, str]] = {}
 
+        from collections import deque
+        _ast_cls = ast.AST
+        _leaf_types = (ast.Constant, ast.Name, ast.Load, ast.Store, ast.Del, ast.Pass, ast.Break, ast.Continue)
         fp_sum_low = (file_path or "").replace("\\", "/").lower()
         for stmt in node.body:
             stype = type(stmt)
@@ -221,7 +226,22 @@ class FunctionSummarizer:
                 continue
             if stype is ast.Expr and isinstance(stmt.value, ast.Constant):
                 continue
-            for sub in ast.walk(stmt):
+            q = deque([stmt])
+            _pop = q.popleft
+            _append = q.append
+            while q:
+                sub = _pop()
+                ts = type(sub)
+                if ts not in _leaf_types:
+                    for fname in sub._fields:
+                        val = getattr(sub, fname, None)
+                        if isinstance(val, _ast_cls):
+                            if type(val) not in _leaf_types:
+                                _append(val)
+                        elif type(val) is list:
+                            for item in val:
+                                if isinstance(item, _ast_cls) and type(item) not in _leaf_types:
+                                    _append(item)
                 if isinstance(sub, ast.Import):
                     for alias in sub.names:
                         local_key = (alias.asname or alias.name).split(".", 1)[0]

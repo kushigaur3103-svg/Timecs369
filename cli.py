@@ -458,11 +458,22 @@ def _scope_of(path, aux_scopes=None):
     return "python"
 
 
+_FILE_KEY_CACHE: dict[tuple[str, str], str] = {}
+
+
 def _file_key(path, cwd):
+    cache_key = (str(path), str(cwd))
+    cached = _FILE_KEY_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     try:
-        return path.resolve().relative_to(cwd).as_posix()
+        resolved = path.resolve().relative_to(cwd).as_posix()
     except ValueError:
-        return path.resolve().as_posix()
+        resolved = path.resolve().as_posix()
+    if len(_FILE_KEY_CACHE) >= 20000:
+        _FILE_KEY_CACHE.clear()
+    _FILE_KEY_CACHE[cache_key] = resolved
+    return resolved
 
 
 def _parse_exclude_patterns(raw):
@@ -842,16 +853,44 @@ def _collect_auxiliary_files(scan_path, exclude_patterns=None, config_excludes=N
 
 def _iter_ast_imports(tree):
     """Yield (lineno, level, module, names_list) for Import / ImportFrom nodes in `tree`."""
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
+    from collections import deque
+    _imp_t = ast.Import
+    _imp_from_t = ast.ImportFrom
+    _try_types = (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+    _match_type = getattr(ast, "Match", None)
+    _container_types = (
+        ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+        ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith,
+    )
+    q = deque(getattr(tree, "body", ()))
+    while q:
+        node = q.popleft()
+        nt = type(node)
+        if nt is _imp_t:
             yield node.lineno, 0, None, [alias.name for alias in node.names if alias.name]
-        elif isinstance(node, ast.ImportFrom):
+        elif nt is _imp_from_t:
             yield (
                 node.lineno,
                 int(getattr(node, "level", 0) or 0),
                 node.module,
                 [alias.name for alias in node.names if alias.name],
             )
+        elif nt in _container_types:
+            q.extend(node.body)
+            orelse = getattr(node, "orelse", None)
+            if orelse:
+                q.extend(orelse)
+        elif nt in _try_types:
+            q.extend(node.body)
+            for h in node.handlers:
+                q.extend(h.body)
+            if node.orelse:
+                q.extend(node.orelse)
+            if node.finalbody:
+                q.extend(node.finalbody)
+        elif _match_type is not None and nt is _match_type:
+            for c in node.cases:
+                q.extend(c.body)
 
 
 def _local_import_dep_hashes(files, scan_root, preparsed_trees=None):
@@ -2595,6 +2634,7 @@ def _scan(args):
     banner.badge("INF", _policy_banner(args), stream=sys.stderr)
 
     cache = None
+    _FILE_KEY_CACHE.clear()
     try:
         line_ranges = _parse_line_ranges(getattr(args, "lines", None))
         exclude_patterns = _parse_exclude_patterns(getattr(args, "exclude", None))
@@ -2602,14 +2642,16 @@ def _scan(args):
         # checkout without `.tcs.yaml` keeps the byte-identical default scan.
         config = load_config()
         _parser_mode = _parse_parser_arg(getattr(args, "parser", None))
-        cache = ScanCache()
-        if getattr(args, "clear_cache", False):
-            cache.clear()
         use_cache = (
             not bool(getattr(args, "no_cache", False))
             and line_ranges is None
             and not getattr(args, "diff", None)
         )
+        clear_cache = bool(getattr(args, "clear_cache", False))
+        if use_cache or clear_cache:
+            cache = ScanCache()
+            if clear_cache:
+                cache.clear()
         policy_digest = ""
         if config is not None:
             raw_cfg = getattr(config, "raw", None) or getattr(config, "__dict__", {})
@@ -2887,7 +2929,7 @@ def _scan(args):
                 cache.save()
             except OSError:
                 pass
-        else:
+        elif cache is not None:
             cache.close()
         findings = _merge_findings(
             ast_findings,
@@ -3060,6 +3102,7 @@ def _scan(args):
     except (OSError, ValueError) as exc:
         return _scan_failure(args, exc)
     finally:
+        _FILE_KEY_CACHE.clear()
         if cache is not None:
             cache.close()
 

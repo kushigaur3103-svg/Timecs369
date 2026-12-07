@@ -523,6 +523,11 @@ def _harvest_module(mod_name: str, tree: ast.AST,
                     if tail and tail not in entry[1]:
                         entry[1][tail] = descriptor
 
+    _ast_cls = ast.AST
+    _leaf_skip = (ast.Name, ast.Constant, ast.Pass, ast.Break, ast.Continue, ast.Load, ast.Store, ast.Del)
+    _expr_t = ast.expr
+    _pattern_t = getattr(ast, "pattern", ())
+
     def _harvest_non_contracted(root: ast.AST) -> None:
         stack = [root]
         while stack:
@@ -534,12 +539,17 @@ def _harvest_module(mod_name: str, tree: ast.AST,
                     assign_callees.add(tail)
             if need_sink_desc and ctype is ast.Call:
                 _record_sink_call(cur)
-            if ctype in (ast.Name, ast.Constant, ast.Pass, ast.Break, ast.Continue):
+            if ctype in _leaf_skip:
                 continue
-            for child in ast.iter_child_nodes(cur):
-                if not need_sink_desc and isinstance(child, (ast.expr, ast.pattern)):
-                    continue
-                stack.append(child)
+            for fname in cur._fields:
+                val = getattr(cur, fname, None)
+                if isinstance(val, _ast_cls):
+                    if type(val) not in _leaf_skip and (need_sink_desc or not isinstance(val, (_expr_t, _pattern_t))):
+                        stack.append(val)
+                elif type(val) is list:
+                    for item in val:
+                        if isinstance(item, _ast_cls) and type(item) not in _leaf_skip and (need_sink_desc or not isinstance(item, (_expr_t, _pattern_t))):
+                            stack.append(item)
 
     def _harvest_function(fn_node: ast.AST, qual: str, summary: FunctionSummary) -> None:
         calls = []
@@ -561,10 +571,19 @@ def _harvest_module(mod_name: str, tree: ast.AST,
                 calls.append((getattr(cur, "lineno", 0), _call_shape(cur, pool)))
                 if need_sink_desc:
                     _record_sink_call(cur)
-            if ctype in (ast.Name, ast.Constant, ast.Pass, ast.Break, ast.Continue):
+            if ctype in _leaf_skip:
                 continue
             child_own = in_own and not (cur is not fn_node and ctype in _SCOPES)
-            children = list(ast.iter_child_nodes(cur))
+            children = []
+            for fname in cur._fields:
+                val = getattr(cur, fname, None)
+                if isinstance(val, _ast_cls):
+                    if type(val) not in _leaf_skip:
+                        children.append(val)
+                elif type(val) is list:
+                    for item in val:
+                        if isinstance(item, _ast_cls) and type(item) not in _leaf_skip:
+                            children.append(item)
             for idx in range(len(children) - 1, -1, -1):
                 stack.append((children[idx], child_own))
 

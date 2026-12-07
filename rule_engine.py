@@ -138,21 +138,25 @@ class SecurityRule:
 class RuleRegistry:
     def __init__(self):
         self._rules: Dict[str, SecurityRule] = {}
+        self._sink_rules: List[SecurityRule] = []
+        self._safety_rules: List[SecurityRule] = []
 
     def register(self, rule: SecurityRule) -> None:
         self._rules[rule.cwe_id] = rule
+        self._sink_rules = [r for r in self._rules.values() if r.sink_matcher is not None]
+        self._safety_rules = [r for r in self._rules.values() if r.safety_filter is not None]
 
     def get_rule(self, cwe_id: str) -> Optional[SecurityRule]:
         return self._rules.get(cwe_id)
 
     def match_sink(self, node: ast.AST, name: str, canon_name: Optional[str] = None) -> Optional[SecurityRule]:
-        for rule in self._rules.values():
+        for rule in self._sink_rules:
             if rule.matches_sink(node, name, canon_name):
                 return rule
         return None
 
     def check_safety(self, node: ast.Call, sink_name: str) -> bool:
-        for rule in self._rules.values():
+        for rule in self._safety_rules:
             if rule.is_safe(node, sink_name):
                 return True
         return False

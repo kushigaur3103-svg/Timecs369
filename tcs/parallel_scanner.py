@@ -184,6 +184,34 @@ def _is_zero_risk_file(filepath: str, source: str) -> Tuple[bool, Optional[ast.M
     return False, tree
 
 
+_AST_LEAF_TYPES = (ast.Constant, ast.Name, ast.Load, ast.Store, ast.Del)
+
+
+def link_ast_parents(tree: ast.AST) -> None:
+    """Attach `.parent` pointers to every AST node in `tree` without `ast.walk`/`iter_child_nodes`."""
+    if tree.__dict__.get("_tcs_parents_linked"):
+        return
+    tree.parent = None
+    stack = [tree]
+    _ast_cls = ast.AST
+    _leaf_types = _AST_LEAF_TYPES
+    while stack:
+        parent = stack.pop()
+        for fname in parent._fields:
+            val = getattr(parent, fname, None)
+            if isinstance(val, _ast_cls):
+                val.parent = parent
+                if type(val) not in _leaf_types:
+                    stack.append(val)
+            elif type(val) is list:
+                for item in val:
+                    if isinstance(item, _ast_cls):
+                        item.parent = parent
+                        if type(item) not in _leaf_types:
+                            stack.append(item)
+    tree.__dict__["_tcs_parents_linked"] = True
+
+
 def _parse_single_file(args: Tuple[str, Optional[str]]) -> Dict[str, Any]:
     """Parse a single Python file and return lightweight metadata.
     
@@ -234,13 +262,7 @@ def _parse_single_file(args: Tuple[str, Optional[str]]) -> Dict[str, Any]:
             tree = ast.parse(source, filename=filepath)
         
         # Link parent pointers (required for TaintTracker)
-        stack = [tree]
-        while stack:
-            parent = stack.pop()
-            for child in ast.iter_child_nodes(parent):
-                child.parent = parent
-                if type(child) not in (ast.Constant, ast.Name):
-                    stack.append(child)
+        link_ast_parents(tree)
         
         return {
             "filepath": filepath,
@@ -497,9 +519,7 @@ def _parse_files_sequential(
             # to it, and a second `ast.parse` would only differ in object identity.
             if tree is None:
                 tree = ast.parse(source, filename=filepath)
-            for parent in ast.walk(tree):
-                for child in ast.iter_child_nodes(parent):
-                    child.parent = parent
+            link_ast_parents(tree)
             modules[mod_name] = tree
             file_paths[mod_name] = filepath
         except (SyntaxError, ValueError, UnicodeDecodeError) as exc:
