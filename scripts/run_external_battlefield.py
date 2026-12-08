@@ -516,7 +516,7 @@ def report(m: dict) -> None:
          str(tcs["syntax_errors"] + tcs["skipped_files"]), str(semgrep["tool_errors"]),
          "TimeCodeSecurity: files skipped/unparseable, not crashes"],
     ]
-    print(markdown_table(["Metric", "TimeCodeSecurity Engine (v4.3.0)", "Semgrep", "Advantage"], rows))
+    print(markdown_table(["Metric", "TimeCodeSecurity Engine (v4.3.1)", "Semgrep", "Advantage"], rows))
 
     par = parity(m)
     print("\n## CLI entry-point parity (`cli.py scan` vs `tcs_cli.py`)\n")
@@ -638,7 +638,7 @@ def report(m: dict) -> None:
                         if tcs["by_severity"].get(k)) or "none"
     sem_sev = ", ".join(f"{k} {v}" for k, v in semgrep["severities"].most_common()) or "none"
     print(markdown_table(["Tool", "Severity distribution"],
-                         [["TimeCodeSecurity Engine (v4.3.0)", tcs_sev], ["Semgrep", sem_sev]]))
+                         [["TimeCodeSecurity Engine (v4.3.1)", tcs_sev], ["Semgrep", sem_sev]]))
 
 
 def summary(results: list[dict]) -> None:

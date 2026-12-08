@@ -3483,7 +3483,7 @@ def _compare(args):
 
 
 def _resolve_cli_version() -> str:
-    """Resolve CLI version from package metadata, falling back to pyproject.toml or '4.3.0'."""
+    """Resolve CLI version from package metadata, falling back to pyproject.toml or '4.3.1'."""
     try:
         import importlib.metadata
         ver = importlib.metadata.version("timecs")
@@ -3504,7 +3504,7 @@ def _resolve_cli_version() -> str:
                 return str(ver)
     except Exception:
         pass
-    return "4.3.0"
+    return "4.3.1"
 
 
 def main(argv=None):
