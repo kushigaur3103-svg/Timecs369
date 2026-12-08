@@ -27,7 +27,7 @@ export class DiagnosticsProvider {
    */
   clearFileDiagnostics(filePath: string): void {
     this.diagnosticCollection.delete(vscode.Uri.file(filePath));
-    this.findingCache.delete(filePath);
+    this.findingCache.delete(this.normalizeFileKey(filePath));
   }
 
   /**
@@ -52,12 +52,13 @@ export class DiagnosticsProvider {
     options: { scannedRanges?: LineRange[]; announce?: boolean } = {}
   ): void {
     const { scannedRanges, announce = true } = options;
+    const fileKey = this.normalizeFileKey(filePath);
     const fileFindings = new Map<string, TCSFinding>();
 
     // An incremental scan only speaks for the lines it covered, so retain the
     // previously cached findings that fall outside the scanned ranges.
     if (scannedRanges && scannedRanges.length > 0) {
-      for (const cached of this.findingCache.get(filePath)?.values() ?? []) {
+      for (const cached of this.findingCache.get(fileKey)?.values() ?? []) {
         if (!this.isLineInRanges(cached.line, scannedRanges)) {
           fileFindings.set(`${cached.line}:${cached.cwe}`, cached);
         }
@@ -66,13 +67,16 @@ export class DiagnosticsProvider {
 
     // Filter findings for this specific file
     const relevantFindings = findings.filter((f) => {
-      const normalizedPath = f.file.replace(/\\/g, "/");
-      const normalizedFilePath = filePath.replace(/\\/g, "/");
-      return (
-        normalizedPath === normalizedFilePath ||
-        normalizedPath.endsWith(normalizedFilePath) ||
-        normalizedFilePath.endsWith(normalizedPath)
-      );
+      if (!f.file) {
+        return true;
+      }
+      const normalizedPath = this.normalizeFileKey(f.file);
+      if (normalizedPath === fileKey) {
+        return true;
+      }
+      const rawRel = f.file.replace(/\\/g, "/");
+      const cmpRel = process.platform === "win32" ? rawRel.toLowerCase() : rawRel;
+      return fileKey.endsWith("/" + cmpRel);
     });
 
     for (const finding of relevantFindings) {
@@ -106,7 +110,7 @@ export class DiagnosticsProvider {
     this.diagnosticCollection.set(vscode.Uri.file(filePath), diagnostics);
 
     // Update cache
-    this.findingCache.set(filePath, fileFindings);
+    this.findingCache.set(fileKey, fileFindings);
 
     if (announce) {
       const exposedCount = sortedCached.filter(
@@ -129,7 +133,7 @@ export class DiagnosticsProvider {
    * Used by QuickFix provider to access autofix metadata.
    */
   getFinding(filePath: string, line: number, cwe: string): TCSFinding | undefined {
-    const fileFindings = this.findingCache.get(filePath);
+    const fileFindings = this.findingCache.get(this.normalizeFileKey(filePath));
     if (!fileFindings) {
       return undefined;
     }
@@ -141,7 +145,7 @@ export class DiagnosticsProvider {
    * Get all cached findings for a file.
    */
   getAllFindingsForFile(filePath: string): TCSFinding[] {
-    const fileFindings = this.findingCache.get(filePath);
+    const fileFindings = this.findingCache.get(this.normalizeFileKey(filePath));
     if (!fileFindings) {
       return [];
     }
@@ -227,6 +231,19 @@ export class DiagnosticsProvider {
   /**
    * Extract filename from absolute path for display purposes.
    */
+  private normalizeFileKey(targetPath: string): string {
+    const fs = require("fs");
+    const path = require("path");
+    let resolved = path.resolve(targetPath);
+    try {
+      resolved = fs.realpathSync.native(resolved);
+    } catch {
+      // Keep path.resolve result
+    }
+    const slashes = resolved.replace(/\\/g, "/");
+    return process.platform === "win32" ? slashes.toLowerCase() : slashes;
+  }
+
   private getFileName(filePath: string): string {
     const parts = filePath.replace(/\\/g, "/").split("/");
     return parts[parts.length - 1] || filePath;

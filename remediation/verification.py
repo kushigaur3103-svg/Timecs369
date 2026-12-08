@@ -167,8 +167,12 @@ class RemediationVerifier:
             return has_matching_flow
 
         # 5. Fallback if proof graph is not present (supporting line provenance and snippet)
-        if sig_a["code_snippet"] and sig_b["code_snippet"] and sig_a["code_snippet"] == sig_b["code_snippet"]:
-            return True
+        if sig_a["code_snippet"] and sig_b["code_snippet"]:
+            return (
+                sig_a["code_snippet"] == sig_b["code_snippet"]
+                or sig_a["code_snippet"] in sig_b["code_snippet"]
+                or sig_b["code_snippet"] in sig_a["code_snippet"]
+            )
 
         line_a = sig_a["line_number"]
         line_b = sig_b["line_number"]
@@ -215,15 +219,31 @@ class RemediationVerifier:
         # 1. Authoritative scan on original source via core TaintTracker
         orig_findings = scan_source_for_verification(original_file, original_source)
 
+        # Enrich target_finding with authoritative graph/sink metadata from orig_findings
+        # when callers pass minimal line + CWE coordinates.
+        effective_target = dict(target_finding)
+        target_cwe = str(effective_target.get("cwe", ""))
+        target_line = int(effective_target.get("line_number", 0) or effective_target.get("line", 0) or 0)
+        for of in orig_findings:
+            if str(of.get("cwe", "")) == target_cwe and int(of.get("line_number", 0) or 0) == target_line:
+                for key in ("sink_symbol", "proof_graph", "code_snippet"):
+                    if not effective_target.get(key) and of.get(key):
+                        effective_target[key] = of[key]
+                break
+        if not effective_target.get("code_snippet") and target_line >= 1:
+            orig_src_lines = original_source.splitlines()
+            if target_line <= len(orig_src_lines):
+                effective_target["code_snippet"] = orig_src_lines[target_line - 1].strip()
+
         # 2. Authoritative scan on patched source via core TaintTracker
         patched_findings = scan_source_for_verification(original_file, patched_source)
 
         # 3. Verify that the target finding disappears in patched source
         for pf in patched_findings:
-            if self.is_matching_finding(pf, target_finding):
+            if self.is_matching_finding(pf, effective_target):
                 return (
                     False,
-                    f"Target finding {target_finding.get('cwe')} at line {target_finding.get('line_number')} "
+                    f"Target finding {effective_target.get('cwe')} at line {effective_target.get('line_number')} "
                     f"is still detected by Vector B after patching"
                 )
 
@@ -233,8 +253,8 @@ class RemediationVerifier:
         # them alongside the target is expected, not a regression.
         unrelated_orig = [
             f for f in orig_findings
-            if not self.is_matching_finding(f, target_finding)
-            and not self._is_same_sink_instance(f, target_finding)
+            if not self.is_matching_finding(f, effective_target)
+            and not self._is_same_sink_instance(f, effective_target)
         ]
         for uf in unrelated_orig:
             matched_in_patched = any(

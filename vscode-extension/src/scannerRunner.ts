@@ -210,10 +210,12 @@ export class ScannerRunner {
     const os = require("os");
     const path = require("path");
 
+    const crypto = require("crypto");
     const stagingDir = path.join(os.tmpdir(), "tcs-incremental");
+    const uniqueTag = `${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
     const stagedPath = path.join(
       stagingDir,
-      `${Buffer.from(filePath).toString("hex").slice(-16)}-${path.basename(filePath)}`
+      `${uniqueTag}-${path.basename(filePath)}`
     );
 
     try {

@@ -1809,12 +1809,15 @@ def _generate_autofix(finding, source_code, file_path, engine=None):
         engine = RemediationEngine()
     
     # Map CLI finding to remediation engine format
+    src_lines = source_code.splitlines()
+    line_idx = int(finding.get("line", 0) or 0)
+    snippet = src_lines[line_idx - 1].strip() if 1 <= line_idx <= len(src_lines) else ""
     remediation_finding = {
         "id": f"TimeCodeSecurity-{finding['cwe'].replace('-', '')}-{finding['line']}",
         "cwe": finding["cwe"],
         "line_number": finding["line"],
         "file": finding["file"],
-        "code_snippet": "",  # Will be extracted from source
+        "code_snippet": snippet,
     }
     
     try:
