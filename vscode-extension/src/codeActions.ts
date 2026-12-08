@@ -28,7 +28,7 @@ export class TCSCodeActionProvider implements vscode.CodeActionProvider {
 
     // Filter diagnostics to only TCS findings
     const tcsDiagnostics = context.diagnostics.filter(
-      (diag) => diag.source === "TCS"
+      (diag) => diag.source === "TimeCS" || diag.source === "TCS"
     );
 
     if (tcsDiagnostics.length === 0) {
@@ -83,13 +83,17 @@ export class TCSCodeActionProvider implements vscode.CodeActionProvider {
     // Determine the target range for the fix
     const targetRange = this.determineTargetRange(diagnostic, autofix, document);
 
+    if (document.getText(targetRange) === autofix.replacement_text) {
+      return null;
+    }
+
     // Create workspace edit
     const edit = new vscode.WorkspaceEdit();
     edit.replace(document.uri, targetRange, autofix.replacement_text);
 
     // Create code action
     const action = new vscode.CodeAction(
-      `TCS Quick-Fix: ${autofix.description}`,
+      `TimeCS Quick-Fix: ${autofix.description}`,
       vscode.CodeActionKind.QuickFix
     );
 
@@ -99,7 +103,7 @@ export class TCSCodeActionProvider implements vscode.CodeActionProvider {
 
     // Add command description for telemetry/logging
     action.command = {
-      command: "tcs.applyFix",
+      command: "timecs.applyFix",
       title: `Apply ${finding.cwe} fix`,
       arguments: [finding],
     };

@@ -1,15 +1,15 @@
 {
-  "name": "tcs-security-engine",
-  "displayName": "TCS Security Engine",
-  "description": "TimeCodeSecurity AST scanner with deterministic autofix for Python vulnerabilities",
-  "version": "0.1.0",
+  "name": "timecs-security-engine",
+  "displayName": "TimeCS Security Engine",
+  "description": "TimeCS (TimeCodeSecurity) offline AST and cross-file security scanner with 1-click deterministic autofix for Python",
+  "version": "0.2.0",
   "publisher": "timecodesecurity",
   "engines": {
     "vscode": "^1.85.0"
   },
   "categories": [
     "Linters",
-    "Security"
+    "Testing"
   ],
   "activationEvents": [
     "onLanguage:python"
@@ -18,42 +18,80 @@
   "contributes": {
     "commands": [
       {
-        "command": "tcs.scanCurrentFile",
-        "title": "TCS: Scan Current File",
-        "category": "TCS Security"
+        "command": "timecs.fixAllInFile",
+        "title": "TimeCS: Fix All Issues in File",
+        "category": "TimeCS",
+        "icon": "$(wand)"
+      },
+      {
+        "command": "timecs.scanCurrentFile",
+        "title": "TimeCS: Scan Current File",
+        "category": "TimeCS",
+        "icon": "$(shield)"
+      },
+      {
+        "command": "timecs.showOutput",
+        "title": "TimeCS: Show Output",
+        "category": "TimeCS"
       }
     ],
     "configuration": {
-      "title": "TCS Security Engine",
+      "title": "TimeCS Security Engine",
       "properties": {
-        "tcs.pythonPath": {
+        "timecs.pythonPath": {
           "type": "string",
           "default": "python",
-          "description": "Path to Python executable running TCS CLI"
+          "description": "Path to Python executable running TimeCS CLI"
         },
-        "tcs.cliPath": {
+        "timecs.cliPath": {
           "type": "string",
           "default": "",
-          "description": "Absolute or workspace-relative path to TCS cli.py (leave empty for auto-detect)"
+          "description": "Absolute or workspace-relative path to cli.py (leave empty for auto-detect)"
         },
-        "tcs.scanOnSave": {
+        "timecs.scanOnSave": {
           "type": "boolean",
           "default": true,
           "description": "Automatically scan Python files on save"
         },
-        "tcs.enableAutoFix": {
+        "timecs.enableAutoFix": {
           "type": "boolean",
           "default": true,
-          "description": "Enable deterministic autofix suggestions in diagnostics"
+          "description": "Enable 1-click deterministic autofix for supported CWEs"
         },
-        "tcs.timeoutMs": {
+        "timecs.timeoutMs": {
           "type": "number",
           "default": 10000,
           "minimum": 1000,
           "maximum": 60000,
-          "description": "Timeout for TCS scan in milliseconds"
+          "description": "Timeout for TimeCS scan in milliseconds"
         }
       }
+    },
+    "menus": {
+      "editor/title": [
+        {
+          "command": "timecs.fixAllInFile",
+          "when": "editorLangId == python",
+          "group": "navigation@1"
+        },
+        {
+          "command": "timecs.scanCurrentFile",
+          "when": "editorLangId == python",
+          "group": "navigation@2"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "timecs.fixAllInFile",
+          "when": "editorLangId == python",
+          "group": "1_modification@1"
+        },
+        {
+          "command": "timecs.scanCurrentFile",
+          "when": "editorLangId == python",
+          "group": "1_modification@2"
+        }
+      ]
     }
   },
   "scripts": {
@@ -76,5 +114,30 @@
       "minimatch": "^9.0.7"
     }
   },
-  "dependencies": {}
+  "dependencies": {},
+  "icon": "images/icon.png",
+  "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kushigaur3103-svg/Timecs.git"
+  },
+  "homepage": "https://github.com/kushigaur3103-svg/Timecs#readme",
+  "bugs": {
+    "url": "https://github.com/kushigaur3103-svg/Timecs/issues"
+  },
+  "keywords": [
+    "security",
+    "sast",
+    "python",
+    "autofix",
+    "static-analysis",
+    "vulnerability",
+    "timecs",
+    "cwe"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    }
+  }
 }

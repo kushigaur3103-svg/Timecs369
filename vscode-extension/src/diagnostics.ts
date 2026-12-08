@@ -115,7 +115,7 @@ export class DiagnosticsProvider {
       const exposureNote =
         exposedCount > 0 ? ` (${exposedCount} EXPOSED_PUBLIC_ROUTE)` : "";
       vscode.window.showInformationMessage(
-        `TCS: ${fileFindings.size} finding(s) reported for ${this.getFileName(filePath)}${exposureNote}`
+        `TimeCS: ${fileFindings.size} finding(s) reported for ${this.getFileName(filePath)}${exposureNote}`
       );
     }
   }
@@ -167,7 +167,7 @@ export class DiagnosticsProvider {
       : finding.message;
 
     const diagnostic = new vscode.Diagnostic(range, formattedMessage, severity);
-    diagnostic.source = "TCS";
+    diagnostic.source = "TimeCS";
     diagnostic.code = finding.cwe;
 
     return diagnostic;

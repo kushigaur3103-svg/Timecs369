@@ -18,12 +18,13 @@ let diagnosticsProvider: DiagnosticsProvider | undefined;
 let scannerRunner: ScannerRunner | undefined;
 let codeActionProvider: TCSCodeActionProvider | undefined;
 let scanScheduler: IncrementalScanScheduler | undefined;
+let isFixingAll = false;
 
 /** Per-file scan generation, used to discard results superseded by a newer scan. */
 const scanGeneration = new Map<string, number>();
 
 export function activate(context: vscode.ExtensionContext) {
-  console.log("TCS Security Engine extension is now active!");
+  console.log("TimeCS Security Engine extension is now active!");
 
   // Initialize providers
   diagnosticsProvider = new DiagnosticsProvider();
@@ -44,21 +45,13 @@ export function activate(context: vscode.ExtensionContext) {
     });
   });
 
-  // Register manual scan command
-  const scanCommand = vscode.commands.registerCommand(
-    "tcs.scanCurrentFile",
-    async () => {
-      await handleManualScan();
-    }
-  );
-
-  // Register show output command
-  const showOutputCommand = vscode.commands.registerCommand(
-    "tcs.showOutput",
-    () => {
-      scannerRunner?.showOutput();
-    }
-  );
+  const scanCommand = vscode.commands.registerCommand("timecs.scanCurrentFile", async () => { await handleManualScan(); });
+  const legacyScanCommand = vscode.commands.registerCommand("tcs.scanCurrentFile", async () => { await handleManualScan(); });
+  const fixAllCommand = vscode.commands.registerCommand("timecs.fixAllInFile", async () => { await handleFixAllInFile(); });
+  const showOutputCommand = vscode.commands.registerCommand("timecs.showOutput", () => { scannerRunner?.showOutput(); });
+  const legacyShowOutputCommand = vscode.commands.registerCommand("tcs.showOutput", () => { scannerRunner?.showOutput(); });
+  const applyFixCommand = vscode.commands.registerCommand("timecs.applyFix", (finding?: { cwe?: string }) => { const label = finding?.cwe ? " (" + finding.cwe + ")" : ""; vscode.window.setStatusBarMessage("TimeCS: Applied autofix" + label, 3000); });
+  const legacyApplyFixCommand = vscode.commands.registerCommand("tcs.applyFix", (finding?: { cwe?: string }) => { const label = finding?.cwe ? " (" + finding.cwe + ")" : ""; vscode.window.setStatusBarMessage("TimeCS: Applied autofix" + label, 3000); });
 
   // Register CodeActionProvider for Quick Fixes
   const codeActionRegistration = vscode.languages.registerCodeActionsProvider(
@@ -81,7 +74,7 @@ export function activate(context: vscode.ExtensionContext) {
     }
 
     const scanOnSave = vscode.workspace
-      .getConfiguration("tcs")
+      .getConfiguration("timecs")
       .get<boolean>("scanOnSave", true);
 
     if (scanOnSave) {
@@ -113,7 +106,7 @@ export function activate(context: vscode.ExtensionContext) {
 
   // Listen for configuration changes
   const configChangeListener = vscode.workspace.onDidChangeConfiguration((e) => {
-    if (e.affectsConfiguration("tcs.scanOnSave")) {
+    if (e.affectsConfiguration("timecs.scanOnSave")) {
       updateSaveListener();
     }
   });
@@ -121,13 +114,7 @@ export function activate(context: vscode.ExtensionContext) {
   // Initial setup
   updateSaveListener();
 
-  // Add to subscriptions
-  context.subscriptions.push(
-    scanCommand,
-    showOutputCommand,
-    configChangeListener,
-    codeActionRegistration
-  );
+  context.subscriptions.push(scanCommand, legacyScanCommand, fixAllCommand, showOutputCommand, legacyShowOutputCommand, applyFixCommand, legacyApplyFixCommand, configChangeListener, codeActionRegistration);
   context.subscriptions.push({ dispose: () => scanScheduler?.dispose() });
 
   // Scan current file on activation if it's Python
@@ -147,7 +134,7 @@ async function handleManualScan(): Promise<void> {
   const editor = vscode.window.activeTextEditor;
   if (!editor || editor.document.languageId !== "python") {
     vscode.window.showWarningMessage(
-      "TCS: Open a Python file to run a scan."
+      "TimeCS: Open a Python file to run a scan."
     );
     return;
   }
@@ -201,7 +188,7 @@ async function scanDocument(
     // Clean scan with no findings
     diagnosticsProvider.clearFileDiagnostics(filePath);
     vscode.window.showInformationMessage(
-      `TCS: No vulnerabilities found in ${document.fileName.split("/").pop()}`
+      `TimeCS: No vulnerabilities found in ${document.fileName.split("/").pop()}`
     );
   }
 }
@@ -225,4 +212,84 @@ export function deactivate(): void {
     diagnosticsProvider.dispose();
   }
   // CodeActionProvider doesn't need explicit disposal, handled by registration
+}
+
+async function handleFixAllInFile(): Promise<void> {
+  if (isFixingAll) {
+    return;
+  }
+  const editor = vscode.window.activeTextEditor;
+  if (!editor || editor.document.languageId !== "python") {
+    vscode.window.showWarningMessage("TimeCS: Open a Python file to apply autofixes.");
+    return;
+  }
+  if (!diagnosticsProvider || !scannerRunner) {
+    return;
+  }
+
+  isFixingAll = true;
+  try {
+    const filePath = editor.document.uri.fsPath;
+    let findings = diagnosticsProvider.getAllFindingsForFile(filePath);
+    if (findings.length === 0) {
+      await scanDocument(editor.document);
+      findings = diagnosticsProvider.getAllFindingsForFile(filePath);
+    }
+
+    const fixable = findings.filter((f) =>
+      Boolean(f.autofix && f.autofix.replacement_text && f.autofix.replacement_text.trim() !== "")
+    );
+    if (fixable.length === 0) {
+      vscode.window.showInformationMessage("TimeCS: No auto-fixable vulnerabilities found in this file.");
+      return;
+    }
+
+    const candidates: { range: vscode.Range; text: string }[] = [];
+    for (const f of fixable) {
+      const r = f.autofix!.range;
+      const startLine = r ? Math.max(0, r.start_line - 1) : Math.max(0, (f.line || 1) - 1);
+      const endLine = r ? Math.max(startLine, r.end_line - 1) : startLine;
+      if (endLine >= editor.document.lineCount) {
+        continue;
+      }
+      const startCol = r ? Math.max(0, r.start_col) : 0;
+      const endCol = r ? Math.max(0, r.end_col) : editor.document.lineAt(endLine).text.length;
+      const range = new vscode.Range(startLine, startCol, endLine, endCol);
+      const text = f.autofix!.replacement_text;
+      if (editor.document.getText(range) === text) {
+        continue;
+      }
+      candidates.push({ range, text });
+    }
+
+    candidates.sort(
+      (a, b) =>
+        b.range.start.line - a.range.start.line ||
+        b.range.start.character - a.range.start.character
+    );
+
+    const edit = new vscode.WorkspaceEdit();
+    const appliedRanges: vscode.Range[] = [];
+    for (const item of candidates) {
+      if (appliedRanges.some((prev) => prev.intersection(item.range) !== undefined)) {
+        continue;
+      }
+      edit.replace(editor.document.uri, item.range, item.text);
+      appliedRanges.push(item.range);
+    }
+
+    if (appliedRanges.length === 0) {
+      return;
+    }
+
+    const ok = await vscode.workspace.applyEdit(edit);
+    if (ok) {
+      diagnosticsProvider.clearFileDiagnostics(filePath);
+      const fileName = editor.document.fileName.split(/[\\/]/).pop();
+      vscode.window.showInformationMessage(`TimeCS: Fixed ${appliedRanges.length} issue(s) in ${fileName}`);
+      await scanDocument(editor.document);
+    }
+  } finally {
+    isFixingAll = false;
+  }
 }

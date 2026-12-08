@@ -12,7 +12,7 @@ export class ScannerRunner {
   private warnedMissingCli = false;
 
   constructor() {
-    this.outputChannel = vscode.window.createOutputChannel("TCS Security");
+    this.outputChannel = vscode.window.createOutputChannel("TimeCS");
   }
 
   /**
@@ -26,7 +26,7 @@ export class ScannerRunner {
   } | null> {
     const fs = require("fs");
     const path = require("path");
-    const config = vscode.workspace.getConfiguration("tcs");
+    const config = vscode.workspace.getConfiguration("timecs");
     const pythonPath = config.get<string>("pythonPath", "python").trim() || "python";
     const configuredPath = config.get<string>("cliPath", "").trim();
 
@@ -138,18 +138,16 @@ export class ScannerRunner {
       if (!this.warnedMissingCli) {
         this.warnedMissingCli = true;
         vscode.window.showWarningMessage(
-          "TCS: Could not locate `timecs` CLI or `cli.py`. Configure `tcs.cliPath` in settings to enable scanning."
+          "TimeCS: Could not locate `timecs` CLI or `cli.py`. Configure `timecs.cliPath` in settings."
         );
       }
       return null;
     }
 
-    const enableAutoFix = vscode.workspace
-      .getConfiguration("tcs")
+    const enableAutoFix = vscode.workspace.getConfiguration("timecs")
       .get<boolean>("enableAutoFix", true);
 
-    const timeoutMs = vscode.workspace
-      .getConfiguration("tcs")
+    const timeoutMs = vscode.workspace.getConfiguration("timecs")
       .get<number>("timeoutMs", 10000);
 
     // The CLI reads from disk, so an unsaved buffer is staged in a temp copy and
@@ -226,7 +224,7 @@ export class ScannerRunner {
     } catch (error) {
       this.log(`STAGE ERROR: could not write ${stagedPath}: ${error}`);
       vscode.window.showWarningMessage(
-        "TCS: Could not stage unsaved buffer for scanning; showing saved-file results."
+        "TimeCS: Could not stage unsaved buffer for scanning; showing saved-file results."
       );
       return filePath;
     }
@@ -269,7 +267,7 @@ export class ScannerRunner {
         settled = true;
         child.kill();
         vscode.window.showWarningMessage(
-          `TCS scan timed out after ${timeoutMs}ms`
+          `TimeCS scan timed out after ${timeoutMs}ms`
         );
         this.log(`TIMEOUT: Scan exceeded ${timeoutMs}ms budget`);
         resolve(null);
@@ -298,7 +296,7 @@ export class ScannerRunner {
         if (code !== 0 && code !== 1) {
           this.log(`ERROR: Process exited with code ${code}`);
           vscode.window.showWarningMessage(
-            `TCS scan exited with code ${code}. Check the TCS Security output panel for details.`
+            `TimeCS scan exited with code ${code}. Check the TimeCS output panel for details.`
           );
           resolve(null);
           return;
@@ -317,7 +315,7 @@ export class ScannerRunner {
           this.log(`PARSE ERROR: Failed to parse JSON output`);
           this.log(`STDOUT: ${stdout.substring(0, 500)}`);
           vscode.window.showWarningMessage(
-            "Failed to parse TCS scan JSON output. Check the TCS Security output panel."
+            "TimeCS: Failed to parse scan JSON output. Check the TimeCS output panel."
           );
           resolve(null);
         }
@@ -334,13 +332,13 @@ export class ScannerRunner {
           if (!this.warnedMissingCli) {
             this.warnedMissingCli = true;
             vscode.window.showWarningMessage(
-              `TCS: Could not execute '${command}'. Check \`tcs.pythonPath\` or \`tcs.cliPath\` in settings.`
+              `TimeCS: Could not execute '${command}'. Check \`tcs.pythonPath\` or \`tcs.cliPath\` in settings.`
             );
           }
         } else {
           this.log(`SPAWN ERROR: ${error.message}`);
           vscode.window.showWarningMessage(
-            `TCS scanner failed to start: ${error.message}`
+            `TimeCS scanner failed to start: ${error.message}`
           );
         }
         resolve(null);
