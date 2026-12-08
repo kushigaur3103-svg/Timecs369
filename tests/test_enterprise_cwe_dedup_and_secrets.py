@@ -3705,3 +3705,21 @@ class TestXmlUnsafeParseConsolidation(unittest.TestCase):
             {"file": "pyproject.toml", "line": 10, "cwe": "CWE-776", "category": "SCA", "severity": "HIGH", "confidence": "HIGH", "message": "CWE-776: xml pkg"},
         ]
         self.assertEqual(len(consolidate_findings(sca_xml)), 2)
+
+
+class TestNestedSqlAlchemyTextDedup(unittest.TestCase):
+    def test_multiline_nested_text_dedup_and_zero_fn_standalone(self):
+        files = {
+            "app/nested.py": "from sqlalchemy import text\ndef f(session, uid):\n    session.execute(\n        text(f'SELECT * FROM u WHERE id = {uid}')\n    )\n",
+            "app/wrapper.py": "from sqlalchemy import text\ndef g(uid):\n    custom_runner(\n        text(f'SELECT * FROM u WHERE id = {uid}')\n    )\n",
+            "app/separate.py": "from sqlalchemy import text\ndef h(session, uid):\n    session.execute('SELECT 1')\n    q = text(f'SELECT * FROM u WHERE id = {uid}')\n    return q\n",
+        }
+        tracker = TaintTracker(files=files)
+        _sources, sinks, _edges = tracker.analyze()
+        by_file = {}
+        for s_node in sinks:
+            if (s_node.metadata or {}).get("cwe") == "CWE-89":
+                by_file.setdefault(s_node.location.file, []).append(s_node.location.line_start)
+        self.assertEqual(len(by_file.get("app/nested.py", [])), 1)
+        self.assertEqual(len(by_file.get("app/wrapper.py", [])), 1)
+        self.assertEqual(len(by_file.get("app/separate.py", [])), 1)

@@ -33737,10 +33737,63 @@ class TaintTracker:
                 continue
             if self._blindspot_line_suppressed(source_lines, node):
                 continue
+            if self._c89_enclosed_by_reported_sql_call(tree, node, filename):
+                continue
             self._add_blindspot_sink(
                 node, filename, "CWE-89", "SQL_QUERY_EXECUTION", "SQL_INJECTION",
                 "CWE-89: raw SQL assembled by string interpolation inside sqlalchemy text()",
                 "SQL_INJECTION", reuse_existing=True)
+
+    def _prune_enclosed_sqlalchemy_text_sinks(self, tree, filename):
+        c89_recs = [
+            r for r in self.sink_records
+            if getattr(getattr(r.security_node, "location", None), "file", None) == filename
+            and (r.security_node.metadata or {}).get("cwe") == "CWE-89"
+        ]
+        if len({r.lineno for r in c89_recs}) < 2:
+            return
+        drop_ids = set()
+        for call in self._module_calls(tree):
+            if not isinstance(call, ast.Call) or not self._c89_is_sqlalchemy_text(call.func):
+                continue
+            if self._c89_enclosed_by_reported_sql_call(tree, call, filename):
+                cline = getattr(call, "lineno", 0)
+                for r in c89_recs:
+                    if r.lineno == cline:
+                        drop_ids.add(r.security_node.id)
+        if not drop_ids:
+            return
+        self.sink_records = [r for r in self.sink_records if r.security_node.id not in drop_ids]
+        self.sinks = [sk for sk in self.sinks if sk.id not in drop_ids]
+        self.edges = [e for e in self.edges if e.target_id not in drop_ids]
+        self._sink_index_dirty = True
+
+    def _c89_enclosed_by_reported_sql_call(self, tree, inner_call, filename):
+        inner_line = getattr(inner_call, "lineno", 0)
+        for outer in self._module_calls(tree):
+            if outer is inner_call or not isinstance(outer, ast.Call):
+                continue
+            outer_line = getattr(outer, "lineno", 0)
+            if outer_line <= 0 or outer_line >= inner_line:
+                continue
+            outer_end = getattr(outer, "end_lineno", None) or inner_line
+            if inner_line > outer_end:
+                continue
+            outer_sink = self._sink_index_find(filename, outer_line, "CWE-89")
+            if outer_sink is None:
+                continue
+            if not (
+                any(outer_sink.metadata.get(k) for k in STAGE1_DEFERRED_SOURCE_KEYS)
+                or any(edge.target_id == outer_sink.id for edge in self.edges)
+            ):
+                continue
+            for arg in outer.args:
+                if any(sub is inner_call for sub in ast.walk(arg)):
+                    return True
+            for kw in outer.keywords:
+                if any(sub is inner_call for sub in ast.walk(kw.value)):
+                    return True
+        return False
 
     @staticmethod
     def _c89_is_sqlalchemy_text(func):
@@ -42869,7 +42922,9 @@ class TaintTracker:
             file_path = self.file_paths.get(mod_name, "unknown.py")
             lines_to_emit = {getattr(call, "lineno", 1)}
             query_expr = _query_argument(call)
-            if isinstance(query_expr, ast.AST):
+            if isinstance(query_expr, ast.AST) and not (
+                isinstance(query_expr, ast.Call) and self._c89_is_sqlalchemy_text(query_expr.func)
+            ):
                 arg_line = getattr(query_expr, "lineno", 0)
                 if arg_line and not _c89_call_already_charged_by_another_rule(call, file_path):
                     lines_to_emit.add(arg_line)
@@ -49979,6 +50034,7 @@ class TaintTracker:
                 # the sink ids those passes hand out, and parity is measured on those ids.
                 if _run_c89t:
                     self._collect_cwe89_sqlalchemy_text_interpolation(_bs_tree, _bs_file, _bs_lines)
+                self._prune_enclosed_sqlalchemy_text_sinks(_bs_tree, _bs_file)
                 if _run_c117e:
                     self._collect_cwe117_handler_echo_logging(_bs_tree, _bs_file, _bs_lines)
                 if _run_c312:
