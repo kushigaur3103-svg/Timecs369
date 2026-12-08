@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: kushigaur3103-svg/Timecs@v4.0.0
+      - uses: kushigaur3103-svg/Timecs@v4.3.1
         with:
           path: "."
           sarif-file: "timecs.sarif"
