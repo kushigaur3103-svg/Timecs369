@@ -3681,3 +3681,27 @@ class TestCrossModuleRequiresAuthGuard(unittest.TestCase):
         cwe862_files = {s.location.file for s in sinks if (s.metadata or {}).get("cwe") == "CWE-862"}
         self.assertNotIn("app/hls.py", cwe862_files)
         self.assertIn("app/public.py", cwe862_files)
+
+
+class TestXmlUnsafeParseConsolidation(unittest.TestCase):
+    def test_cwe611_cwe776_same_line_dedup_and_zero_fn_guards(self):
+        paired=[
+            {"file": "addons/attachment_indexation/models/ir_attachment.py", "line": 47, "cwe": "CWE-611", "severity": "HIGH", "confidence": "HIGH", "message": "CWE-611: dom.minidom.parseString"},
+            {"file": "addons/attachment_indexation/models/ir_attachment.py", "line": 47, "cwe": "CWE-776", "severity": "MEDIUM", "confidence": "HIGH", "message": "CWE-776: XML_ENTITY_EXPANSION"},
+        ]
+        out=consolidate_findings(paired)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["cwe"], "CWE-611")
+        self.assertEqual(out[0]["consolidated_from"], ["CWE-776@47"])
+        solo_776=[{"file": "app/xml_bomb.py", "line": 12, "cwe": "CWE-776", "severity": "MEDIUM", "confidence": "HIGH", "message": "CWE-776: XML_ENTITY_EXPANSION"}]
+        self.assertEqual(len(consolidate_findings(solo_776)), 1)
+        distinct_logs=[
+            {"file": "addons/google_recaptcha/models/ir_http.py", "line": 103, "cwe": "CWE-117", "severity": "MEDIUM", "confidence": "HIGH", "message": "CWE-117: log"},
+            {"file": "addons/google_recaptcha/models/ir_http.py", "line": 103, "cwe": "CWE-532", "severity": "MEDIUM", "confidence": "HIGH", "message": "CWE-532: secret"},
+        ]
+        self.assertEqual(len(consolidate_findings(distinct_logs)), 2)
+        sca_xml=[
+            {"file": "pyproject.toml", "line": 10, "cwe": "CWE-611", "category": "SCA", "severity": "HIGH", "confidence": "HIGH", "message": "CWE-611: xml pkg"},
+            {"file": "pyproject.toml", "line": 10, "cwe": "CWE-776", "category": "SCA", "severity": "HIGH", "confidence": "HIGH", "message": "CWE-776: xml pkg"},
+        ]
+        self.assertEqual(len(consolidate_findings(sca_xml)), 2)
