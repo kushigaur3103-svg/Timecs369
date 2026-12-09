@@ -244,61 +244,79 @@ async function handleFixAllInFile(): Promise<void> {
       return;
     }
 
-    const candidates: { range: vscode.Range; text: string }[] = [];
-    for (const f of fixable) {
-      const r = f.autofix!.range;
-      const startLine = r ? Math.max(0, r.start_line - 1) : Math.max(0, (f.line || 1) - 1);
-      const endLine = r ? Math.max(startLine, r.end_line - 1) : startLine;
-      if (endLine >= editor.document.lineCount) {
-        continue;
+    let totalApplied = 0;
+    for (let pass = 0; pass < 3; pass++) {
+      if (pass > 0) {
+        diagnosticsProvider.clearFileDiagnostics(filePath);
+        await scanDocument(editor.document);
+        findings = diagnosticsProvider.getAllFindingsForFile(filePath);
       }
-      const startCol = r ? Math.max(0, r.start_col) : 0;
-      const endCol = r ? Math.max(0, r.end_col) : editor.document.lineAt(endLine).text.length;
-      const range = new vscode.Range(startLine, startCol, endLine, endCol);
-      const text = f.autofix!.replacement_text;
-      if (editor.document.getText(range) === text) {
-        continue;
+      const passFixable = findings.filter((f) =>
+        Boolean(f.autofix && f.autofix.replacement_text && f.autofix.replacement_text.trim() !== "")
+      );
+      if (passFixable.length === 0) {
+        break;
       }
-      candidates.push({ range, text });
-    }
-
-    candidates.sort(
-      (a, b) =>
-        b.range.start.line - a.range.start.line ||
-        b.range.start.character - a.range.start.character
-    );
-
-    const edit = new vscode.WorkspaceEdit();
-    const appliedRanges: vscode.Range[] = [];
-    for (const item of candidates) {
-      if (appliedRanges.some((prev) => prev.intersection(item.range) !== undefined)) {
-        continue;
+      const candidates: { range: vscode.Range; text: string }[] = [];
+      for (const f of passFixable) {
+        const r = f.autofix!.range;
+        const startLine = r ? Math.max(0, r.start_line - 1) : Math.max(0, (f.line || 1) - 1);
+        const endLine = r ? Math.max(startLine, r.end_line - 1) : startLine;
+        if (endLine >= editor.document.lineCount) {
+          continue;
+        }
+        const startCol = r ? Math.max(0, r.start_col) : 0;
+        const endCol = r ? Math.max(0, r.end_col) : editor.document.lineAt(endLine).text.length;
+        const range = new vscode.Range(startLine, startCol, endLine, endCol);
+        const text = f.autofix!.replacement_text;
+        if (editor.document.getText(range) === text) {
+          continue;
+        }
+        candidates.push({ range, text });
       }
-      edit.replace(editor.document.uri, item.range, item.text);
-      appliedRanges.push(item.range);
-    }
-
-    if (appliedRanges.length === 0) {
-      return;
-    }
-
-    const existingDocLines = new Set(editor.document.getText().split(/\r?\n/).map((line) => line.trim()));
-    for (const f of fixable) {
-      for (const extra of f.autofix?.additional_edits ?? []) {
-        const trimmed = extra.replacement_text.trim();
-        if (trimmed && !existingDocLines.has(trimmed)) {
-          existingDocLines.add(trimmed);
-          const insLine = Math.max(0, Math.min(editor.document.lineCount, (extra.range?.start_line || 1) - 1));
-          edit.insert(editor.document.uri, new vscode.Position(insLine, 0), extra.replacement_text);
+      candidates.sort(
+        (a, b) =>
+          b.range.start.line - a.range.start.line ||
+          b.range.start.character - a.range.start.character
+      );
+      const edit = new vscode.WorkspaceEdit();
+      const appliedRanges: vscode.Range[] = [];
+      let skippedOverlap = false;
+      for (const item of candidates) {
+        if (appliedRanges.some((prev) => prev.intersection(item.range) !== undefined)) {
+          skippedOverlap = true;
+          continue;
+        }
+        edit.replace(editor.document.uri, item.range, item.text);
+        appliedRanges.push(item.range);
+      }
+      if (totalApplied === 0) {
+        break;
+      }
+      const existingDocLines = new Set(editor.document.getText().split(/\r?\n/).map((line) => line.trim()));
+      for (const f of passFixable) {
+        for (const extra of f.autofix?.additional_edits ?? []) {
+          const trimmed = extra.replacement_text.trim();
+          if (trimmed && !existingDocLines.has(trimmed)) {
+            existingDocLines.add(trimmed);
+            const insLine = Math.max(0, Math.min(editor.document.lineCount, (extra.range?.start_line || 1) - 1));
+            edit.insert(editor.document.uri, new vscode.Position(insLine, 0), extra.replacement_text);
+          }
         }
       }
+      const ok = await vscode.workspace.applyEdit(edit);
+      if (!ok) {
+        break;
+      }
+      totalApplied += totalApplied;
+      if (!skippedOverlap) {
+        break;
+      }
     }
-
-    const ok = await vscode.workspace.applyEdit(edit);
-    if (ok) {
+    if (totalApplied > 0) {
       diagnosticsProvider.clearFileDiagnostics(filePath);
       const fileName = editor.document.fileName.split(/[\\/]/).pop();
-      vscode.window.showInformationMessage(`TimeCS: Fixed ${appliedRanges.length} issue(s) in ${fileName}`);
+      vscode.window.showInformationMessage(`TimeCS: Fixed ${totalApplied} issue(s) in ${fileName}`);
       await scanDocument(editor.document);
     }
   } finally {
