@@ -6,7 +6,7 @@
 import * as vscode from "vscode";
 import { ScannerRunner } from "./scannerRunner";
 import { DiagnosticsProvider } from "./diagnostics";
-import { TCSCodeActionProvider } from "./codeActions";
+import { TCSCodeActionProvider, findImportInsertLine, getMissingStdlibImports } from "./codeActions";
 import {
   IncrementalScanScheduler,
   LineRange,
@@ -89,7 +89,22 @@ export function activate(context: vscode.ExtensionContext) {
       // Typing schedules debounced, line-scoped incremental scans only.
       changeListener = vscode.workspace.onDidChangeTextDocument((event) => {
         const document = event.document;
-        if (document.languageId !== "python" || !scanScheduler) {
+        if (document.languageId !== "python" || !scanScheduler || isFixingAll) {
+          return;
+        }
+        const lineCountChanged = event.contentChanges.some((change) => {
+          const oldLines = change.range.end.line - change.range.start.line;
+          const newLines = change.text.split("\n").length - 1;
+          return oldLines !== newLines;
+        });
+        if (lineCountChanged) {
+          scanScheduler.reset(document.uri.fsPath);
+          diagnosticsProvider?.clearFileDiagnostics(document.uri.fsPath);
+          setTimeout(() => {
+            if (!isFixingAll) {
+              scanDocument(document);
+            }
+          }, SCAN_DEBOUNCE_MS);
           return;
         }
         const ranges: LineRange[] = event.contentChanges
@@ -281,6 +296,7 @@ async function handleFixAllInFile(): Promise<void> {
       );
       const edit = new vscode.WorkspaceEdit();
       const appliedRanges: vscode.Range[] = [];
+      const appliedTexts: string[] = [];
       let skippedOverlap = false;
       for (const item of candidates) {
         if (appliedRanges.some((prev) => prev.intersection(item.range) !== undefined)) {
@@ -289,26 +305,36 @@ async function handleFixAllInFile(): Promise<void> {
         }
         edit.replace(editor.document.uri, item.range, item.text);
         appliedRanges.push(item.range);
+        appliedTexts.push(item.text);
       }
-      if (totalApplied === 0) {
+      if (appliedRanges.length === 0) {
         break;
       }
-      const existingDocLines = new Set(editor.document.getText().split(/\r?\n/).map((line) => line.trim()));
+      const docText = editor.document.getText();
+      const existingDocLines = new Set(docText.split(/\r?\n/).map((line) => line.trim()));
+      const defaultInsLine = findImportInsertLine(docText);
       for (const f of passFixable) {
         for (const extra of f.autofix?.additional_edits ?? []) {
           const trimmed = extra.replacement_text.trim();
           if (trimmed && !existingDocLines.has(trimmed)) {
             existingDocLines.add(trimmed);
-            const insLine = Math.max(0, Math.min(editor.document.lineCount, (extra.range?.start_line || 1) - 1));
+            const insLine = extra.range?.start_line && extra.range.start_line > 1 ? Math.min(editor.document.lineCount, extra.range.start_line - 1) : defaultInsLine;
             edit.insert(editor.document.uri, new vscode.Position(insLine, 0), extra.replacement_text);
           }
+        }
+      }
+      for (const imp of getMissingStdlibImports(docText, appliedTexts)) {
+        const trimmed = imp.trim();
+        if (trimmed && !existingDocLines.has(trimmed)) {
+          existingDocLines.add(trimmed);
+          edit.insert(editor.document.uri, new vscode.Position(defaultInsLine, 0), imp);
         }
       }
       const ok = await vscode.workspace.applyEdit(edit);
       if (!ok) {
         break;
       }
-      totalApplied += totalApplied;
+      totalApplied += appliedRanges.length;
       if (!skippedOverlap) {
         break;
       }
