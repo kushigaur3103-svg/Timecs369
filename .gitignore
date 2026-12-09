@@ -41,3 +41,8 @@ pygoat_target/
 # Generated SARIF scan artifacts (CLI / CI output, not source)
 timecodesecurity-results.sarif
 *.sarif
+.Antigravityrules.txt
+.qoder/
+.qoderignore
+.qoderrules
+*.vsix

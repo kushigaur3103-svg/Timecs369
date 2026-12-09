@@ -334,7 +334,7 @@ export class ScannerRunner {
           if (!this.warnedMissingCli) {
             this.warnedMissingCli = true;
             vscode.window.showWarningMessage(
-              `TimeCS: Could not execute '${command}'. Check \`tcs.pythonPath\` or \`tcs.cliPath\` in settings.`
+              `TimeCS: Could not execute '${command}'. Check \`timecs.pythonPath\` or \`timecs.cliPath\` in settings.`
             );
           }
         } else {

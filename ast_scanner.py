@@ -14279,6 +14279,18 @@ class TaintTracker:
         return False
 
     def _c22_path_sink_reaches_operator(self, node, tree, cli_blind: bool = False) -> bool:
+        _memo = getattr(self, "_cascade_node_memo", None)
+        if _memo is not None and node is not None:
+            _mkey = ("_c22reach", id(node), id(tree), cli_blind)
+            _ment = _memo.get(_mkey)
+            if _ment is not None and _ment[0] is node and _ment[1] is tree:
+                return _ment[2]
+            _res = self._c22_path_sink_reaches_operator_impl(node, tree, cli_blind=cli_blind)
+            _memo[_mkey] = (node, tree, _res)
+            return _res
+        return self._c22_path_sink_reaches_operator_impl(node, tree, cli_blind=cli_blind)
+
+    def _c22_path_sink_reaches_operator_impl(self, node, tree, cli_blind: bool = False) -> bool:
         """Can an operator-controlled value reach THIS sink call through its arguments?
 
         The mandate's two halves, asked of the arguments rather than of the module: (a) a direct
@@ -22207,6 +22219,15 @@ class TaintTracker:
         node = getattr(record, "node", None)
         lineno = int(getattr(record, "lineno", 0) or 0)
         marker = f"{sink.symbol or ''} {sink.metadata.get('operation') or ''}"
+        _memo = getattr(self, "_cascade_node_memo", None)
+        if _memo is not None and node is not None:
+            _mkey = ("_c22locopen", id(node), record.scope_id, lineno, marker)
+            _ment = _memo.get(_mkey)
+            if _ment is not None and _ment[0] is node:
+                return _ment[1]
+            _res = self._cwe22_is_local_cli_open_non_web_node(node, record.scope_id, lineno, marker)
+            _memo[_mkey] = (node, _res)
+            return _res
         return self._cwe22_is_local_cli_open_non_web_node(node, record.scope_id, lineno, marker)
 
     def _c117_expr_is_repr_or_crlf_sanitized(self, expr: Optional[ast.AST], scope_id: str, lineno: int,
@@ -30156,8 +30177,11 @@ class TaintTracker:
 
     def _c532_rebinds(self, name, module, use_lineno):
         """(lineno, keys) for `name = {...}` rewrites, so a fresh credential-free dict clears the old one."""
+        table = self.assignments_by_scope
+        if name not in table.names_by_module.get(module, ()):
+            return []
         rebinds = []
-        for bucket, records in self.assignments_by_scope.records_by_name.get(name, ()):
+        for bucket, records in table.records_by_name.get(name, ()):
             if not self._c532_scope_reaches(bucket[0], module, use_lineno):
                 continue
             for record in records:
@@ -30176,15 +30200,16 @@ class TaintTracker:
         the same module whose `return` is such a dict.
         """
         table = self.assignments_by_scope
-        for bucket, records in table.records_by_name.get(name, ()):
-            scope_id = bucket[0]
-            if not self._c532_scope_reaches(scope_id, module, use_lineno):
-                continue
-            for record in records:
-                if record.lineno >= use_lineno:
+        if name in table.names_by_module.get(module, ()):
+            for bucket, records in table.records_by_name.get(name, ()):
+                scope_id = bucket[0]
+                if not self._c532_scope_reaches(scope_id, module, use_lineno):
                     continue
-                for key, value in self._c532_dict_entries(record.value_node, module):
-                    yield key, value, record.lineno, scope_id
+                for record in records:
+                    if record.lineno >= use_lineno:
+                        continue
+                    for key, value in self._c532_dict_entries(record.value_node, module):
+                        yield key, value, record.lineno, scope_id
         for key in self._c532_subscript_keys(name, module):
             for bucket, records in table.records_by_name.get(f"{name}[{key}]", ()):
                 scope_id = bucket[0]

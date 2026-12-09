@@ -44,6 +44,7 @@ def validate_autofix_splice(
     if not replacement_text.strip():
         return None
 
+    source_code = source_code.lstrip(chr(0xFEFF))
     source_lines = source_code.splitlines(keepends=True)
     if not source_lines or start_line < 1 or end_line < start_line or end_line > len(source_lines):
         return None
@@ -104,6 +105,8 @@ class RemediationEngine:
         cwe = str(finding.get("cwe", "UNKNOWN_CWE"))
         line_number = int(finding.get("line_number", 0))
         original_file = str(file_path or finding.get("file", "source.py"))
+        if source_code.startswith(chr(0xFEFF)):
+            source_code = source_code.lstrip(chr(0xFEFF))
         original_snippet = str(finding.get("code_snippet", ""))
 
         # Rule mapping fallback for reporting non-SUCCESS states

@@ -80,6 +80,7 @@ class RuleDispatcher:
             # Jinja2 autoescape remediation.
             "CWE-116": self._cwe1336_transformer,
             "CWE-327": self._cwe327_transformer,
+            "CWE-328": self._cwe327_transformer,
             # Alias: CWE-916 / CWE-759 (weak or unsalted password hashing) needs a
             # slow KDF; the sha256 swap would not clear these findings.
             "CWE-916": self._cwe916_transformer,
@@ -112,7 +113,33 @@ class RuleDispatcher:
 
         if cwe is not None:
             norm_cwe = str(cwe).strip().upper()
+            if norm_cwe == "CWE-668":
+                return _FallbackTransformer(self._cwe614_transformer, self._cwe1188_transformer)
             if norm_cwe in self._cwe_map:
                 return self._cwe_map[norm_cwe]
 
         return None
+
+
+class _FallbackTransformer(BaseRemediationTransformer):
+    def __init__(self, primary, secondary):
+        self._primary = primary
+        self._secondary = secondary
+        self._active = primary
+    @property
+    def rule(self):
+        return self._active.rule
+    def can_transform(self, tree, finding, source_code):
+        if self._primary.can_transform(tree, finding, source_code):
+            self._active = self._primary
+            return True
+        if self._secondary.can_transform(tree, finding, source_code):
+            self._active = self._secondary
+            return True
+        return False
+    def transform(self, tree, finding, source_code):
+        if self._primary.can_transform(tree, finding, source_code):
+            self._active = self._primary
+            return self._primary.transform(tree, finding, source_code)
+        self._active = self._secondary
+        return self._secondary.transform(tree, finding, source_code)

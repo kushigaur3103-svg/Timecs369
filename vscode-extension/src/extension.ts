@@ -282,6 +282,18 @@ async function handleFixAllInFile(): Promise<void> {
       return;
     }
 
+    const existingDocLines = new Set(editor.document.getText().split(/\r?\n/).map((line) => line.trim()));
+    for (const f of fixable) {
+      for (const extra of f.autofix?.additional_edits ?? []) {
+        const trimmed = extra.replacement_text.trim();
+        if (trimmed && !existingDocLines.has(trimmed)) {
+          existingDocLines.add(trimmed);
+          const insLine = Math.max(0, Math.min(editor.document.lineCount, (extra.range?.start_line || 1) - 1));
+          edit.insert(editor.document.uri, new vscode.Position(insLine, 0), extra.replacement_text);
+        }
+      }
+    }
+
     const ok = await vscode.workspace.applyEdit(edit);
     if (ok) {
       diagnosticsProvider.clearFileDiagnostics(filePath);

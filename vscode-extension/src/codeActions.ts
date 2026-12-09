@@ -89,6 +89,17 @@ export class TCSCodeActionProvider implements vscode.CodeActionProvider {
 
     // Create workspace edit
     const edit = new vscode.WorkspaceEdit();
+    if (autofix.additional_edits && autofix.additional_edits.length > 0) {
+      const existingLines = new Set(document.getText().split(/\r?\n/).map((line) => line.trim()));
+      for (const extra of autofix.additional_edits) {
+        const trimmed = extra.replacement_text.trim();
+        if (trimmed && !existingLines.has(trimmed)) {
+          existingLines.add(trimmed);
+          const insLine = Math.max(0, Math.min(document.lineCount, (extra.range?.start_line || 1) - 1));
+          edit.insert(document.uri, new vscode.Position(insLine, 0), extra.replacement_text);
+        }
+      }
+    }
     edit.replace(document.uri, targetRange, autofix.replacement_text);
 
     // Create code action

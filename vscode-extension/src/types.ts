@@ -10,11 +10,17 @@ export interface TCSAutofixRange {
   end_col: number;
 }
 
+export interface TCSAutofixAdditionalEdit {
+  range: TCSAutofixRange;
+  replacement_text: string;
+}
+
 export interface TCSAutofix {
   type: "ast_patch";
   description: string;
   replacement_text: string;
   range: TCSAutofixRange;
+  additional_edits?: TCSAutofixAdditionalEdit[];
   diff?: string;
   verification_passed: boolean;
 }

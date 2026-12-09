@@ -330,10 +330,19 @@ class Cwe22PathTraversalTransformer(BaseRemediationTransformer):
 
             # Reconstruct call with var_name
             # Replace arg0 in call
-            orig_call_str = lines[sink_start:sink_end]
-            # Replace the exact arg expression in the sink lines
-            raw_arg_str = ast.unparse(arg0)
-            replaced_sink = "".join(orig_call_str).replace(raw_arg_str, var_name, 1)
+            if getattr(arg0, "lineno", None) and getattr(arg0, "end_lineno", None) and getattr(arg0, "col_offset", None) is not None and getattr(arg0, "end_col_offset", None) is not None:
+                a_start = arg0.lineno - 1
+                a_end = arg0.end_lineno - 1
+                pre_lines = "".join(lines[sink_start:a_start])
+                start_prefix = lines[a_start].encode("utf-8")[:arg0.col_offset].decode("utf-8")
+                end_suffix = lines[a_end].encode("utf-8")[arg0.end_col_offset:].decode("utf-8")
+                post_lines = "".join(lines[a_end + 1:sink_end])
+                replaced_sink = pre_lines + start_prefix + var_name + end_suffix + post_lines
+            else:
+                orig_call_str = lines[sink_start:sink_end]
+                # Replace the exact arg expression in the sink lines
+                raw_arg_str = ast.unparse(arg0)
+                replaced_sink = "".join(orig_call_str).replace(raw_arg_str, var_name, 1)
 
             patched_lines = list(lines)
             patched_lines[sink_start:sink_end] = guard_lines + [replaced_sink]

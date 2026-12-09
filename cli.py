@@ -1766,7 +1766,7 @@ def _statement_span(source_code, line_number):
     statement covers the requested line.
     """
     try:
-        tree = ast.parse(source_code)
+        tree = ast.parse(source_code.lstrip(chr(0xFEFF)))
     except (SyntaxError, ValueError, RecursionError):
         return line_number, line_number
 
@@ -1852,6 +1852,28 @@ def _generate_autofix(finding, source_code, file_path, engine=None):
     if validated_replacement is None:
         return None
 
+    additional_edits = []
+    if record.patched_source:
+        try:
+            clean_src = source_code.lstrip(chr(0xFEFF))
+            orig_tree = ast.parse(clean_src)
+            patched_tree = ast.parse(record.patched_source)
+            orig_imports = {ast.unparse(n) for n in orig_tree.body if isinstance(n, (ast.Import, ast.ImportFrom))}
+            insert_line = 1
+            if orig_tree.body and isinstance(orig_tree.body[0], ast.Expr) and isinstance(orig_tree.body[0].value, ast.Constant) and isinstance(orig_tree.body[0].value.value, str):
+                insert_line = (orig_tree.body[0].end_lineno or orig_tree.body[0].lineno) + 1
+            for stmt in orig_tree.body:
+                if isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__":
+                    insert_line = max(insert_line, (stmt.end_lineno or stmt.lineno) + 1)
+            for stmt in patched_tree.body:
+                if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                    imp_code = ast.unparse(stmt)
+                    if imp_code not in orig_imports:
+                        orig_imports.add(imp_code)
+                        additional_edits.append({"range": {"start_line": insert_line, "start_col": 0, "end_line": insert_line, "end_col": 0}, "replacement_text": imp_code + "\n"})
+        except Exception:
+            pass
+
     autofix = {
         "type": "ast_patch",
         "description": f"Apply {record.remediation_rule.value} transformation for {record.cwe}",
@@ -1862,6 +1884,7 @@ def _generate_autofix(finding, source_code, file_path, engine=None):
             "end_line": end_line,
             "end_col": end_col
         },
+        "additional_edits": additional_edits,
         "diff": record.unified_diff,
         "verification_passed": record.verification_passed
     }
@@ -1887,7 +1910,7 @@ def _attach_autofixes(findings, source_cache, autofix_engine=None):
     enhanced_findings = []
     for finding in findings:
         file_path = finding["file"]
-        source_code = source_cache.get(file_path)
+        source_code = source_cache.get(file_path) or source_cache.get(file_path.replace("\\", "/")) or source_cache.get(os.path.abspath(file_path).replace("\\", "/"))
         
         if source_code:
             autofix = _generate_autofix(finding, source_code, file_path, autofix_engine)
@@ -3083,8 +3106,10 @@ def _scan(args):
             source_cache = {}
             for file_path in autofix_source_paths:
                 try:
-                    with open(file_path, 'r', encoding='utf-8') as f:
-                        source_cache[file_path.replace("\\", "/")] = f.read()
+                    with open(file_path, 'r', encoding='utf-8-sig') as f:
+                        _src_txt = f.read()
+                        source_cache[file_path.replace("\\", "/")] = _src_txt
+                        source_cache[os.path.abspath(file_path).replace("\\", "/")] = _src_txt
                 except (OSError, UnicodeDecodeError):
                     pass
             
@@ -3486,7 +3511,7 @@ def _compare(args):
 
 
 def _resolve_cli_version() -> str:
-    """Resolve CLI version from package metadata, falling back to pyproject.toml or '4.3.1'."""
+    """Resolve CLI version from package metadata, falling back to pyproject.toml or '4.3.2'."""
     try:
         import importlib.metadata
         ver = importlib.metadata.version("timecs")
@@ -3507,7 +3532,7 @@ def _resolve_cli_version() -> str:
                 return str(ver)
     except Exception:
         pass
-    return "4.3.1"
+    return "4.3.2"
 
 
 def main(argv=None):

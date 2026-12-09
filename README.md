@@ -1,4 +1,4 @@
-# TimeCodeSecurity (`timecs`) v4.3.1 - Zero-Install Python SAST, SCA, Secrets & IaC Scanner
+# TimeCodeSecurity (`timecs`) v4.3.2 - Zero-Install Python SAST, SCA, Secrets & IaC Scanner
 
 > **No `pip install` needed:** Run `timecs` inside your own **GitHub Actions runner** (zero code leaves your repo, native **OASIS SARIF 2.1.0** alerts in GitHub Security tab) or paste code into the **Zero-Login Live Demo** (`/dashboard`).
 
@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: kushigaur3103-svg/Timecs@v4.3.1
+      - uses: kushigaur3103-svg/Timecs@v4.3.2
         with:
           path: "."
           sarif-file: "timecs.sarif"
