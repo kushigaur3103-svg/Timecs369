@@ -137,9 +137,22 @@ export class ScannerRunner {
     if (!invocation) {
       if (!this.warnedMissingCli) {
         this.warnedMissingCli = true;
-        vscode.window.showWarningMessage(
-          "TimeCS: Could not locate `timecs` CLI or `cli.py`. Configure `timecs.cliPath` in settings."
-        );
+        vscode.window
+          .showWarningMessage(
+            "TimeCS: The `timecs` CLI engine is not installed yet. Install it now to enable live security scanning and 1-click autofix.",
+            "Install TimeCS CLI",
+            "Open Settings"
+          )
+          .then((choice) => {
+            if (choice === "Install TimeCS CLI") {
+              this.warnedMissingCli = false;
+              const term = vscode.window.createTerminal("TimeCS Installer");
+              term.show(true);
+              term.sendText("python -m pip install -U timecs", true);
+            } else if (choice === "Open Settings") {
+              vscode.commands.executeCommand("workbench.action.openSettings", "timecs.cliPath");
+            }
+          });
       }
       return null;
     }

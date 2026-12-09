@@ -2,7 +2,7 @@
   "name": "timecs-security-engine",
   "displayName": "TimeCS Security Engine",
   "description": "TimeCS (TimeCodeSecurity) offline AST and cross-file security scanner with 1-click deterministic autofix for Python",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "publisher": "timecodesecurity",
   "engines": {
     "vscode": "^1.85.0"
