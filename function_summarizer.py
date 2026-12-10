@@ -306,6 +306,34 @@ class FunctionSummarizer:
                         or self._is_static_list_non_shell_cmd(sub, func_node=node)
                     ):
                         continue
+                    if cwe == "CWE-78" and call_name == "run" and isinstance(sub.func, ast.Attribute):
+                        _recv78 = self._callee_name(sub.func.value) or ""
+                        _recv78_l = _recv78.lower()
+                        _has_shell_true = any(
+                            kw.arg == "shell"
+                            and isinstance(kw.value, ast.Constant)
+                            and kw.value.value is True
+                            for kw in sub.keywords
+                        )
+                        _is_subp_alias = False
+                        if _recv78 and local_imports and _recv78 in local_imports:
+                            _smod, _simp = local_imports[_recv78]
+                            _is_subp_alias = _smod == "subprocess" or _simp == "subprocess"
+                        if not _is_subp_alias and _recv78:
+                            _mod_idx = self.indexer.modules.get(mod_name)
+                            _bmap = getattr(_mod_idx, "imports", None)
+                            _bind = _bmap.get(_recv78) if _bmap else None
+                            if _bind is not None:
+                                _is_subp_alias = (
+                                    _bind.source_module == "subprocess"
+                                    or (_bind.imported_name or "") == "subprocess"
+                                )
+                        if not (
+                            _has_shell_true
+                            or _is_subp_alias
+                            or _recv78_l in ("subprocess", "sp", "ctx", "fabric", "invoke", "pexpect", "delegator", "sarge")
+                        ):
+                            continue
                     if cwe == "CWE-89" and call_name in ("execute", "executemany") and isinstance(sub.func, ast.Attribute):
                         _recv89_l = (self._callee_name(sub.func.value) or "").lower()
                         if _recv89_l in ("index", "collection", "graph", "graph_store", "vector_store", "cypher", "ngql", "graphql"):

@@ -10577,6 +10577,28 @@ class TaintTracker:
                 if not mentions_upload:
                     return True
 
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "save" and node.args:
+            _dest434 = node.args[0]
+            if isinstance(_dest434, ast.Call) and (getattr(_dest434.func, "attr", "") or getattr(_dest434.func, "id", "")) in ("BytesIO", "StringIO"):
+                return True
+            if isinstance(_dest434, ast.Name):
+                _p434 = getattr(node, "parent", None)
+                while _p434 is not None:
+                    if isinstance(_p434, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        _assigns434 = [
+                            _st434 for _st434 in ast.walk(_p434)
+                            if isinstance(_st434, ast.Assign)
+                            and any(isinstance(_t434, ast.Name) and _t434.id == _dest434.id for _t434 in _st434.targets)
+                        ]
+                        if _assigns434 and all(
+                            isinstance(_st434.value, ast.Call)
+                            and (getattr(_st434.value.func, "attr", "") or getattr(_st434.value.func, "id", "")) in ("BytesIO", "StringIO")
+                            for _st434 in _assigns434
+                        ):
+                            return True
+                        break
+                    _p434 = getattr(_p434, "parent", None)
+
         if module_touches_uploads:
             return False
 
@@ -31041,6 +31063,20 @@ class TaintTracker:
             dn = dotted_name(expr) or ""
             if expr.attr == "empty_value_display" and dn.startswith("self."):
                 return True
+        if tree is not None:
+            for _cls79 in ast.walk(tree):
+                if isinstance(_cls79, ast.ClassDef) and any(
+                    (dotted_name(b) or "").endswith(("Input", "Widget", "Select", "Textarea", "Checkbox", "RadioSelect"))
+                    for b in _cls79.bases
+                ):
+                    for _fn79 in _cls79.body:
+                        if isinstance(_fn79, ast.FunctionDef) and _fn79.name == "render":
+                            _s79 = getattr(_fn79, "lineno", 0)
+                            _e79 = getattr(_fn79, "end_lineno", _s79)
+                            if _s79 <= lineno <= _e79:
+                                _fn_src79 = ast.unparse(_fn79) if hasattr(ast, "unparse") else ""
+                                if "super().render(" in _fn_src79 and "request" not in _fn_src79:
+                                    return True
         encl_fn = None
         cur = getattr(expr, "parent", None)
         while cur is not None:
@@ -35913,7 +35949,15 @@ class TaintTracker:
                         sl = node.targets[0].slice
                         if isinstance(sl, ast.Constant) and isinstance(sl.value, str) and sl.value.lower() == "access-control-allow-origin" and isinstance(node.value, ast.Constant) and node.value.value == "*":
                             ef = _enclosing_function(node)
-                            if ef is not None and any(isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Subscript) and isinstance(st.targets[0].slice, ast.Constant) and isinstance(st.targets[0].slice.value, str) and st.targets[0].slice.value.lower() == "access-control-allow-credentials" and isinstance(st.value, ast.Constant) and (st.value.value is True or (isinstance(st.value.value, str) and st.value.value.lower() == "true")) for st in ast.walk(ef)):
+                            _cls942 = getattr(ef, "parent", None) if ef is not None else None
+                            _is_cors_mw_init942 = (
+                                ef is not None
+                                and ef.name == "__init__"
+                                and isinstance(_cls942, ast.ClassDef)
+                                and _cls942.name == "CORSMiddleware"
+                                and (mod_name.endswith("starlette.middleware.cors") or mod_name == "cors" or mod_name.endswith(".cors"))
+                            )
+                            if not _is_cors_mw_init942 and ef is not None and any(isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Subscript) and isinstance(st.targets[0].slice, ast.Constant) and isinstance(st.targets[0].slice.value, str) and st.targets[0].slice.value.lower() == "access-control-allow-credentials" and isinstance(st.value, ast.Constant) and (st.value.value is True or (isinstance(st.value.value, str) and st.value.value.lower() == "true")) for st in ast.walk(ef)):
                                 _add(node.value, "PERMISSIVE_CORS_POLICY", "INSECURE_CONFIGURATION", "CWE-942")
                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "setattr" and len(node.args) >= 3 and not isinstance(node.args[1], ast.Constant):
                         _sc = _scope_for(node, mod_name); _tv = _ent_fn_t(_enclosing_function(node), _sc)
@@ -38017,6 +38061,16 @@ class TaintTracker:
                                         node, mod_name)
                                     and not self._c862_is_non_route_internal_util_module(
                                         enclosing_func, mod_name)
+                                    and not (
+                                        enclosing_func is not None
+                                        and enclosing_func.name == "get_object"
+                                        and any(
+                                            isinstance(_c862, ast.ClassDef)
+                                            and any((dotted_name(b) or "").endswith("Feed") for b in _c862.bases)
+                                            and any(_m862 is enclosing_func for _m862 in _c862.body)
+                                            for _c862 in ast.walk(tree)
+                                        )
+                                    )
                                     and self._c862_scope_is_http_entrypoint(node, scope_id)):
                                 # One finding per view, not one per object fetch: a view that reads
                                 # three rows by client-supplied id has one authorisation gap, while
@@ -38308,10 +38362,13 @@ class TaintTracker:
                         is_config_attr = t_str.endswith(".config.DEBUG") or \
                                          t_str.endswith(".config.SECRET_KEY") or \
                                          t_str.endswith(".config.ENV")
+                        _fp_489 = file_path.replace("\\", "/").lower()
+                        _base_489 = _fp_489.rsplit("/", 1)[-1]
+                        _is_dev_cfg489 = _base_489 in ("dev.py", "local.py", "development.py", "dev_settings.py", "local_settings.py", "settings_dev.py", "settings_local.py")
                         if val_const is not None and (is_config_subscript or is_config_attr):
                             if slice_str in _BATCH3A_DEBUG_BOOL_KEYS or t_str.endswith(".DEBUG"):
                                 # Only flag DEBUG=True (active debug code), not DEBUG=False
-                                if val_const is True:
+                                if val_const is True and not _is_dev_cfg489:
                                     cwe_meta = {
                                         "operation": "ACTIVE_DEBUG_CODE",
                                         "category": "ACTIVE_DEBUG_CODE",
@@ -38328,7 +38385,7 @@ class TaintTracker:
                                 break
 
                         # CWE-489: DEBUG = True or app.config["DEBUG"] = True or app.debug = True
-                        if val_const is True:
+                        if val_const is True and not _is_dev_cfg489:
                             if t_str in ("DEBUG", "DEBUG_MODE") or t_str.endswith(".debug") or slice_str == "DEBUG":
                                 cwe_meta = {"operation": "ACTIVE_DEBUG_CODE", "category": "ACTIVE_DEBUG_CODE", "cwe": "CWE-489"}
                                 break
@@ -43957,6 +44014,8 @@ class TaintTracker:
                     if t_arg is not None and has_context:
                         flagged = False
                         for candidate in _template_candidates(t_arg, scope_id, lineno):
+                            if candidate.lower().endswith((".txt", ".text", ".md", ".markdown", ".rst", ".csv", ".tsv", ".eml", ".log")):
+                                continue
                             match = ext_re.search(candidate)
                             if match is None:
                                 flagged = True
@@ -48363,8 +48422,16 @@ class TaintTracker:
                                 if rec and isinstance(rec.value_node, ast.Constant) and isinstance(rec.value_node.value, str):
                                     is_html = rec.value_node.value.endswith((".html", ".htm"))
 
+                            _tpl_lit79 = None
+                            if isinstance(t_arg, ast.Constant) and isinstance(t_arg.value, str):
+                                _tpl_lit79 = t_arg.value
+                            elif isinstance(t_arg, ast.Name):
+                                _rec_lit79 = _assigned_value(t_arg.id, scope_id, lineno)
+                                if _rec_lit79 and isinstance(_rec_lit79.value_node, ast.Constant) and isinstance(_rec_lit79.value_node.value, str):
+                                    _tpl_lit79 = _rec_lit79.value_node.value
+                            _is_plain_txt79 = bool(_tpl_lit79 and _tpl_lit79.lower().endswith((".txt", ".text", ".md", ".markdown", ".rst", ".csv", ".tsv", ".eml", ".log")))
                             has_context = len(node.args) > 1 or any(kw.arg not in {"template_name_or_list", "template"} for kw in node.keywords)
-                            if not is_html and has_context:
+                            if not is_html and not _is_plain_txt79 and has_context:
                                 _add_finding(node, mod_name, scope_id, "UNESCAPED_TEMPLATE_EXTENSION", cwe="CWE-79", category="CROSS_SITE_SCRIPTING")
 
                 if call_names & {"format_html", "django.utils.html.format_html"} or any(name.endswith(".format_html") for name in call_names):
