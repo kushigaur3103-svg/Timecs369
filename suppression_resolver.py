@@ -32,6 +32,15 @@ TCS_IGNORE_PATTERN = re.compile(r'#\s*tcs\s*:\s*ignore\b\s*(.*)', re.IGNORECASE)
 TCS_IGNORE_BRACKET_PATTERN = re.compile(
     r'#\s*tcs\s*:\s*ignore\s*\[([^\]]*)\]\s*(.*)', re.IGNORECASE)
 
+# Hyphenated `# tcs-ignore` form (same-line or preceding-line)
+TCS_IGNORE_HYPHEN_PATTERN = re.compile(
+    r'#\s*tcs-ignore\b(?:\s*\[([^\]]*)\])?(?:\s*:\s*([^\n#]*))?', re.IGNORECASE)
+
+# Semgrep / Bandit suppression comments (same-line or preceding-line)
+NOSEMGREP_PATTERN = re.compile(r'#\s*nosemgrep\b(?:\s*:\s*([^\n#]*))?', re.IGNORECASE)
+NOSEM_PATTERN = re.compile(r'#\s*nosem\b(?:\s*:\s*([^\n#]*))?', re.IGNORECASE)
+NOSEC_PATTERN = re.compile(r'#\s*nosec\b(?:\s+([^\n#]*))?', re.IGNORECASE)
+
 # Standard `# noqa` / `# noqa: S102, S603` inline suppression comments (Bandit / Ruff).
 NOQA_PATTERN = re.compile(r'#\s*noqa\b(?:\s*:\s*([^\n#]*))?', re.IGNORECASE)
 
@@ -99,6 +108,12 @@ NOQA_CODE_TO_CWES: Dict[str, Set[str]] = {
     "B703": {"CWE-79", "CWE-1336"},
     "S704": {"CWE-79", "CWE-1336"},
     "B704": {"CWE-79", "CWE-1336"},
+    "S308": {"CWE-79"},
+    "B308": {"CWE-79"},
+    "S610": {"CWE-89"},
+    "B610": {"CWE-89"},
+    "S611": {"CWE-89"},
+    "B611": {"CWE-89"},
 }
 for _xml_code in ("S314", "S315", "S316", "S317", "S318", "S319", "S320",
                   "S405", "S406", "S407", "S408", "S410",
@@ -136,6 +151,61 @@ def parse_noqa_comment(comment_str: str) -> Optional[Dict[str, Any]]:
     if not targets:
         return None
     return {"targets": targets, "justification": f"noqa: {', '.join(tokens)}"}
+
+
+def parse_extra_suppression_comment(comment_str: str) -> Optional[Dict[str, Any]]:
+    """Parse `# tcs-ignore`, `# nosemgrep`, `# nosem`, and `# nosec` directives."""
+    if not comment_str:
+        return None
+    low = comment_str.lower()
+    if "tcs-ignore" in low:
+        hm = TCS_IGNORE_HYPHEN_PATTERN.search(comment_str)
+        if hm:
+            raw_bracket = (hm.group(1) or "").strip()
+            raw_tail = (hm.group(2) or "").strip()
+            parsed = parse_directive_payload(raw_bracket) if raw_bracket else None
+            if parsed is None and raw_tail:
+                parsed = parse_directive_payload(raw_tail)
+            if parsed is not None:
+                parsed["prev_line_ok"] = True
+                return parsed
+            return {
+                "targets": {"ALL"},
+                "justification": raw_tail or "tcs-ignore",
+                "prev_line_ok": True,
+            }
+    if "nosemgrep" not in low and "nosem" not in low and "nosec" not in low:
+        return None
+    for pat, label in (
+        (NOSEMGREP_PATTERN, "nosemgrep"),
+        (NOSEM_PATTERN, "nosem"),
+        (NOSEC_PATTERN, "nosec"),
+    ):
+        m = pat.search(comment_str)
+        if not m:
+            continue
+        raw_spec = (m.group(1) or "").strip()
+        targets: Set[str] = set()
+        if raw_spec:
+            head = raw_spec.split(" - ", 1)[0].strip()
+            for tok in re.split(r"[,;\s]+", head):
+                up = tok.strip().upper()
+                if not up:
+                    continue
+                if up in NOQA_CODE_TO_CWES:
+                    targets.update(NOQA_CODE_TO_CWES[up])
+                elif up.startswith("CWE-"):
+                    norm = normalize_cwe_target(up)
+                    if norm:
+                        targets.add(norm)
+        if not targets:
+            targets = {"ALL"}
+        return {
+            "targets": targets,
+            "justification": f"{label}: {raw_spec}" if raw_spec else label,
+            "prev_line_ok": True,
+        }
+    return None
 
 
 def normalize_cwe_target(val: str) -> Optional[str]:
@@ -238,7 +308,13 @@ def extract_file_directives(source_code: str) -> Dict[int, List[Dict[str, Any]]]
         if noqa_parsed:
             noqa_parsed["line"] = line_num
             noqa_parsed["exact_line"] = True
+            noqa_parsed["prev_line_ok"] = True
             directives_by_line.setdefault(line_num, []).append(noqa_parsed)
+        extra_parsed = parse_extra_suppression_comment(comment_str)
+        if extra_parsed:
+            extra_parsed["line"] = line_num
+            extra_parsed["exact_line"] = True
+            directives_by_line.setdefault(line_num, []).append(extra_parsed)
         m = TCS_IGNORE_PATTERN.search(comment_str)
         if not m:
             continue
@@ -321,7 +397,8 @@ def extract_exact_line_directives(
     exact_directives: Dict[str, Dict[int, List[Dict[str, Any]]]] = {}
     for fpath, content in normalized_files.items():
         low_content = content.lower()
-        if "tcs" not in low_content and "noqa" not in low_content:
+        if ("tcs" not in low_content and "noqa" not in low_content
+                and "nosem" not in low_content and "nosec" not in low_content):
             continue
         by_line: Dict[int, List[Dict[str, Any]]] = {}
         for line, entries in extract_file_directives(content).items():
@@ -343,11 +420,16 @@ def apply_exact_line_directives(
 
     for finding in findings:
         line = finding.get("line")
-        directives = exact_directives.get(str(finding.get("file", "")))
+        raw_file = str(finding.get("file", ""))
+        directives = exact_directives.get(raw_file) or exact_directives.get(raw_file.replace("\\", "/"))
         if not directives or not isinstance(line, int):
             continue
         cwe = str(finding.get("cwe", "")).upper()
-        for directive in directives.get(line, []):
+        candidates = list(directives.get(line, []))
+        for prev_dir in directives.get(line - 1, []):
+            if prev_dir.get("prev_line_ok"):
+                candidates.append(prev_dir)
+        for directive in candidates:
             if "ALL" in directive["targets"] or cwe in directive["targets"]:
                 finding["suppressed"] = True
                 finding["suppression_justification"] = directive.get("justification")

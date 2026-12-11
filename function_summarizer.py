@@ -306,34 +306,49 @@ class FunctionSummarizer:
                         or self._is_static_list_non_shell_cmd(sub, func_node=node)
                     ):
                         continue
-                    if cwe == "CWE-78" and call_name == "run" and isinstance(sub.func, ast.Attribute):
-                        _recv78 = self._callee_name(sub.func.value) or ""
-                        _recv78_l = _recv78.lower()
+                    if cwe == "CWE-78":
                         _has_shell_true = any(
                             kw.arg == "shell"
                             and isinstance(kw.value, ast.Constant)
                             and kw.value.value is True
                             for kw in sub.keywords
                         )
-                        _is_subp_alias = False
-                        if _recv78 and local_imports and _recv78 in local_imports:
-                            _smod, _simp = local_imports[_recv78]
-                            _is_subp_alias = _smod == "subprocess" or _simp == "subprocess"
-                        if not _is_subp_alias and _recv78:
-                            _mod_idx = self.indexer.modules.get(mod_name)
-                            _bmap = getattr(_mod_idx, "imports", None)
-                            _bind = _bmap.get(_recv78) if _bmap else None
-                            if _bind is not None:
-                                _is_subp_alias = (
-                                    _bind.source_module == "subprocess"
-                                    or (_bind.imported_name or "") == "subprocess"
+                        _mod_idx = self.indexer.modules.get(mod_name)
+                        _bmap = getattr(_mod_idx, "imports", None)
+                        if isinstance(sub.func, ast.Attribute):
+                            _recv78 = self._callee_name(sub.func.value) or ""
+                            _recv78_l = _recv78.lower()
+                            _is_cmd_mod = False
+                            if _recv78 and local_imports and _recv78 in local_imports:
+                                _smod, _simp = local_imports[_recv78]
+                                _is_cmd_mod = (
+                                    _smod in ("os", "subprocess", "asyncio", "pty", "shutil", "commands")
+                                    or _simp in ("os", "subprocess", "asyncio", "pty", "shutil", "commands")
                                 )
-                        if not (
-                            _has_shell_true
-                            or _is_subp_alias
-                            or _recv78_l in ("subprocess", "sp", "ctx", "fabric", "invoke", "pexpect", "delegator", "sarge")
-                        ):
-                            continue
+                            if not _is_cmd_mod and _recv78 and _bmap:
+                                _bind = _bmap.get(_recv78)
+                                if _bind is not None:
+                                    _is_cmd_mod = (
+                                        _bind.source_module in ("os", "subprocess", "asyncio", "pty", "shutil", "commands")
+                                        or (_bind.imported_name or "") in ("os", "subprocess", "asyncio", "pty", "shutil", "commands")
+                                    )
+                            if not (
+                                _has_shell_true
+                                or _is_cmd_mod
+                                or _recv78_l in ("os", "subprocess", "sp", "asyncio", "ctx", "fabric", "invoke", "pexpect", "delegator", "sarge", "pty")
+                            ):
+                                continue
+                        elif isinstance(sub.func, ast.Name):
+                            _is_cmd_imp = False
+                            if local_imports and call_name in local_imports:
+                                _smod, _ = local_imports[call_name]
+                                _is_cmd_imp = _smod in ("os", "subprocess", "asyncio", "pty", "shutil", "commands")
+                            if not _is_cmd_imp and _bmap:
+                                _bind = _bmap.get(call_name)
+                                if _bind is not None:
+                                    _is_cmd_imp = _bind.source_module in ("os", "subprocess", "asyncio", "pty", "shutil", "commands")
+                            if not (_has_shell_true or _is_cmd_imp):
+                                continue
                     if cwe == "CWE-89" and call_name in ("execute", "executemany") and isinstance(sub.func, ast.Attribute):
                         _recv89_l = (self._callee_name(sub.func.value) or "").lower()
                         if _recv89_l in ("index", "collection", "graph", "graph_store", "vector_store", "cypher", "ngql", "graphql"):

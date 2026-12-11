@@ -1291,7 +1291,10 @@ def _findings_for(tracker, edges):
         cwe = cwe or "UNKNOWN_CWE"
         rule = get_rule(cwe)
         confidence_label = "CONFIRMED" if edge.kind == "CONFIRMED_DATA_FLOW" else "POTENTIAL"
-        severity = rule.get_severity(confidence_label).upper() if rule else "HIGH"
+        severity = str(
+            sink.metadata.get("severity")
+            or (rule.get_severity(confidence_label) if rule else "HIGH")
+        ).upper()
         # HIGH follows the engine's own CONFIRMED label. Phase collectors record a sink with a
         # synthetic source id (`OS_COMMAND_EXECUTION`, `WEAK_HASH_ALGORITHM`) and still say
         # CONFIRMED, so this over-claims rather than under-claims: a `--min-confidence high`
