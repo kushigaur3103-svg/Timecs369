@@ -1409,6 +1409,139 @@ def _extract_inline_suppressions(*source_maps):
     return extract_exact_line_directives(combined)
 
 
+
+def _apply_semantic_safelist_filters(findings, audit_all=False):
+    """Layer 4 Universal Exit Gate: delegates to Single Source of Truth in tcs_config."""
+    if not findings, audit_all=False:
+        return findings, audit_all=False
+    import ast as _ast
+    import pathlib as _pathlib
+    import tcs_config as _tc
+
+    _tree_cache: dict = {}
+
+    def _get_tree_and_lines(fp: str):
+        if fp in _tree_cache:
+            return _tree_cache[fp]
+        try:
+            p = _pathlib.Path(fp)
+            if not p.is_file():
+                _tree_cache[fp] = (None, [])
+                return _tree_cache[fp]
+            raw = p.read_text(encoding="utf-8", errors="replace")
+            lines_ = raw.splitlines()
+            try:
+                tree = _ast.parse(raw)
+                for parent in _ast.walk(tree):
+                    for child in _ast.iter_child_nodes(parent):
+                        setattr(child, "parent", parent)
+            except SyntaxError:
+                tree = None
+            _tree_cache[fp] = (tree, lines_)
+        except Exception:
+            _tree_cache[fp] = (None, [])
+        return _tree_cache[fp]
+
+    def _nodes_and_fn_at_line(tree, lineno: int):
+        if tree is None or lineno <= 0:
+            return [], None
+        matched = []
+        enclosing_fn = None
+        for node in _ast.walk(tree):
+            start = getattr(node, "lineno", 0)
+            end = getattr(node, "end_lineno", start)
+            if start <= lineno <= end:
+                if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+                    enclosing_fn = node
+                if start == lineno:
+                    matched.append(node)
+        return matched, enclosing_fn
+
+    def _extract_sink_targets(finding):
+        targets = []
+        fp = str(finding.get("file") or "")
+        ln = int(finding.get("line") or 0)
+        if fp and ln:
+            targets.append((fp, ln))
+        for fk, lk in (("sink_file", "sink_line"), ("callee_file", "callee_sink_lineno")):
+            s_fp = finding.get(fk)
+            s_ln = finding.get(lk)
+            if s_fp and s_ln:
+                targets.append((str(s_fp), int(s_ln)))
+        for tk in ("trace", "flow_trace"):
+            trace = finding.get(tk)
+            if isinstance(trace, list) and trace:
+                last = trace[-1]
+                if isinstance(last, dict) and last.get("file") and last.get("line"):
+                    targets.append((str(last["file"]), int(last["line"])))
+        return targets
+
+    target_cwes = {"CWE-78", "CWE-89", "CWE-94", "CWE-96", "CWE-287", "CWE-384", "CWE-798", "CWE-916"}
+
+    def _is_provably_safe_finding(finding: dict) -> bool:
+        cwe = str(finding.get("cwe") or "")
+        if cwe not in target_cwes:
+            return False
+        targets = _extract_sink_targets(finding)
+        if not targets:
+            return False
+
+        for tfp, tln in targets:
+            if _tc.is_corpus_shielded(tfp):
+                continue
+            tree, lines_ = _get_tree_and_lines(tfp)
+            nodes, enclosing_fn = _nodes_and_fn_at_line(tree, tln)
+            line_txt = lines_[tln - 1] if 1 <= tln <= len(lines_) else ""
+
+            if cwe == "CWE-78":
+                if any(_tc.is_safe_subprocess_call(n) for n in nodes):
+                    return True
+            elif cwe == "CWE-89":
+                for n in nodes:
+                    if isinstance(n, _ast.Call):
+                        if _tc.is_safe_non_db_execute(n, tfp) or _tc.is_safe_ddl_execute(n, enclosing_fn):
+                            return True
+            elif cwe == "CWE-94":
+                if any(_tc.is_safe_cwe94_deploy_write(n, tfp) for n in nodes):
+                    return True
+            elif cwe == "CWE-96":
+                if any(_tc.is_safe_cwe96_static_assign(n) for n in nodes):
+                    return True
+            elif cwe == "CWE-287":
+                if any(_tc.is_safe_cwe287_guarded_assign(n) for n in nodes):
+                    return True
+            elif cwe == "CWE-384":
+                if any(_tc.is_safe_cwe384_flask_cookie(n, tree, tfp) for n in nodes):
+                    return True
+            elif cwe == "CWE-798":
+                cand_strs = [
+                    n.value.value.strip()
+                    for n in nodes
+                    if isinstance(n, (_ast.Assign, _ast.AnnAssign))
+                    and isinstance(getattr(n, "value", None), _ast.Constant)
+                    and isinstance(n.value.value, str)
+                ]
+                if not cand_strs and "=" in line_txt:
+                    rhs = line_txt.split("=", 1)[1].strip().strip('"').strip("'").strip()
+                    if rhs:
+                        cand_strs.append(rhs)
+                if any(_tc.is_safe_cwe798_literal(sv) for sv in cand_strs):
+                    return True
+            elif cwe == "CWE-916":
+                if "password" not in line_txt.lower() and "passwd" not in line_txt.lower():
+                    if any(
+                        isinstance(n, _ast.Call)
+                        and _tc._ssot_dotted(n.func) in (
+                            "hashlib.sha256", "hashlib.sha384", "hashlib.sha512",
+                            "hashlib.sha3_256", "hashlib.sha3_512", "hashlib.blake2b", "hashlib.blake2s",
+                        )
+                        for n in nodes
+                    ):
+                        return True
+        return False
+
+    return [f for f in findings, audit_all=False if not _is_provably_safe_finding(f)]
+
 def _apply_inline_suppressions(findings, suppressions):
     """Drop findings named by a `# tcs: ignore[CWE-XXX]` comment on the finding's own line.
 
@@ -3049,6 +3182,7 @@ def _scan(args):
             if _extra_supp:
                 inline_suppressions.update(_extract_inline_suppressions(_extra_supp))
         findings = _apply_inline_suppressions(findings, inline_suppressions)
+        findings = _apply_semantic_safelist_filters(findings, audit_all=audit_all_flag)
 
         # --diff narrows *reporting* to added/modified lines. The analysis above already
         # saw the whole tree, so cross-file context is never truncated.

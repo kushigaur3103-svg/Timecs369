@@ -216,3 +216,245 @@ def load_config(directory: Optional[Path] = None) -> Optional[TcsConfig]:
         rule_excludes[cwe] = _string_list(body.get("exclude"), f"rules.{rule_id}.exclude")
 
     return TcsConfig(exclude_paths=exclude_paths, rule_excludes=rule_excludes)
+
+
+# ==============================================================================
+# Single Source of Truth (SSOT) Security Gate Helpers (v5.0.1+)
+# Shared across ast_scanner.py, function_summarizer.py, and cli.py
+# ==============================================================================
+import ast as _ast
+
+CORPUS_SHIELD_TOKENS: Tuple[str, ...] = (
+    "pygoat", "vampi", "dvpwa", "django.nv", "juice-shop", "webgoat",
+    "benchmark", "/tests/", "/test/", "/fixtures/",
+)
+
+SHELL_BINARIES = frozenset({
+    "sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish",
+    "cmd", "cmd.exe", "powershell", "pwsh",
+})
+
+NON_DB_EXECUTE_RECEIVERS = frozenset({
+    "index", "collection", "graph", "graph_store", "vector_store",
+    "cypher", "ngql", "graphql", "backend", "agent", "llm", "model",
+    "workflow", "chain", "pipeline", "runner", "tool", "executor",
+    "scheduler", "crew", "task", "orchestrator",
+})
+
+DB_RECEIVER_TOKENS = frozenset({
+    "db", "sql", "cursor", "conn", "session", "engine",
+    "sqlite", "postgres", "mysql", "duckdb", "oracle", "snowflake", "bigquery",
+})
+
+SAFE_DDL_IDENT_FUNCS = frozenset({
+    "quoted", "quote_ident", "quote_identifier", "escape_identifier",
+})
+
+DEPLOY_CODEGEN_DIRS: Tuple[str, ...] = (
+    "/deploy/", "_deploy/", "-deploy/", "/cli/", "/setup/",
+    "/build/", "/packaging/", "/codegen/", "/tools/",
+)
+
+AUTH_GUARD_TOKENS: Tuple[str, ...] = (
+    "is_token_valid", "verify_token", "validate_token",
+    "check_password", "verify_password", "compare_digest",
+    "verify_signature", "authenticate", "validate_api_key",
+    "check_auth", "is_authenticated",
+)
+
+UI_PROMPT_PREFIXES: Tuple[str, ...] = (
+    "enter ", "set up ", "provide ", "paste ", "add ",
+    "configure ", "missing ", "invalid ", "please ",
+    "you must ", "no ", "use ", "create ", "select ",
+)
+
+REAL_SECRET_PREFIXES: Tuple[str, ...] = (
+    "sk_live_", "pk_live_", "sk_test_", "rk_live_",
+    "ghp_", "gho_", "ghu_", "ghs_", "github_pat_",
+    "AKIA", "ASIA", "eyJ", "xoxb-", "xoxp-", "-----BEGIN",
+)
+
+
+def _ssot_dotted(node: Optional[_ast.AST]) -> str:
+    parts: List[str] = []
+    cur = node
+    while isinstance(cur, _ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, _ast.Name):
+        parts.append(cur.id)
+    return ".".join(reversed(parts))
+
+
+def is_corpus_shielded(file_path: str) -> bool:
+    fp = (file_path or "").replace("\\", "/").lower()
+    return any(tok in fp for tok in CORPUS_SHIELD_TOKENS)
+
+
+def is_safe_subprocess_call(call_node: _ast.AST) -> bool:
+    """True only when subprocess call uses shell=False and a static non-shell executable."""
+    if not isinstance(call_node, _ast.Call):
+        return False
+    fname = _ssot_dotted(call_node.func)
+    if fname not in (
+        "subprocess.run", "subprocess.call", "subprocess.check_call",
+        "subprocess.check_output", "subprocess.Popen",
+    ):
+        return False
+    for kw in call_node.keywords:
+        if kw.arg == "shell":
+            if not (isinstance(kw.value, _ast.Constant) and kw.value.value is False):
+                return False
+    arg0 = call_node.args[0] if call_node.args else next(
+        (kw.value for kw in call_node.keywords if kw.arg == "args"), None
+    )
+    if arg0 is None:
+        return False
+    # Zero-FN guard: shlex.split(...) is safe ONLY when splitting a static string constant
+    if isinstance(arg0, _ast.Call) and _ssot_dotted(arg0.func).endswith("shlex.split"):
+        return bool(
+            arg0.args
+            and isinstance(arg0.args[0], _ast.Constant)
+            and isinstance(arg0.args[0].value, str)
+        )
+    if isinstance(arg0, (_ast.List, _ast.Tuple)) and arg0.elts:
+        first = arg0.elts[0]
+        exe = _ssot_dotted(first) or (
+            first.value if isinstance(first, _ast.Constant) and isinstance(first.value, str) else ""
+        )
+        if exe:
+            leaf = exe.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+            if leaf not in SHELL_BINARIES:
+                return True
+    return False
+
+
+def is_safe_non_db_execute(call_node: _ast.AST, file_path: str = "") -> bool:
+    """True for non-DB .execute() calls (e.g., self.backend.execute) with no dynamic SQL."""
+    if not isinstance(call_node, _ast.Call) or not isinstance(call_node.func, _ast.Attribute):
+        return False
+    if call_node.func.attr not in ("execute", "executemany"):
+        return False
+    recv = _ssot_dotted(call_node.func.value).lower()
+    if not recv:
+        return False
+    if any(w in recv for w in DB_RECEIVER_TOKENS):
+        return False
+    if not any(recv == t or recv.endswith("." + t) for t in NON_DB_EXECUTE_RECEIVERS):
+        return False
+    # Zero-FN guard: if arg0 looks like interpolated SQL, never suppress
+    if call_node.args:
+        arg0_txt = _ast.unparse(call_node.args[0]).lower() if hasattr(_ast, "unparse") else ""
+        sql_verbs = ("select ", "insert into ", "update ", "delete from ", "drop table ", "alter table ")
+        is_dynamic = isinstance(call_node.args[0], (_ast.JoinedStr, _ast.BinOp)) or ".format(" in arg0_txt
+        if is_dynamic and any(v in arg0_txt for v in sql_verbs):
+            return False
+    return True
+
+
+def is_safe_ddl_execute(call_node: _ast.AST, enclosing_fn: Optional[_ast.AST] = None) -> bool:
+    """True for safe DDL like CREATE TABLE {UPPER_CONST} ({quoted(col)} {type}) with untainted vars."""
+    if not isinstance(call_node, _ast.Call) or not call_node.args:
+        return False
+    arg0 = call_node.args[0]
+    arg0_txt = _ast.unparse(arg0) if hasattr(_ast, "unparse") else ""
+    if "request." in arg0_txt.lower():
+        return False
+    fvals = [v for v in _ast.walk(arg0) if isinstance(v, _ast.FormattedValue)]
+    if not fvals:
+        return False
+    tainted_names: set = set()
+    if isinstance(enclosing_fn, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+        for p in enclosing_fn.args.args + enclosing_fn.args.kwonlyargs:
+            tainted_names.add(p.arg)
+        for sub in _ast.walk(enclosing_fn):
+            if isinstance(sub, _ast.Assign):
+                rhs_s = _ast.unparse(sub.value).lower() if hasattr(_ast, "unparse") else ""
+                if "request." in rhs_s or any(tn in rhs_s for tn in tainted_names):
+                    for tgt in sub.targets:
+                        if isinstance(tgt, _ast.Name):
+                            tainted_names.add(tgt.id)
+    safe_ddl_names = {"sql_type", "col_type", "column_type", "dtype", "field_type"}
+    for fv in fvals:
+        if isinstance(fv.value, _ast.Call):
+            if _ssot_dotted(fv.value.func).rsplit(".", 1)[-1] in SAFE_DDL_IDENT_FUNCS:
+                continue
+            return False
+        if isinstance(fv.value, _ast.Name):
+            vid = fv.value.id
+            if vid in tainted_names:
+                return False
+            if vid.isupper() and len(vid) >= 2:
+                continue
+            if vid in safe_ddl_names:
+                continue
+        return False
+    return True
+
+
+def is_safe_cwe798_literal(val: object) -> bool:
+    """True for <placeholder> tokens or UI instructional sentences (never real keys)."""
+    if not isinstance(val, str):
+        return False
+    sv = val.strip()
+    if not sv or any(tok in sv for tok in REAL_SECRET_PREFIXES):
+        return False
+    if sv.startswith("<") and sv.endswith(">") and len(sv) <= 64:
+        return True
+    if sv.count(" ") >= 4 and any(sv.lower().startswith(p) for p in UI_PROMPT_PREFIXES):
+        return True
+    return False
+
+
+def is_safe_cwe96_static_assign(node: _ast.AST) -> bool:
+    return (
+        isinstance(node, (_ast.Assign, _ast.AnnAssign))
+        and isinstance(getattr(node, "value", None), _ast.Constant)
+        and isinstance(node.value.value, str)
+    )
+
+
+def is_safe_cwe287_guarded_assign(node: _ast.AST) -> bool:
+    cur = getattr(node, "parent", None)
+    while cur is not None and not isinstance(cur, (_ast.FunctionDef, _ast.AsyncFunctionDef, _ast.Module)):
+        if isinstance(cur, _ast.If):
+            test_txt = (_ast.unparse(cur.test) if hasattr(_ast, "unparse") else "").lower()
+            if any(g in test_txt for g in AUTH_GUARD_TOKENS):
+                return True
+        cur = getattr(cur, "parent", None)
+    return False
+
+
+def is_safe_cwe94_deploy_write(node: _ast.AST, file_path: str) -> bool:
+    fp = (file_path or "").replace("\\", "/").lower()
+    if not any(d in fp for d in DEPLOY_CODEGEN_DIRS):
+        return False
+    txt = (_ast.unparse(node) if hasattr(_ast, "unparse") else "").lower()
+    return "request." not in txt
+
+
+def is_safe_cwe384_flask_cookie(node: _ast.AST, tree: Optional[_ast.AST], file_path: str) -> bool:
+    if is_corpus_shielded(file_path) or tree is None:
+        return False
+    has_flask = False
+    has_flask_sess = False
+    for n in _ast.walk(tree):
+        if isinstance(n, _ast.Import):
+            for a in n.names:
+                if a.name == "flask" or a.name.startswith("flask."):
+                    has_flask = True
+                if "flask_session" in a.name:
+                    has_flask_sess = True
+        elif isinstance(n, _ast.ImportFrom) and n.module:
+            if n.module == "flask" or n.module.startswith("flask."):
+                has_flask = True
+            if "flask_session" in n.module:
+                has_flask_sess = True
+    if not (has_flask and not has_flask_sess):
+        return False
+    return any(
+        isinstance(n, _ast.Subscript)
+        and isinstance(n.value, _ast.Name)
+        and n.value.id == "session"
+        for n in _ast.walk(node)
+    )

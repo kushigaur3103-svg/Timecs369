@@ -350,8 +350,8 @@ class FunctionSummarizer:
                             if not (_has_shell_true or _is_cmd_imp):
                                 continue
                     if cwe == "CWE-89" and call_name in ("execute", "executemany") and isinstance(sub.func, ast.Attribute):
-                        _recv89_l = (self._callee_name(sub.func.value) or "").lower()
-                        if _recv89_l in ("index", "collection", "graph", "graph_store", "vector_store", "cypher", "ngql", "graphql"):
+                        from tcs_config import is_safe_non_db_execute as _ssot_non_db_89
+                        if _ssot_non_db_89(sub, fp_sum_low):
                             if not any(
                                 isinstance(n_89, ast.Call) and self._callee_name(n_89.func) == "text"
                                 for n_89 in ast.walk(sub)
