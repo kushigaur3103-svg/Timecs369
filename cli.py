@@ -1412,8 +1412,8 @@ def _extract_inline_suppressions(*source_maps):
 
 def _apply_semantic_safelist_filters(findings, audit_all=False):
     """Layer 4 Universal Exit Gate: delegates to Single Source of Truth in tcs_config."""
-    if not findings, audit_all=False:
-        return findings, audit_all=False
+    if audit_all or not findings:
+        return findings
     import ast as _ast
     import pathlib as _pathlib
     import tcs_config as _tc
@@ -1540,7 +1540,7 @@ def _apply_semantic_safelist_filters(findings, audit_all=False):
                         return True
         return False
 
-    return [f for f in findings, audit_all=False if not _is_provably_safe_finding(f)]
+    return [f for f in findings if not _is_provably_safe_finding(f)]
 
 def _apply_inline_suppressions(findings, suppressions):
     """Drop findings named by a `# tcs: ignore[CWE-XXX]` comment on the finding's own line.

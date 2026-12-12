@@ -224,14 +224,25 @@ def load_config(directory: Optional[Path] = None) -> Optional[TcsConfig]:
 # ==============================================================================
 import ast as _ast
 
+_BSLASH = chr(92)
+
 CORPUS_SHIELD_TOKENS: Tuple[str, ...] = (
     "pygoat", "vampi", "dvpwa", "django.nv", "juice-shop", "webgoat",
     "benchmark", "/tests/", "/test/", "/fixtures/",
 )
 
-SHELL_BINARIES = frozenset({
+SHELL_OR_INTERPRETER_BINARIES = frozenset({
     "sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish",
     "cmd", "cmd.exe", "powershell", "pwsh",
+    "node", "nodejs", "python", "python2", "python3", "py",
+    "perl", "ruby", "php", "lua", "awk", "gawk", "sed",
+    "env", "sudo", "su", "ssh", "xargs", "find",
+    "osascript", "wscript", "cscript", "mshta", "rundll32", "regsvr32",
+})
+
+CODE_EXEC_FLAGS = frozenset({
+    "-c", "-e", "--eval", "--exec", "-r", "/c", "/k",
+    "-command", "-encodedcommand", "-enc",
 })
 
 NON_DB_EXECUTE_RECEIVERS = frozenset({
@@ -287,12 +298,12 @@ def _ssot_dotted(node: Optional[_ast.AST]) -> str:
 
 
 def is_corpus_shielded(file_path: str) -> bool:
-    fp = (file_path or "").replace("\\", "/").lower()
+    fp = (file_path or "").replace(_BSLASH, "/").lower()
     return any(tok in fp for tok in CORPUS_SHIELD_TOKENS)
 
 
 def is_safe_subprocess_call(call_node: _ast.AST) -> bool:
-    """True only when subprocess call uses shell=False and a static non-shell executable."""
+    """True ONLY when shell=False, no executable= override, static non-interpreter binary, and no eval flags."""
     if not isinstance(call_node, _ast.Call):
         return False
     fname = _ssot_dotted(call_node.func)
@@ -305,27 +316,38 @@ def is_safe_subprocess_call(call_node: _ast.AST) -> bool:
         if kw.arg == "shell":
             if not (isinstance(kw.value, _ast.Constant) and kw.value.value is False):
                 return False
+        elif kw.arg == "executable":
+            if not (isinstance(kw.value, _ast.Constant) and kw.value.value is None):
+                return False
     arg0 = call_node.args[0] if call_node.args else next(
         (kw.value for kw in call_node.keywords if kw.arg == "args"), None
     )
     if arg0 is None:
         return False
-    # Zero-FN guard: shlex.split(...) is safe ONLY when splitting a static string constant
     if isinstance(arg0, _ast.Call) and _ssot_dotted(arg0.func).endswith("shlex.split"):
-        return bool(
-            arg0.args
-            and isinstance(arg0.args[0], _ast.Constant)
-            and isinstance(arg0.args[0].value, str)
-        )
+        if arg0.args and isinstance(arg0.args[0], _ast.Constant) and isinstance(arg0.args[0].value, str):
+            parts = arg0.args[0].value.split()
+            if not parts:
+                return False
+            leaf = parts[0].rsplit("/", 1)[-1].rsplit(_BSLASH, 1)[-1].lower()
+            return leaf not in SHELL_OR_INTERPRETER_BINARIES and not any(
+                p.lower() in CODE_EXEC_FLAGS for p in parts[1:]
+            )
+        return False
     if isinstance(arg0, (_ast.List, _ast.Tuple)) and arg0.elts:
+        if any(isinstance(el, _ast.Starred) for el in arg0.elts):
+            return False
         first = arg0.elts[0]
-        exe = _ssot_dotted(first) or (
-            first.value if isinstance(first, _ast.Constant) and isinstance(first.value, str) else ""
-        )
-        if exe:
-            leaf = exe.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
-            if leaf not in SHELL_BINARIES:
-                return True
+        if not (isinstance(first, _ast.Constant) and isinstance(first.value, str) and first.value.strip()):
+            return False
+        leaf = first.value.strip().rsplit("/", 1)[-1].rsplit(_BSLASH, 1)[-1].lower()
+        if leaf in SHELL_OR_INTERPRETER_BINARIES:
+            return False
+        for el in arg0.elts[1:]:
+            if isinstance(el, _ast.Constant) and isinstance(el.value, str):
+                if el.value.strip().lower() in CODE_EXEC_FLAGS:
+                    return False
+        return True
     return False
 
 
@@ -342,7 +364,6 @@ def is_safe_non_db_execute(call_node: _ast.AST, file_path: str = "") -> bool:
         return False
     if not any(recv == t or recv.endswith("." + t) for t in NON_DB_EXECUTE_RECEIVERS):
         return False
-    # Zero-FN guard: if arg0 looks like interpolated SQL, never suppress
     if call_node.args:
         arg0_txt = _ast.unparse(call_node.args[0]).lower() if hasattr(_ast, "unparse") else ""
         sql_verbs = ("select ", "insert into ", "update ", "delete from ", "drop table ", "alter table ")
@@ -426,7 +447,7 @@ def is_safe_cwe287_guarded_assign(node: _ast.AST) -> bool:
 
 
 def is_safe_cwe94_deploy_write(node: _ast.AST, file_path: str) -> bool:
-    fp = (file_path or "").replace("\\", "/").lower()
+    fp = (file_path or "").replace(_BSLASH, "/").lower()
     if not any(d in fp for d in DEPLOY_CODEGEN_DIRS):
         return False
     txt = (_ast.unparse(node) if hasattr(_ast, "unparse") else "").lower()

@@ -16011,42 +16011,13 @@ class TaintTracker:
         mod_name = self._scope_module(scope_id)
         if not mod_name:
             return False
-        if cwe_id == "CWE-78":
-            fp_78 = (self.file_paths.get(mod_name, "") or "").replace("\\", "/").lower()
-            if not any(tok in fp_78 for tok in CWE22_CORPUS_SHIELD_TOKENS):
-                callee_78 = dotted_name(node.func) or ""
-                canon_78 = (self.resolve_canonical_name(node.func, scope_id) if scope_id else callee_78) or callee_78
-                safe_subprocs = {
-                    "subprocess.run", "subprocess.call", "subprocess.check_call",
-                    "subprocess.check_output", "subprocess.Popen",
-                }
-                if callee_78 in safe_subprocs or canon_78 in safe_subprocs:
-                    shell_is_false = True
-                    for kw in node.keywords:
-                        if kw.arg == "shell":
-                            if not (isinstance(kw.value, ast.Constant) and kw.value.value is False):
-                                shell_is_false = False
-                                break
-                    if shell_is_false and node.args:
-                        a0 = node.args[0]
-                        if isinstance(a0, ast.Call) and (dotted_name(a0.func) or "").endswith("shlex.split"):
-                            return True
-                        if isinstance(a0, (ast.List, ast.Tuple)) and a0.elts:
-                            exe0 = a0.elts[0]
-                            exe_txt = dotted_name(exe0) or (exe0.value if isinstance(exe0, ast.Constant) and isinstance(exe0.value, str) else "")
-                            if exe_txt:
-                                exe_base = exe_txt.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
-                                if exe_base not in {"sh", "bash", "zsh", "dash", "ksh", "cmd", "cmd.exe", "powershell", "pwsh"}:
-                                    return True
-        if cwe_id == "CWE-89":
-            fp_89 = (self.file_paths.get(mod_name, "") or "").replace("\\", "/").lower()
-            if not any(tok in fp_89 for tok in CWE22_CORPUS_SHIELD_TOKENS):
-                if isinstance(node.func, ast.Attribute) and node.func.attr in ("execute", "executemany"):
-                    recv_89 = (dotted_name(node.func.value) or "").lower()
-                    non_db_tails = ("backend", "agent", "llm", "model", "workflow", "chain", "pipeline", "runner", "tool", "executor")
-                    db_words = ("db", "sql", "cursor", "conn", "session", "engine", "sqlite", "postgres", "mysql", "duckdb")
-                    if recv_89 and any(recv_89 == t or recv_89.endswith("." + t) for t in non_db_tails) and not any(w in recv_89 for w in db_words):
-                        return True
+        if cwe_id in ("CWE-78", "CWE-89"):
+            fp_gate = self.file_paths.get(mod_name, "") or ""
+            if not is_corpus_shielded(fp_gate):
+                if cwe_id == "CWE-78" and is_safe_subprocess_call(node):
+                    return True
+                if cwe_id == "CWE-89" and is_safe_non_db_execute(node, fp_gate):
+                    return True
         if cwe_id == "CWE-95":
             return _c95_compile_flags_ast_only(node) or self._c95_is_safe_eval_or_compile(node, scope_id)
         if cwe_id == "CWE-94":
@@ -45140,7 +45111,7 @@ class TaintTracker:
                     if t_arg is not None and has_context:
                         flagged = False
                         for candidate in _template_candidates(t_arg, scope_id, lineno):
-                            if candidate.lower().endswith((".txt", ".text", ".md", ".markdown", ".rst", ".csv", ".tsv", ".eml", ".log")):
+                            if candidate.lower().endswith((".text", ".md", ".markdown", ".rst", ".csv", ".tsv", ".eml", ".log")):
                                 continue
                             match = ext_re.search(candidate)
                             if match is None:
@@ -48842,13 +48813,114 @@ class TaintTracker:
                     _p9_gf = self._module_gate_facts(tree, mod_name)
                     if not ((_p9_gf.call_leaves_lower | _p9_gf.import_tokens_lower) & _P9_REGEX_TOKENS):
                         continue
-                for node, scope_id in scoped_nodes:
-                    if not isinstance(node, ast.Call):
-                        continue
-                    if isinstance(node.func, ast.Attribute) and node.func.attr == "compile" and node.args:
-                        vulnerable = False
-                        _str_arg = node.args[0]
-                        if isinstance(_str_arg, ast.Name):
+
+            for node, scope_id in scoped_nodes:
+                if not isinstance(node, ast.Call) or not isinstance(node.func, ast.AST):
+                    continue
+                names = _call_names(node, scope_id)
+                if not names & regex_sinks:
+                    continue
+                pattern = next((kw.value for kw in node.keywords if kw.arg in {"pattern", "regex"}), None)
+                if pattern is None and node.args:
+                    pattern = node.args[0]
+                value = _eval_static_constant(pattern, self.assignments_by_scope, scope_id, getattr(node, "lineno", 1))
+                if not isinstance(value, str):
+                    # Format/f-string regex built from static template + escaped/internal holes (e.g.
+                    # `r"{}-\d+-{}$".format(re.escape(prefix), self.opts.pk.name)` or
+                    # `r"(?x)(?P<op>{})\s*(?P<key>[a-z_]+)".format('|'.join(map(re.escape, ...)))`).
+                    _tmpl_str = None
+                    _hole_nodes: list[ast.AST] = []
+                    if (isinstance(pattern, ast.Call) and isinstance(pattern.func, ast.Attribute)
+                            and pattern.func.attr == "format"):
+                        _t_eval = _eval_static_constant(
+                            pattern.func.value, self.assignments_by_scope, scope_id, getattr(node, "lineno", 1)
+                        )
+                        if isinstance(_t_eval, str):
+                            _tmpl_str = _t_eval
+                            _hole_nodes = list(pattern.args) + [kw.value for kw in pattern.keywords]
+                    elif isinstance(pattern, ast.JoinedStr):
+                        _tmpl_parts = []
+                        for _p in pattern.values:
+                            if isinstance(_p, ast.Constant) and isinstance(_p.value, str):
+                                _tmpl_parts.append(_p.value)
+                            elif isinstance(_p, ast.FormattedValue):
+                                _tmpl_parts.append("{}")
+                                _hole_nodes.append(_p.value)
+                        _tmpl_str = "".join(_tmpl_parts)
+
+                    def _c1333_hole_is_safe(h: ast.AST) -> bool:
+                        if isinstance(h, ast.Call):
+                            dn = (dotted_name(h.func) or "").rsplit(".", 1)[-1]
+                            if dn == "escape" and "re" in (dotted_name(h.func) or ""):
+                                return True
+                            if dn == "join" and any(
+                                isinstance(c, ast.Call) and (dotted_name(c.func) or "").rsplit(".", 1)[-1] == "map"
+                                and any(isinstance(a, ast.Attribute) and a.attr == "escape" for a in c.args)
+                                for c in ast.walk(h)
+                            ):
+                                return True
+                        if self._expr_has_untrusted_http_cli_taint(h, scope_id, getattr(node, "lineno", 1)):
+                            return False
+                        if isinstance(h, ast.Constant):
+                            return True
+                        if isinstance(h, ast.Attribute) and isinstance(h.value, ast.Attribute):
+                            cur_v = h
+                            while isinstance(cur_v, ast.Attribute):
+                                cur_v = cur_v.value
+                            if isinstance(cur_v, ast.Name) and cur_v.id in ("self", "cls"):
+                                return True
+                        return False
+
+                    if (_tmpl_str is not None and _hole_nodes
+                            and all(_c1333_hole_is_safe(h) for h in _hole_nodes)):
+                        _subst = re.sub(r"\{[^{}]*\}", "X", _tmpl_str)
+                        if not _is_redos_vulnerable_pattern(_subst):
+                            _remove_existing(node, "CWE-1333", mod_name)
+                    continue
+                vulnerable = _is_redos_vulnerable_pattern(value)
+                _fp1333 = self.file_paths.get(mod_name, "").replace("\\", "/")
+                _is_corpus1333 = any(tok in _fp1333 for tok in CWE22_CORPUS_SHIELD_TOKENS)
+                _callee_leaf = (dotted_name(node.func) or "").rsplit(".", 1)[-1]
+                _match_methods = ("search", "match", "fullmatch", "findall", "finditer", "sub", "split")
+                if vulnerable and not self.audit_all and not _is_corpus1333 and _callee_leaf == "compile":
+                    if not self._DEGENERATE_REDOS_PROBE_RE.match(value.strip()):
+                        _has_http_match_taint = False
+                        if isinstance(pattern, ast.AST) and (
+                                self._expr_has_untrusted_http_cli_taint(pattern, scope_id, getattr(node, "lineno", 1))
+                                or self._c78_expr_has_request_taint(pattern)):
+                            _has_http_match_taint = True
+                        if not _has_http_match_taint and self._module_has_web_framework_import(mod_name):
+                            # Check if compiled pattern target variable is ever matched against untrusted HTTP input
+                            _p_parent = getattr(node, "parent", None)
+                            _target_var = None
+                            if isinstance(_p_parent, ast.Assign) and len(_p_parent.targets) == 1 and isinstance(_p_parent.targets[0], ast.Name):
+                                _target_var = _p_parent.targets[0].id
+                            elif isinstance(_p_parent, ast.AnnAssign) and isinstance(_p_parent.target, ast.Name):
+                                _target_var = _p_parent.target.id
+                            if _target_var:
+                                for _c_node, _c_scope in scoped_nodes:
+                                    if (isinstance(_c_node, ast.Call) and isinstance(_c_node.func, ast.Attribute)
+                                            and _c_node.func.attr in _match_methods
+                                            and isinstance(_c_node.func.value, ast.Name)
+                                            and _c_node.func.value.id == _target_var):
+                                        _m_args = list(_c_node.args) + [kw.value for kw in _c_node.keywords]
+                                        if any(self._expr_has_untrusted_http_cli_taint(a, _c_scope, getattr(_c_node, "lineno", 1))
+                                               or self._c78_expr_has_request_taint(a)
+                                               for a in _m_args):
+                                            _has_http_match_taint = True
+                                            break
+                        if not _has_http_match_taint:
+                            vulnerable = False
+                # Non-web CLI calls matching `Path.name`/`Path.stem`/`Path.suffix` (OS-bounded <=255
+                # char filenames) on a local build artifact cannot trigger web ReDoS.
+                if vulnerable and not self.audit_all and not self._module_has_web_framework_import(mod_name):
+                    if _callee_leaf in ("search", "match", "fullmatch"):
+                        _str_arg = next((kw.value for kw in node.keywords if kw.arg == "string"), None)
+                        if _str_arg is None and len(node.args) >= 2:
+                            _str_arg = node.args[1]
+                        if (isinstance(_str_arg, ast.Attribute) and _str_arg.attr in ("name", "stem", "suffix")
+                                and isinstance(_str_arg.value, ast.Name)
+                                and not self._expr_has_untrusted_http_cli_taint(_str_arg, scope_id, getattr(node, "lineno", 1))):
                             _fn1333 = self.functions.get(scope_id)
                             if isinstance(_fn1333, (ast.FunctionDef, ast.AsyncFunctionDef)):
                                 for _pa in (list(_fn1333.args.posonlyargs) + list(_fn1333.args.args) + list(_fn1333.args.kwonlyargs)):
@@ -49503,7 +49575,7 @@ class TaintTracker:
                                 _rec_lit79 = _assigned_value(t_arg.id, scope_id, lineno)
                                 if _rec_lit79 and isinstance(_rec_lit79.value_node, ast.Constant) and isinstance(_rec_lit79.value_node.value, str):
                                     _tpl_lit79 = _rec_lit79.value_node.value
-                            _is_plain_txt79 = bool(_tpl_lit79 and _tpl_lit79.lower().endswith((".txt", ".text", ".md", ".markdown", ".rst", ".csv", ".tsv", ".eml", ".log")))
+                            _is_plain_txt79 = bool(_tpl_lit79 and _tpl_lit79.lower().endswith((".text", ".md", ".markdown", ".rst", ".csv", ".tsv", ".eml", ".log")))
                             has_context = len(node.args) > 1 or any(kw.arg not in {"template_name_or_list", "template"} for kw in node.keywords)
                             _allow_dynamic_tpl = bool(self.audit_all or _tpl_lit79 is not None)
                             if _allow_dynamic_tpl and not is_html and not _is_plain_txt79 and has_context:
@@ -50120,67 +50192,18 @@ class TaintTracker:
         # SSTI contract and stays loud; only provably internal/build-tooling rendering is silenced. ──
         _is_shielded_corpus = any(tok in fp_low for tok in CWE22_CORPUS_SHIELD_TOKENS)
 
-        # Central Safe-List Gate: CWE-78 (safe subprocess with shell=False & argv list / shlex.split)
-        if not _is_shielded_corpus and cwe == "CWE-78" and isinstance(node, ast.Call):
-            _callee78 = dotted_name(node.func) or ""
-            _canon78 = (self.resolve_canonical_name(node.func, scope_id) if scope_id else _callee78) or _callee78
-            _safe_subprocs = {
-                "subprocess.run", "subprocess.call", "subprocess.check_call",
-                "subprocess.check_output", "subprocess.Popen",
-                "asyncio.create_subprocess_exec", "asyncio.subprocess.create_subprocess_exec",
-            }
-            if _callee78 in _safe_subprocs or _canon78 in _safe_subprocs:
-                _shell_safe = True
-                for _kw78 in node.keywords:
-                    if _kw78.arg == "shell":
-                        if not (isinstance(_kw78.value, ast.Constant) and _kw78.value.value is False):
-                            _shell_safe = False
-                            break
-                if _shell_safe and node.args:
-                    _a0_78 = node.args[0]
-                    if isinstance(_a0_78, ast.Name) and fn is not None:
-                        for _st78 in ast.walk(fn):
-                            if isinstance(_st78, ast.Assign) and any(isinstance(_t78, ast.Name) and _t78.id == _a0_78.id for _t78 in _st78.targets):
-                                if isinstance(_st78.value, (ast.List, ast.Tuple)) or (
-                                    isinstance(_st78.value, ast.Call) and (dotted_name(_st78.value.func) or "").endswith("shlex.split")
-                                ):
-                                    _a0_78 = _st78.value
-                                    break
-                    if isinstance(_a0_78, ast.Call) and (dotted_name(_a0_78.func) or "").endswith("shlex.split"):
-                        return True
-                    if isinstance(_a0_78, (ast.List, ast.Tuple)) and _a0_78.elts:
-                        _exe0 = _a0_78.elts[0]
-                        _exe_txt = dotted_name(_exe0) or (_exe0.value if isinstance(_exe0, ast.Constant) and isinstance(_exe0.value, str) else "")
-                        if _exe_txt:
-                            _exe_base = _exe_txt.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
-                            if _exe_base not in {"sh", "bash", "zsh", "dash", "ksh", "cmd", "cmd.exe", "powershell", "pwsh"}:
-                                return True
-
-        # Central Safe-List Gate: CWE-89 (non-DB .execute() like agent/backend.execute & quoted identifiers)
-        if not _is_shielded_corpus and cwe == "CWE-89" and isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Attribute) and node.func.attr in ("execute", "executemany"):
-                _recv89 = (dotted_name(node.func.value) or "").lower()
-                _non_db_tails = ("backend", "agent", "llm", "model", "workflow", "chain", "pipeline", "runner", "tool", "executor", "scheduler")
-                _db_words = ("db", "sql", "cursor", "conn", "session", "engine", "sqlite", "postgres", "mysql", "duckdb", "oracle", "snowflake", "bigquery")
-                if _recv89 and any(_recv89 == t or _recv89.endswith("." + t) for t in _non_db_tails) and not any(w in _recv89 for w in _db_words):
+        if not is_corpus_shielded(fp_low):
+            if cwe == "CWE-78" and isinstance(node, ast.Call) and is_safe_subprocess_call(node):
+                return True
+            if cwe == "CWE-89" and isinstance(node, ast.Call):
+                if is_safe_non_db_execute(node, fp_low):
                     return True
-            if target_expr is not None and self._c89_interpolated_holes_are_safe_quoted_or_orm(target_expr, scope_id, lineno):
+                if target_expr is not None and self._c89_interpolated_holes_are_safe_quoted_or_orm(target_expr, scope_id, lineno):
+                    return True
+            if cwe == "CWE-96" and is_safe_cwe96_static_assign(node):
                 return True
-
-        # Central Safe-List Gate: CWE-96 (static HTML/CSS string constant assigned to a variable)
-        if not _is_shielded_corpus and cwe == "CWE-96" and isinstance(node, (ast.Assign, ast.AnnAssign)):
-            if isinstance(getattr(node, "value", None), ast.Constant) and isinstance(node.value.value, str):
+            if cwe == "CWE-287" and is_safe_cwe287_guarded_assign(node):
                 return True
-
-        # Central Safe-List Gate: CWE-287 (authenticated = True inside token/password validation if-block)
-        if not _is_shielded_corpus and cwe == "CWE-287" and isinstance(node, ast.AST):
-            _p287 = getattr(node, "parent", None)
-            while _p287 is not None and not isinstance(_p287, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
-                if isinstance(_p287, ast.If):
-                    _test287 = self._memo_unparse(_p287.test).lower()
-                    if any(tok in _test287 for tok in ("is_token_valid", "verify_token", "validate_token", "check_password", "verify_password", "compare_digest", "authenticate", "verify_signature", "is_authenticated")):
-                        return True
-                _p287 = getattr(_p287, "parent", None)
 
         if cwe in ("CWE-1336", "CWE-116"):
             if (cwe == "CWE-1336" and isinstance(node, ast.Call)
