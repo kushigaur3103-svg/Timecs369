@@ -42740,7 +42740,7 @@ class TaintTracker:
                     )
                     if _fn89_ret is not None:
                         _rets89 = [s.value for s in ast.walk(_fn89_ret) if isinstance(s, ast.Return) and s.value is not None]
-                        _fn89_scope = f"{_mod89_v}:function:{_fn89_ret.name}"
+                        _fn89_scope = f"{_mod89}:function:{_fn89_ret.name}"
                         def _fn89_ret_safe(rv_node: ast.AST) -> bool:
                             if _hole_is_safe(rv_node, h_depth + 1):
                                 return True
