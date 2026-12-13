@@ -21552,17 +21552,24 @@ class TaintTracker:
                         if isinstance(sub.func.value, ast.Constant) and isinstance(sub.func.value.value, str) and SQL_KEYWORD_RE.search(sub.func.value.value):
                             return False
         fn_name = func_node.name
-        for m_name, m_tree in self.modules.items():
-            if m_tree is None:
-                continue
+        calls_by_leaf = getattr(self, "_c89_calls_by_leaf", None)
+        if calls_by_leaf is None:
+            calls_by_leaf = {}
+            for m_name, m_tree in self.modules.items():
+                if m_tree is None:
+                    continue
+                for n in ast.walk(m_tree):
+                    if isinstance(n, ast.Call):
+                        leaf = (dotted_name(n.func) or "").rsplit(".", 1)[-1]
+                        calls_by_leaf.setdefault(leaf, []).append((m_name, n))
+            self._c89_calls_by_leaf = calls_by_leaf
+        for m_name, n in calls_by_leaf.get(fn_name, ()):
             m_is_web = self._module_has_web_framework_import(m_name)
-            for n in ast.walk(m_tree):
-                if isinstance(n, ast.Call) and (dotted_name(n.func) or "").rsplit(".", 1)[-1] == fn_name:
-                    c_args = list(n.args) + [kw.value for kw in n.keywords]
-                    if m_is_web and any(not isinstance(a, ast.Constant) for a in c_args):
-                        return False
-                    if any(self._expr_has_untrusted_http_cli_taint(a, f"{m_name}:global", getattr(n, "lineno", 1)) for a in c_args):
-                        return False
+            c_args = list(n.args) + [kw.value for kw in n.keywords]
+            if m_is_web and any(not isinstance(a, ast.Constant) for a in c_args):
+                return False
+            if any(self._expr_has_untrusted_http_cli_taint(a, f"{m_name}:global", getattr(n, "lineno", 1)) for a in c_args):
+                return False
         param_names = {
             a.arg for a in (
                 list(func_node.args.posonlyargs)
@@ -52036,10 +52043,20 @@ class TaintTracker:
         _removed_sink_obj_ids: set[int] = set()
         self._taint_reachable_modules = _taint_reachable_modules
         self._cascade_node_memo = {}
+        _cwe_loop_times: dict[str, float] = {}
+        _cwe_loop_counts: dict[str, int] = {}
+        _prev_rec_t = _time.perf_counter()
+        _prev_rec_cwe = None
         try:
             for record in _cascade_records:
+                _now_rec_t = _time.perf_counter()
+                if _prev_rec_cwe is not None:
+                    _cwe_loop_times[_prev_rec_cwe] = _cwe_loop_times.get(_prev_rec_cwe, 0.0) + (_now_rec_t - _prev_rec_t)
+                _prev_rec_t = _now_rec_t
                 sink = record.security_node
                 cwe = sink.metadata.get("cwe")
+                _prev_rec_cwe = str(cwe or "NONE")
+                _cwe_loop_counts[_prev_rec_cwe] = _cwe_loop_counts.get(_prev_rec_cwe, 0) + 1
                 _rec_lines = self._source_lines_by_file.get(sink.location.file)
                 if _rec_lines and 1 <= record.lineno <= len(_rec_lines):
                     if self._line_suppressed_by_noqa(_rec_lines[record.lineno - 1], cwe=cwe):
@@ -52768,8 +52785,11 @@ class TaintTracker:
                                 continue
                         self.edges.append(DataFlowEdge(source_id=taint.source_id or "UNKNOWN", target_id=sink.id, kind="POTENTIAL_DATA_FLOW", confidence=0.50, transform=full_path_str, proof_graph=pg))
         finally:
+            if _prev_rec_cwe is not None:
+                _cwe_loop_times[_prev_rec_cwe] = _cwe_loop_times.get(_prev_rec_cwe, 0.0) + (_time.perf_counter() - _prev_rec_t)
             self._taint_reachable_modules = None
             self._cascade_node_memo = None
+            self._c89_calls_by_leaf = None
             for _m_tree in self.modules.values():
                 _m_tree.__dict__.pop("_tcs_c22_mod_untrusted_src", None)
                 _m_tree.__dict__.pop("_tcs_module_unparse", None)
@@ -52790,12 +52810,16 @@ class TaintTracker:
             _m_tree.__dict__.pop("_tcs_route_wired_names", None)
         self.release_collector_gate_scratch()
         _t_cascade_end = _time.perf_counter()
+        _top_cwe_str = " ".join(
+            f"{k}={v:.2f}s({_cwe_loop_counts.get(k, 0)})"
+            for k, v in sorted(_cwe_loop_times.items(), key=lambda kv: -kv[1])[:5]
+        )
         print(f"TimeCodeSecurity [PROFILE] Graph evaluation (per-sink cascade): "
               f"{_t_cascade_end - _t_cascade:.2f}s ({len(self.sink_records)} sink records) "
               f"[ssl={_t_after_ssl - _t_cascade:.2f}s loop={_t_after_loop - _t_after_ssl:.2f}s "
               f"reconcile={_t_after_reconcile - _t_after_loop:.2f}s "
               f"exposure={_t_after_exposure - _t_after_reconcile:.2f}s "
-              f"gc_scratch={_t_cascade_end - _t_after_exposure:.2f}s]",
+              f"gc_scratch={_t_cascade_end - _t_after_exposure:.2f}s | top_cwe: {_top_cwe_str}]",
               file=_sys.stderr)
         _t_end = _time.perf_counter()
         self._checkpoint_phase = "Analysis complete (reconcile/report serialization)"
