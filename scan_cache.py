@@ -429,11 +429,14 @@ class ScanCache:
         self.close()
 
     def close(self) -> None:
-        """Close SQLite connection immediately and trigger garbage collection."""
+        """Close SQLite connection immediately; only force GC on Windows file-handle locks."""
+        closed = False
         if self._conn is not None:
             try:
                 self._conn.close()
+                closed = True
             except sqlite3.Error:
                 pass
             self._conn = None
-        gc.collect()
+        if closed and os.name == "nt":
+            gc.collect()

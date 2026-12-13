@@ -92,6 +92,7 @@ def build_ext_modules(
     """Build Cython Extension modules using Cython.Build.cythonize."""
     from setuptools import Extension
     from Cython.Build import cythonize
+    from Cython.Compiler import Options as _cython_options
 
     base = Path(root_dir) if root_dir is not None else Path(__file__).resolve().parent
     env_mods = (os.environ.get("TCS_CYTHON_MODULES") or "").strip()
@@ -108,6 +109,9 @@ def build_ext_modules(
     merged_directives.update(_RUNTIME_DIRECTIVES)
     if directives:
         merged_directives.update(directives)
+    docstrings_opt = merged_directives.pop("docstrings", None)
+    if docstrings_opt is not None:
+        _cython_options.docstrings = bool(docstrings_opt)
     ea_default = ["/O1"] if os.name == "nt" else ["-O1"]
     ea_big = ["/Od"] if os.name == "nt" else ["-O0"]
     extensions = []
