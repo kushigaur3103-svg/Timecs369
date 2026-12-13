@@ -21,16 +21,22 @@ unresolvable value is left alone rather than guessed at.
 
 from __future__ import annotations
 
+import ast
 import re
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 from . import yaml_lite
 
 __all__ = ["is_iac_security_path", "is_workflow_yaml_path", "is_terraform_path",
+           "is_dependabot_yaml_path", "is_django_settings_path",
            "is_kubernetes_manifest", "audit_iac_security_files"]
 
 WORKFLOW_SUFFIXES = (".yml", ".yaml")
 KIND_WORKLOADS = frozenset({"Pod", "Deployment", "DaemonSet", "StatefulSet", "Job", "CronJob"})
+ROOT_USER_VALUES = frozenset({"root", "0", "root:root", "0:0", "root:0", "0:root"})
+_SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_DOCKERFILE_USER_RE = re.compile(r"^\s*USER\s+([^\s#]+)", re.IGNORECASE)
+_DOCKERFILE_FROM_RE = re.compile(r"^\s*FROM\s+", re.IGNORECASE)
 
 # Expressions an outside contributor controls. `github.sha` and `github.ref` on a push are the
 # repository's own code and are deliberately absent.
@@ -74,13 +80,35 @@ def is_terraform_path(path: str) -> bool:
     return str(path).replace("\\", "/").lower().endswith(".tf")
 
 
+def is_dependabot_yaml_path(path: str) -> bool:
+    normalized = str(path).replace("\\", "/").lower()
+    parts = [p for p in normalized.split("/") if p]
+    return len(parts) >= 2 and parts[-2] == ".github" and parts[-1] in ("dependabot.yml", "dependabot.yaml")
+
+
+def _is_dockerfile_path(path: str) -> bool:
+    name = str(path).replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return name.startswith("dockerfile") or name.endswith(".dockerfile")
+
+
+def is_django_settings_path(path: str) -> bool:
+    normalized = str(path).replace("\\", "/").lower()
+    parts = [p for p in normalized.split("/") if p]
+    if not parts:
+        return False
+    name = parts[-1]
+    if not name.endswith(".py") or name.startswith("test_") or "tests" in parts[:-1]:
+        return False
+    return name == "settings.py" or ("settings" in parts[:-1])
+
+
 def is_iac_security_path(path: str) -> bool:
-    """The path-decidable half of this family: GitHub Actions workflows and Terraform.
+    """The path-decidable half of this family: GitHub Actions workflows, Dependabot, and Terraform.
 
     Kubernetes is deliberately not here -- a workload manifest can sit at any path, so it is
     claimed by ``is_kubernetes_manifest`` on content instead of on a directory name.
     """
-    return is_workflow_yaml_path(path) or is_terraform_path(path)
+    return is_workflow_yaml_path(path) or is_terraform_path(path) or is_dependabot_yaml_path(path)
 
 
 def is_kubernetes_manifest(source: str) -> bool:
@@ -190,6 +218,109 @@ def _gha_permissions(file_path: str, root: Any, raw_lines: Sequence[str]) -> Lis
                     f" line checks out {expression} -- the contributor's untrusted code. That"
                     " combination executes attacker code with write permissions. Use"
                     " pull_request, or drop the checkout of the PR head"))
+    return findings
+
+
+def _gha_unpinned_uses(file_path: str, root: Any) -> List[Dict[str, Any]]:
+    findings: List[Dict[str, Any]] = []
+    for path, _lineno, node in yaml_lite.walk(root):
+        if not path or path[-1] != "uses" or not isinstance(node, yaml_lite.Scalar):
+            continue
+        ref_str = node.text.strip().strip("'\"")
+        if not ref_str or ref_str.startswith(("./", "../", "docker://")):
+            continue
+        action_name, separator, reference = ref_str.rpartition("@")
+        if not separator or not action_name or not reference:
+            continue
+        if _SHA40_RE.fullmatch(reference.strip()):
+            continue
+        findings.append(_finding(
+            file_path, node.lineno, "CWE-353", "GHA_UNPINNED_ACTION", "MEDIUM",
+            f"Workflow uses unpinned external action '{ref_str}'. Pin '{action_name}' to a"
+            " full 40-character commit SHA so upstream tag moves cannot inject code"))
+    return findings
+
+
+def _dependabot_cooldown_check(file_path: str, root: Any) -> List[Dict[str, Any]]:
+    findings: List[Dict[str, Any]] = []
+    if not isinstance(root, yaml_lite.Mapping):
+        return findings
+    updates = yaml_lite.get(root, "updates")
+    if not isinstance(updates, yaml_lite.Sequence):
+        return findings
+    for item_lineno, item in updates.items:
+        if not isinstance(item, yaml_lite.Mapping):
+            continue
+        if yaml_lite.get(item, "cooldown") is not None:
+            continue
+        eco = yaml_lite.get(item, "package-ecosystem")
+        lineno = getattr(eco, "lineno", item_lineno)
+        ecosystem_name = yaml_lite.scalar_text(eco).strip() or "package"
+        findings.append(_finding(
+            file_path, lineno, "CWE-829", "DEPENDABOT_MISSING_COOLDOWN", "LOW",
+            f"Dependabot '{ecosystem_name}' update rule omits cooldown:, allowing immediate"
+            " pull requests for newly published dependencies before supply-chain compromises"
+            " are caught. Configure cooldown: (e.g. default-days: 7)"))
+    return findings
+
+
+def _dockerfile_root_user_check(file_path: str, source: str) -> List[Dict[str, Any]]:
+    findings: List[Dict[str, Any]] = []
+    has_from = False
+    stage_users: List[Tuple[int, str]] = []
+    for lineno, raw in enumerate(source.splitlines(), start=1):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if _DOCKERFILE_FROM_RE.match(stripped):
+            has_from = True
+            stage_users = []
+            continue
+        m = _DOCKERFILE_USER_RE.match(stripped)
+        if m:
+            stage_users.append((lineno, m.group(1).strip().lower()))
+    if stage_users:
+        last_line, last_user = stage_users[-1]
+        if last_user in ROOT_USER_VALUES:
+            findings.append(_finding(
+                file_path, last_line, "CWE-250", "DOCKERFILE_ROOT_USER", "HIGH",
+                f"Dockerfile sets USER {last_user}, running the container process as root (UID 0)."
+                " Switch to a dedicated non-root user before runtime"))
+    elif not has_from:
+        return findings
+    return findings
+
+
+def _django_settings_checks(file_path: str, source: str) -> List[Dict[str, Any]]:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+    findings: List[Dict[str, Any]] = []
+    for node in ast.walk(tree):
+        target = None
+        value = None
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            target = node.targets[0].id
+            value = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            target = node.target.id
+            value = node.value
+        if target == "DEBUG" and isinstance(value, ast.Constant) and value.value is True:
+            findings.append(_finding(
+                file_path, node.lineno, "CWE-489", "DJANGO_DEBUG_ENABLED", "HIGH",
+                "Django settings sets DEBUG = True, which exposes stack traces, configuration,"
+                " and environment secrets on error responses. Set DEBUG = False in production"))
+        elif target == "ALLOWED_HOSTS" and isinstance(value, (ast.List, ast.Tuple, ast.Set)):
+            has_wildcard = any(
+                isinstance(elt, ast.Constant) and elt.value == "*"
+                for elt in value.elts
+            )
+            if has_wildcard:
+                findings.append(_finding(
+                    file_path, node.lineno, "CWE-16", "DJANGO_WILDCARD_ALLOWED_HOSTS", "MEDIUM",
+                    "Django settings sets ALLOWED_HOSTS with wildcard '*', disabling Host header"
+                    " validation. Restrict ALLOWED_HOSTS to explicit domain names"))
     return findings
 
 
@@ -305,24 +436,39 @@ def _terraform_exposure(file_path: str, source: str) -> List[Dict[str, Any]]:
     return findings
 
 
-def audit_iac_security_files(files: Dict[str, str]) -> List[Dict[str, Any]]:
-    """Audit workflows, Kubernetes manifests and Terraform. CWE-1357 is not emitted here."""
+def audit_iac_security_files(
+    files: Dict[str, str],
+    already_root_reported: Iterable[str] = (),
+) -> List[Dict[str, Any]]:
+    """Audit workflows, Dependabot, Dockerfiles, Django settings, Kubernetes and Terraform."""
     findings: List[Dict[str, Any]] = []
+    already_root = set(already_root_reported)
     for file_path in sorted(files):
         source = files[file_path]
         if is_terraform_path(file_path):
             findings.extend(_terraform_exposure(file_path, source))
             continue
+        if _is_dockerfile_path(file_path):
+            if file_path not in already_root:
+                findings.extend(_dockerfile_root_user_check(file_path, source))
+            continue
+        if is_django_settings_path(file_path):
+            findings.extend(_django_settings_checks(file_path, source))
+            continue
         if not str(file_path).lower().endswith(WORKFLOW_SUFFIXES):
             continue
-        # Discovery offers every YAML document in a tree, so parse only the two shapes a rule can
-        # read: a workflow by path, a workload manifest by content. An unrelated config is skipped
-        # without building a node per line.
-        if is_workflow_yaml_path(file_path):
+        # Discovery offers every YAML document in a tree, so parse only the shapes a rule can
+        # read: workflow/dependabot by path, workload manifest by content. An unrelated config is
+        # skipped without building a node per line.
+        if is_dependabot_yaml_path(file_path):
+            root = yaml_lite.parse(source)
+            findings.extend(_dependabot_cooldown_check(file_path, root))
+        elif is_workflow_yaml_path(file_path):
             root = yaml_lite.parse(source)
             raw_lines = source.splitlines()
             findings.extend(_gha_script_injection(file_path, root, raw_lines))
             findings.extend(_gha_permissions(file_path, root, raw_lines))
+            findings.extend(_gha_unpinned_uses(file_path, root))
         elif is_kubernetes_manifest(source):
             findings.extend(_kubernetes_privileges(file_path, yaml_lite.parse(source)))
     return sorted(findings, key=lambda item: (item["file"], item["line"], item["cwe"]))

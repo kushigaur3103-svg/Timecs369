@@ -309,7 +309,7 @@ class TaintValue:
     proof_nodes: list[ProofNode] = field(default_factory=list)
     proof_edges: list[ProofEdge] = field(default_factory=list)
 
-@dataclass
+@dataclass(slots=True)
 class SecuritySlice:
     source: SecurityNode
     sink: SecurityNode
@@ -4500,6 +4500,17 @@ _CLUSTER2_HTTP_CLIENT_TOKENS = frozenset({
     "requests", "httpx", "urllib3", "session", "aiohttp", "urllib", "clientsession",
 })
 _CLUSTER2_NAN_CALL_NAMES = frozenset({"float", "bool", "complex"})
+_CLUSTER1_TRIGGER_SOURCE_TOKENS = (
+    "chmod", "umask", "wrap_socket", "globals", "locals",
+    "render_template_string", "autoescape", "environment",
+    "password", "passwd", "pwd",
+)
+_CLUSTER2_TRIGGER_SOURCE_TOKENS = (
+    "httpsconnection", "_create_default_https_context", "poolmanager",
+    "http", "redirect", "requests", "httpx", "urllib", "aiohttp",
+    "clientsession", "urlopen", "xml", "cors", "cross_origin",
+    "access-control-allow-origin", "request", "session",
+)
 _CLUSTER3_ATTR_OR_NAME_TOKENS = frozenset({
     "PROTOCOL_SSLv2", "PROTOCOL_SSLv3", "PROTOCOL_SSLv23",
     "PROTOCOL_TLSv1", "PROTOCOL_TLSv1_1",
@@ -22725,8 +22736,33 @@ class TaintTracker:
         return True
 
     @staticmethod
+    def _line_suppressed_by_tcs_ignore(line_text: str, cwe: Optional[str] = None) -> bool:
+        """True when *line_text* contains `# tcs-ignore` (blanket or matching *cwe*)."""
+        if not line_text or "tcs-ignore" not in line_text.lower():
+            return False
+        m = re.search(
+            r"#\s*tcs-ignore\b(?:\s*\[([^\]]*)\])?(?:\s*:\s*([^\n#]*))?",
+            line_text,
+            re.IGNORECASE,
+        )
+        if not m:
+            return False
+        raw_spec = (m.group(1) or m.group(2) or "").strip()
+        spec_head = raw_spec.split("--", 1)[0].strip()
+        if not spec_head:
+            return True
+        cwe_tokens = {tok.upper() for tok in re.findall(r"\bCWE-\d+\b", spec_head, re.IGNORECASE)}
+        if not cwe_tokens:
+            return bool(re.search(r"\bALL\b", spec_head, re.IGNORECASE))
+        if cwe and cwe.upper() in cwe_tokens:
+            return True
+        return False
+
+    @staticmethod
     def _line_suppressed_by_noqa(line_text: str, cwe: Optional[str] = None) -> bool:
-        """True when *line_text* contains `# noqa` (bare or code matching *cwe*)."""
+        """True when *line_text* contains `# noqa` or `# tcs-ignore` matching *cwe*."""
+        if TaintTracker._line_suppressed_by_tcs_ignore(line_text, cwe=cwe):
+            return True
         if not line_text or "noqa" not in line_text.lower():
             return False
         parsed = parse_noqa_comment(line_text)
@@ -24923,7 +24959,12 @@ class TaintTracker:
 
     @classmethod
     def _is_unreachable_test(cls, test: ast.AST) -> bool:
-        """Test is statically always False: falsy literal, or `X and not X`."""
+        """Test is statically always False: falsy literal, `TYPE_CHECKING`, or `X and not X`."""
+        if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+            return True
+        if (isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+                and isinstance(test.value, ast.Name) and test.value.id == "typing"):
+            return True
         if cls._literal_truthiness(test) is False:
             return True
         return cls._complement_pair(test, ast.And)
@@ -25001,10 +25042,15 @@ class TaintTracker:
         TimeCodeSecurity Optimization: Cache results to eliminate redundant AST walks
         across 14 structural finding collection methods.
         """
-        # Check for cached result first
-        if not hasattr(tree, '_cached_reachable_nodes'):
-            tree._cached_reachable_nodes = [node for node in ast.walk(tree) if not self._in_dead_code(node)]
-        return tree._cached_reachable_nodes
+        cached = tree.__dict__.get("_cached_reachable_nodes")
+        if cached is not None:
+            return cached
+        if not self.dead_node_ids:
+            cached = list(ast.walk(tree))
+        else:
+            cached = [node for node in ast.walk(tree) if not self._in_dead_code(node)]
+        tree.__dict__["_cached_reachable_nodes"] = cached
+        return cached
 
     @staticmethod
     def _is_safe_scalar_annotation(annotation: Optional[ast.AST], depth: int = 0) -> bool:
@@ -26049,8 +26095,15 @@ class TaintTracker:
         if isinstance(node, ast.Constant):
             return TaintValue(state=TaintState.CLEAN, confidence=1.0, last_operation="constant")
         _memo = getattr(self, "_cascade_node_memo", None)
-        if _memo is not None and not visited and not call_context and node is not None:
-            _mkey = ("resolve_expr", id(node), scope_id, current_lineno, id(sink) if sink is not None else 0)
+        if _memo is not None and not call_context and node is not None:
+            _smeta = getattr(sink, "metadata", None) if sink is not None else None
+            _sloc = getattr(sink, "location", None) if sink is not None else None
+            _sink_ctx = (
+                (_smeta.get("cwe"), _smeta.get("sink_type"), _smeta.get("category"), getattr(_sloc, "line", 0))
+                if _smeta is not None else None
+            )
+            _v_key = frozenset(visited) if visited else frozenset()
+            _mkey = ("resolve_expr", id(node), scope_id, current_lineno, _sink_ctx, _v_key)
             _ment = _memo.get(_mkey)
             if _ment is not None and _ment[0] is node:
                 return _ment[1]
@@ -29306,6 +29359,8 @@ class TaintTracker:
                 line_text = source_lines[line_no - 1]
                 if re.search(r"#\s*(?:ok|nosec)\b", line_text, re.IGNORECASE):
                     return True
+                if TaintTracker._line_suppressed_by_tcs_ignore(line_text, cwe=cwe):
+                    return True
                 if offset == 0 and TaintTracker._line_suppressed_by_noqa(line_text, cwe=cwe):
                     return True
         return False
@@ -29465,7 +29520,7 @@ class TaintTracker:
         return index.get((file_path, line_start), [])
 
     def _prune_sink_records(self, removed: list) -> None:
-        """Remove `removed` records from `self.sink_records` and `self.sinks`, keeping `_sink_line_index` incremental."""
+        """Remove `removed` records from `self.sink_records` and `self.sinks`, keeping all sink indices incremental."""
         if not removed:
             return
         removed_ids = {id(record) for record in removed}
@@ -29494,17 +29549,237 @@ class TaintTracker:
                         index[key] = kept_bucket
                     else:
                         index.pop(key, None)
+
+        sink_index_valid = (
+            old_records is self._sink_index_list
+            and self._sink_index_len <= len(old_records)
+            and (not self._sink_index_len or old_records[self._sink_index_len - 1] is self._sink_index_tail)
+        )
+        if sink_index_valid:
+            s_idx = self._sink_index
+            for i in range(self._sink_index_len, len(old_records)):
+                rec = old_records[i]
+                k = self._sink_index_key(rec)
+                if k is not None and k not in s_idx:
+                    s_idx[k] = rec.security_node
+
+        buckets_valid = (
+            old_records is self._sink_buckets_list
+            and self._sink_buckets_len <= len(old_records)
+            and (not self._sink_buckets_len or old_records[self._sink_buckets_len - 1] is self._sink_buckets_tail)
+        )
+        if buckets_valid:
+            buckets = self._sink_buckets
+            for i in range(self._sink_buckets_len, len(old_records)):
+                node = old_records[i].security_node
+                loc = node.location
+                by_line = buckets.get(loc.file)
+                if by_line is None:
+                    by_line = buckets[loc.file] = {}
+                bkey = (node.metadata.get("cwe") or "", loc.line_start)
+                bucket = by_line.get(bkey)
+                if bucket is None:
+                    by_line[bkey] = bucket = []
+                bucket.append(node)
+
+        node_rec_valid = (
+            old_records is self._sink_node_rec_list
+            and self._sink_node_rec_len <= len(old_records)
+            and (not self._sink_node_rec_len or old_records[self._sink_node_rec_len - 1] is self._sink_node_rec_tail)
+        )
+        if node_rec_valid:
+            nr_index = self._sink_node_rec_index
+            for i in range(self._sink_node_rec_len, len(old_records)):
+                rec = old_records[i]
+                nkey = self._node_identity(rec.node)
+                bucket = nr_index.get(nkey)
+                if bucket is None:
+                    bucket = nr_index[nkey] = []
+                bucket.append(rec)
+            for record in removed:
+                nkey = self._node_identity(record.node)
+                bucket = nr_index.get(nkey)
+                if bucket is not None:
+                    kept_nr = [r for r in bucket if id(r) not in removed_ids]
+                    if kept_nr:
+                        nr_index[nkey] = kept_nr
+                    else:
+                        nr_index.pop(nkey, None)
+
+        node_seen_valid = (
+            old_records is self._sink_node_list
+            and self._sink_node_len <= len(old_records)
+            and (not self._sink_node_len or old_records[self._sink_node_len - 1] is self._sink_node_tail)
+        )
+        if node_seen_valid:
+            seen_set = self._sink_node_seen
+            for i in range(self._sink_node_len, len(old_records)):
+                seen_set.add(self._node_identity(old_records[i].node))
+
+        ssti_valid = (
+            old_records is self._ssti_list
+            and self._ssti_len <= len(old_records)
+            and (not self._ssti_len or old_records[self._ssti_len - 1] is self._ssti_tail)
+        )
+        if ssti_valid:
+            ssti_keys = self._ssti_scope_lines
+            for i in range(self._ssti_len, len(old_records)):
+                rec = old_records[i]
+                if rec.security_node.metadata.get("cwe") == "CWE-1336":
+                    ssti_keys.add((rec.scope_id, rec.lineno))
+
         new_records = [record for record in old_records if id(record) not in removed_ids]
         self.sink_records = new_records
+
         if line_index_valid:
             self._sink_line_list = new_records
             self._sink_line_len = len(new_records)
             self._sink_line_tail = new_records[-1] if new_records else None
+
+        if sink_index_valid:
+            s_idx = self._sink_index
+            touched_skeys: set[tuple] = set()
+            for record in removed:
+                k = self._sink_index_key(record)
+                if k is not None and s_idx.get(k) is record.security_node:
+                    touched_skeys.add(k)
+            if touched_skeys:
+                if line_index_valid:
+                    for k in touched_skeys:
+                        replacement = None
+                        for cand in self._sink_line_index.get((k[0], k[1]), ()):
+                            if cand.security_node.metadata.get("cwe") == k[2]:
+                                replacement = cand.security_node
+                                break
+                        if replacement is not None:
+                            s_idx[k] = replacement
+                        else:
+                            s_idx.pop(k, None)
+                else:
+                    for k in touched_skeys:
+                        s_idx.pop(k, None)
+                    for rec in new_records:
+                        rk = self._sink_index_key(rec)
+                        if rk in touched_skeys and rk not in s_idx:
+                            s_idx[rk] = rec.security_node
+            self._sink_index_list = new_records
+            self._sink_index_len = len(new_records)
+            self._sink_index_tail = new_records[-1] if new_records else None
+
+        if buckets_valid:
+            buckets = self._sink_buckets
+            touched_bkeys: set[tuple[str, str, int]] = set()
+            for record in removed:
+                node = record.security_node
+                loc = node.location
+                touched_bkeys.add((loc.file, node.metadata.get("cwe") or "", loc.line_start))
+            if touched_bkeys:
+                if line_index_valid:
+                    for fname, cwe_k, lno in touched_bkeys:
+                        by_line = buckets.get(fname)
+                        if by_line is None:
+                            continue
+                        rebuilt = [
+                            r.security_node
+                            for r in self._sink_line_index.get((fname, lno), ())
+                            if (r.security_node.metadata.get("cwe") or "") == cwe_k
+                        ]
+                        if rebuilt:
+                            by_line[(cwe_k, lno)] = rebuilt
+                        else:
+                            by_line.pop((cwe_k, lno), None)
+                            if not by_line:
+                                buckets.pop(fname, None)
+                else:
+                    touched_files = {t[0] for t in touched_bkeys}
+                    for fname in touched_files:
+                        buckets.pop(fname, None)
+                    for rec in new_records:
+                        node = rec.security_node
+                        loc = node.location
+                        if loc.file in touched_files:
+                            by_line = buckets.setdefault(loc.file, {})
+                            by_line.setdefault((node.metadata.get("cwe") or "", loc.line_start), []).append(node)
+            self._sink_buckets_list = new_records
+            self._sink_buckets_len = len(new_records)
+            self._sink_buckets_tail = new_records[-1] if new_records else None
+
+        if node_rec_valid:
+            self._sink_node_rec_list = new_records
+            self._sink_node_rec_len = len(new_records)
+            self._sink_node_rec_tail = new_records[-1] if new_records else None
+
+        if node_seen_valid:
+            seen_set = self._sink_node_seen
+            removed_nids = {self._node_identity(record.node) for record in removed}
+            if node_rec_valid:
+                nr_index = self._sink_node_rec_index
+                for nid in removed_nids:
+                    if not nr_index.get(nid):
+                        seen_set.discard(nid)
+            else:
+                kept_nids = {self._node_identity(r.node) for r in new_records}
+                for nid in removed_nids:
+                    if nid not in kept_nids:
+                        seen_set.discard(nid)
+            self._sink_node_list = new_records
+            self._sink_node_len = len(new_records)
+            self._sink_node_tail = new_records[-1] if new_records else None
+
+        if ssti_valid:
+            removed_ssti = {
+                (r.scope_id, r.lineno) for r in removed
+                if r.security_node.metadata.get("cwe") == "CWE-1336"
+            }
+            if removed_ssti:
+                still_ssti = {
+                    (r.scope_id, r.lineno) for r in new_records
+                    if r.security_node.metadata.get("cwe") == "CWE-1336"
+                    and (r.scope_id, r.lineno) in removed_ssti
+                }
+                self._ssti_scope_lines -= (removed_ssti - still_ssti)
+            self._ssti_list = new_records
+            self._ssti_len = len(new_records)
+            self._ssti_tail = new_records[-1] if new_records else None
+
         remaining_nodes = {id(other.security_node) for other in new_records}
-        for record in removed:
-            sink = record.security_node
-            if id(sink) not in remaining_nodes and sink in self.sinks:
-                self.sinks.remove(sink)
+        removed_sinks = [
+            record.security_node for record in removed
+            if id(record.security_node) not in remaining_nodes
+        ]
+        if removed_sinks:
+            removed_sink_obj_ids = {id(s) for s in removed_sinks}
+            old_sinks = self.sinks
+            nodes_index_valid = (
+                old_sinks is self._sink_nodes_list
+                and self._sink_nodes_len <= len(old_sinks)
+                and (not self._sink_nodes_len or old_sinks[self._sink_nodes_len - 1] is self._sink_nodes_tail)
+            )
+            if nodes_index_valid:
+                n_idx = self._sink_nodes_by_line
+                for i in range(self._sink_nodes_len, len(old_sinks)):
+                    loc = old_sinks[i].location
+                    key = (loc.file, loc.line_start)
+                    bucket = n_idx.get(key)
+                    if bucket is None:
+                        bucket = n_idx[key] = []
+                    bucket.append(old_sinks[i])
+                for sink in removed_sinks:
+                    loc = sink.location
+                    key = (loc.file, loc.line_start)
+                    bucket = n_idx.get(key)
+                    if bucket is not None:
+                        kept_b = [s for s in bucket if id(s) not in removed_sink_obj_ids]
+                        if kept_b:
+                            n_idx[key] = kept_b
+                        else:
+                            n_idx.pop(key, None)
+            new_sinks = [s for s in old_sinks if id(s) not in removed_sink_obj_ids]
+            self.sinks = new_sinks
+            if nodes_index_valid:
+                self._sink_nodes_list = new_sinks
+                self._sink_nodes_len = len(new_sinks)
+                self._sink_nodes_tail = new_sinks[-1] if new_sinks else None
 
     def _sink_records_at(self, node_location, cwe=None) -> list:
         """Every `sink_records` entry whose security node sits at exactly `node_location`.
@@ -34621,10 +34896,11 @@ class TaintTracker:
                         drop_ids.add(r.security_node.id)
         if not drop_ids:
             return
-        self.sink_records = [r for r in self.sink_records if r.security_node.id not in drop_ids]
-        self.sinks = [sk for sk in self.sinks if sk.id not in drop_ids]
+        removed = [r for r in self.sink_records if r.security_node.id in drop_ids]
+        self._prune_sink_records(removed)
+        if any(sk.id in drop_ids for sk in self.sinks):
+            self.sinks = [sk for sk in self.sinks if sk.id not in drop_ids]
         self.edges = [e for e in self.edges if e.target_id not in drop_ids]
-        self._sink_index_dirty = True
 
     def _c89_enclosed_by_reported_sql_call(self, tree, inner_call, filename):
         inner_line = getattr(inner_call, "lineno", 0)
@@ -35256,6 +35532,11 @@ class TaintTracker:
         STRUCTURAL_SYNTHETIC_SOURCES.
         """
         for mod_name, tree in self.modules.items():
+            _c1_src = self._module_source_text(mod_name)
+            if _c1_src is not None:
+                _c1_low = _c1_src.lower()
+                if not any(tok in _c1_low for tok in _CLUSTER1_TRIGGER_SOURCE_TOKENS):
+                    continue
             file_path = self.file_paths.get(mod_name, "unknown.py")
             scope_id = f"{mod_name}:global"
             seen: set[tuple[str, int, int]] = set()
@@ -36256,6 +36537,14 @@ class TaintTracker:
                         and not facts.has_cluster2_ssl_override
                         and not (has_taint_ctx and (facts.has_return_tuple or facts.has_augassign))):
                     continue
+                _c2_src = self._module_source_text(mod_name)
+                if _c2_src is not None:
+                    _c2_low = _c2_src.lower()
+                    if not (
+                        any(tok in _c2_low for tok in _CLUSTER2_TRIGGER_SOURCE_TOKENS)
+                        or (has_taint_ctx and any(tok in _c2_low for tok in _CLUSTER2_NAN_CALL_NAMES))
+                    ):
+                        continue
                 file_path = self.file_paths.get(mod_name, "unknown.py")
                 mod_scope = f"{mod_name}:global"
                 # Every sweep below reads the loop node itself, and none of them can use a type
@@ -44326,8 +44615,10 @@ class TaintTracker:
                     continue
             kept_sinks.append(sink)
         if pruned:
-            self.sinks = kept_sinks
-            self.sink_records = [r for r in self.sink_records if r.security_node.id not in pruned]
+            removed = [r for r in self.sink_records if r.security_node.id in pruned]
+            self._prune_sink_records(removed)
+            if any(sk.id in pruned for sk in self.sinks):
+                self.sinks = [sk for sk in self.sinks if sk.id not in pruned]
             self.edges = [e for e in self.edges if e.target_id not in pruned]
 
         function_scopes = {id(function): scope for scope, function in self.functions.items()}
@@ -45325,17 +45616,17 @@ class TaintTracker:
                     continue
             kept_sinks.append(sink)
         if pruned:
-            self.sinks = kept_sinks
-            self.sink_records = [r for r in self.sink_records if r.security_node.id not in pruned]
+            removed = [r for r in self.sink_records if r.security_node.id in pruned]
+            self._prune_sink_records(removed)
+            if any(sk.id in pruned for sk in self.sinks):
+                self.sinks = [sk for sk in self.sinks if sk.id not in pruned]
             self.edges = [e for e in self.edges if e.target_id not in pruned]
         if buffer_records:
-            dropping = {id(record) for record in buffer_records}
-            self.sink_records = [r for r in self.sink_records if id(r) not in dropping]
+            before_sinks = {id(r.security_node): r.security_node.id for r in buffer_records}
+            self._prune_sink_records(buffer_records)
             still_used = {id(r.security_node) for r in self.sink_records}
-            orphan_ids = {record.security_node.id for record in buffer_records
-                          if id(record.security_node) not in still_used}
+            orphan_ids = {sid for obj_id, sid in before_sinks.items() if obj_id not in still_used}
             if orphan_ids:
-                self.sinks = [s for s in self.sinks if s.id not in orphan_ids]
                 self.edges = [e for e in self.edges if e.target_id not in orphan_ids]
 
         def _scope_for(node: ast.AST, mod_name: str) -> str:
@@ -45667,8 +45958,10 @@ class TaintTracker:
                     continue
             kept_sinks.append(sink)
         if pruned:
-            self.sinks = kept_sinks
-            self.sink_records = [r for r in self.sink_records if r.security_node.id not in pruned]
+            removed = [r for r in self.sink_records if r.security_node.id in pruned]
+            self._prune_sink_records(removed)
+            if any(sk.id in pruned for sk in self.sinks):
+                self.sinks = [sk for sk in self.sinks if sk.id not in pruned]
             self.edges = [e for e in self.edges if e.target_id not in pruned]
 
         def _scope_for(node: ast.AST, mod_name: str) -> str:
@@ -51938,15 +52231,6 @@ class TaintTracker:
                     _removed_sink_obj_ids.add(id(sink))
                     continue
 
-                if (cwe == "CWE-89" and target_expr is not None
-                        and (self._cwe89_is_sqlalchemy_orm_or_helper_call(
-                                 record.node if isinstance(record.node, ast.Call) else None,
-                                 target_expr, record.scope_id, record.lineno)
-                             or self._c89_interpolated_holes_are_safe_quoted_or_orm(
-                                 target_expr, record.scope_id, record.lineno))):
-                    _removed_sink_obj_ids.add(id(sink))
-                    continue
-
                 if (cwe == "CWE-78" or stype in ("COMMAND_INJECTION", "OS_COMMAND_EXECUTION")
                         or op in ("OS_COMMAND_EXECUTION", "COMMAND_EXECUTION")) \
                         and self._cwe78_argv_execve_inert(record.node, record.scope_id, record.lineno):
@@ -52489,7 +52773,7 @@ class TaintTracker:
                 _m_tree.__dict__.pop("_tcs_c22_mod_untrusted_src", None)
                 _m_tree.__dict__.pop("_tcs_module_unparse", None)
                 _m_tree.__dict__.pop("_tcs_c862_classes", None)
-            gc.collect()
+            self.release_collector_gate_scratch()
 
         if _removed_sink_obj_ids:
             self.sinks = [s for s in self.sinks if id(s) not in _removed_sink_obj_ids]
@@ -52499,6 +52783,9 @@ class TaintTracker:
         # Attach deterministic route-exposure triage metadata to every surviving SAST sink
         # (`EXPOSED_PUBLIC_ROUTE`, `AUTH_PROTECTED_ROUTE`, or `INTERNAL_NON_WEB`).
         self._annotate_sink_exposures(_cascade_records)
+        for _m_tree in self.modules.values():
+            _m_tree.__dict__.pop("_tcs_route_wired_names", None)
+        self.release_collector_gate_scratch()
         _t_cascade_end = _time.perf_counter()
         print(f"TimeCodeSecurity [PROFILE] Graph evaluation (per-sink cascade): "
               f"{_t_cascade_end - _t_cascade:.2f}s ({len(self.sink_records)} sink records)",

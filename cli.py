@@ -30,6 +30,7 @@ from scanners import (
     build_sbom,
     collect_components,
     is_container_path,
+    is_iac_security_path,
     is_kubernetes_manifest,
     is_manifest_path,
     is_secret_path,
@@ -449,7 +450,7 @@ def _scope_of(path, aux_scopes=None):
         return "html"
     if is_container_path(lowered):
         return "docker"
-    if is_workflow_yaml_path(lowered) or is_terraform_path(lowered):
+    if is_iac_security_path(lowered):
         return "iac"
     if is_manifest_path(lowered):
         return "sca"
@@ -805,7 +806,7 @@ def _collect_auxiliary_files(scan_path, exclude_patterns=None, config_excludes=N
             buckets[path] = (templates, "html")
         elif is_container_path(relative):
             buckets[path] = (iac, "docker")
-        elif is_workflow_yaml_path(relative) or is_terraform_path(relative):
+        elif is_iac_security_path(relative):
             buckets[path] = (iac, "iac")
         elif is_manifest_path(relative):
             buckets[path] = (manifests, "sca")
@@ -2394,7 +2395,8 @@ def _cross_scan_ast_trees(tracker):
     return trees or None
 
 
-def _run_cross_scan(target_path, reuse_trees=None, ast_trees=None):
+def _run_cross_scan(target_path, reuse_trees=None, ast_trees=None,
+                    function_cache=None, engine_version=""):
     """Executes CrossFileTaintEngine. Returns (findings, engine).
 
     An engine failure is fatal rather than empty: swallowing the exception made a broken
@@ -2402,7 +2404,13 @@ def _run_cross_scan(target_path, reuse_trees=None, ast_trees=None):
     cross-file findings and the sanitizer suppression that depends on the engine.
     """
     try:
-        engine = CrossFileTaintEngine(target_path, reuse_trees=reuse_trees, ast_trees=ast_trees)
+        engine = CrossFileTaintEngine(
+            target_path,
+            reuse_trees=reuse_trees,
+            ast_trees=ast_trees,
+            function_cache=function_cache,
+            engine_version=engine_version,
+        )
         raw_findings = engine.run()
     except Exception as exc:
         print(f"[FATAL] CrossFileTaintEngine crashed: {exc}", file=sys.stderr)
@@ -3090,13 +3098,6 @@ def _scan(args):
             # -- every latency gate's workload -- does no extra work at all.
             sca_roots, sca_root_hits = _imported_root_index(tracker, files=files)
             tag_reachability(sca_findings, sca_roots, root_hits=sca_root_hits)
-        if use_cache:
-            try:
-                cache.save()
-            except OSError:
-                pass
-        elif cache is not None:
-            cache.close()
         findings = _merge_findings(
             ast_findings,
             template_findings,
@@ -3136,16 +3137,30 @@ def _scan(args):
         cross_findings = []
         if scope in ("all", "python"):
             cross_findings, cross_engine = _run_cross_scan(
-                args.path, ast_trees=cross_ast_trees)
+                args.path,
+                ast_trees=cross_ast_trees,
+                function_cache=(cache if use_cache else None),
+                engine_version=cache_engine_version,
+            )
             cross_ast_trees = None
             _clock.mark("CrossScan")
             findings = _suppress_cross_file_sanitized(findings, cross_engine)
+            cross_engine.release_transient_ast_caches()
+            del cross_engine
+            gc.collect()
             _clock.mark("Suppression")
             findings.extend(cross_findings)
             _PARTIAL["findings"] = findings
         else:
             _clock.mark("CrossScan")
             _clock.mark("Suppression")
+        if use_cache and cache is not None:
+            try:
+                cache.save()
+            except OSError:
+                pass
+        elif cache is not None:
+            cache.close()
         if ux:
             banner.print_phase(3, 4, "correlation", stream=sys.stderr)
             banner.print_step(3, "cross-file + suppression", f"{len(findings)} row(s)",

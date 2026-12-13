@@ -6,6 +6,7 @@ Stitches global symbol index and function taint contracts to detect multi-file e
 from __future__ import annotations
 
 import ast
+import gc
 import io
 import os
 import sys
@@ -678,13 +679,17 @@ class CrossFileTaintEngine:
     def __init__(self, root_dir: str | Path,
                  reuse_trees: Optional[dict] = None,
                  prune_non_production: bool = True,
-                 ast_trees: Optional[dict] = None):
+                 ast_trees: Optional[dict] = None,
+                 function_cache=None,
+                 engine_version: str = ""):
         self.root_dir = Path(root_dir).resolve()
         # Scanner-parsed (source, tree) snapshots keyed by resolved absolute path string;
         # the indexer re-verifies each against disk before reuse (see GlobalSymbolIndex.build).
         self.reuse_trees = reuse_trees
         # Pre-filtered {abs_path: tree} passed directly from cli.py after parsing.
         self.ast_trees = ast_trees
+        self.function_cache = function_cache
+        self.engine_version = engine_version
         # Scope parity with the single-file walker, whose default prunes `tests/`, `testutils/`,
         # `fixtures/`, `examples/`, `samples/` and `debug/`. A chain whose caller lives in that
         # surface is test tooling driving the product, not product surface, and it is not a finding.
@@ -725,6 +730,72 @@ class CrossFileTaintEngine:
         self._sanitizer_sites_cache: Optional[frozenset] = None
         self._sanitizer_tails: Optional[frozenset] = None
         self._sanitizer_aliases: dict[str, frozenset] = {}
+        # Pre-computed O(1) alias, symbol, and class-method tables (Upgrade #5).
+        self._tables_built = False
+        self._mod_match_cache: dict[str, Optional[str]] = {}
+        self._mod_import_aliases: dict[str, dict[str, str]] = {}
+        self._mod_resolved_symbols: dict[str, dict[str, tuple[str, object]]] = {}
+        self._base_classes_cache: dict[tuple[str, str], List[tuple[str, str]]] = {}
+        self._inherited_method_cache: dict[tuple[str, str, str], Optional[tuple[str, FunctionSummary]]] = {}
+
+    def _match_module_cached(self, module_candidate: str) -> Optional[str]:
+        cached = self._mod_match_cache.get(module_candidate)
+        if cached is not None or module_candidate in self._mod_match_cache:
+            return cached
+        matched = self.indexer._match_registered_module(module_candidate)
+        self._mod_match_cache[module_candidate] = matched
+        return matched
+
+    def _build_alias_and_class_tables(self) -> None:
+        """Pre-compute module import aliases and resolved symbols once after indexing."""
+        self._mod_match_cache.clear()
+        self._mod_import_aliases.clear()
+        self._mod_resolved_symbols.clear()
+        self._base_classes_cache.clear()
+        self._inherited_method_cache.clear()
+        modules = self.indexer.modules
+        for mod_name, mod_idx in modules.items():
+            sym_map: dict[str, tuple[str, object]] = {}
+            alias_map: dict[str, str] = {}
+            for sym_name, sym_def in mod_idx.definitions.items():
+                sym_map[sym_name] = (mod_name, sym_def)
+            for local_name, binding in mod_idx.imports.items():
+                target_mod = self._match_module_cached(binding.source_module)
+                if not target_mod or target_mod not in modules:
+                    continue
+                if not binding.imported_name:
+                    alias_map[local_name] = target_mod
+                if local_name not in sym_map:
+                    lookup_name = binding.imported_name or local_name
+                    target_def = modules[target_mod].definitions.get(lookup_name)
+                    if target_def is not None:
+                        sym_map[local_name] = (target_mod, target_def)
+            for star_mod in mod_idx.star_imports:
+                target_mod = self._match_module_cached(star_mod)
+                if not target_mod or target_mod not in modules:
+                    continue
+                for sym_name, sym_def in modules[target_mod].definitions.items():
+                    if sym_name not in sym_map:
+                        sym_map[sym_name] = (target_mod, sym_def)
+            self._mod_resolved_symbols[mod_name] = sym_map
+            if alias_map:
+                self._mod_import_aliases[mod_name] = alias_map
+        self._tables_built = True
+
+    def _ensure_symbol_tables(self) -> None:
+        if not self._tables_built and self.indexer.modules:
+            self._build_alias_and_class_tables()
+
+    def release_transient_ast_caches(self) -> None:
+        """Release retained AST trees and resolver caches once cross-file passes finish."""
+        if isinstance(self.ast_trees, dict):
+            self.ast_trees.clear()
+        self.ast_trees = None
+        if isinstance(self.reuse_trees, dict):
+            self.reuse_trees.clear()
+        self.reuse_trees = None
+        self.indexer._ast_cache.clear()
+        gc.collect()
 
     def run(self) -> list[CrossFileFinding]:
         # Phase-1 instrumentation: disjoint stage clocks over the existing sequence.
@@ -733,10 +804,15 @@ class CrossFileTaintEngine:
         # 1. Build Index & Contracts. The indexer streams: it registers every module first (so
         # symbol resolution already sees the whole project), then parses one file at a time,
         # hands the tree to the callback below, and releases it before reading the next.
-        self.summarizer = FunctionSummarizer(self.indexer)
+        self.summarizer = FunctionSummarizer(
+            self.indexer,
+            cache=self.function_cache,
+            engine_version=self.engine_version,
+        )
         self.indexer.build(reuse_trees=self.reuse_trees, on_indexed=self._on_module_indexed,
                            ast_trees=self.ast_trees)
         self.contracts = self.summarizer.summaries
+        self._build_alias_and_class_tables()
         _t1 = time.perf_counter()
         self._propagate_transitive_sink_contracts()
         _t2 = time.perf_counter()
@@ -746,9 +822,25 @@ class CrossFileTaintEngine:
         # 2. Analyze Callers. Only modules whose facts contain a call into a sink-bearing
         # contract (or a dispatch into a sink-bearing handler) can emit a finding, so only they
         # are re-read and run through the unchanged AST analysis.
-        for mod_name, facts in self.module_facts.items():
-            if not self._module_emits(mod_name, facts):
-                continue
+        emit_modules = [
+            mod_name for mod_name, facts in self.module_facts.items()
+            if self._module_emits(mod_name, facts)
+        ]
+        sanitizer_candidates = {
+            mod_name for mod_name, facts in self.module_facts.items()
+            if facts.assign_callees and self._may_hold_sanitizer_site(mod_name, facts)
+        }
+        if self.ast_trees:
+            keep_paths = set()
+            for mod_name in set(emit_modules) | sanitizer_candidates:
+                p = self.indexer.module_to_file.get(mod_name)
+                if p is not None:
+                    keep_paths.add(str(p))
+            for stale_path in [k for k in self.ast_trees if k not in keep_paths]:
+                self.ast_trees.pop(stale_path, None)
+            gc.collect()
+
+        for mod_name in emit_modules:
             mod_idx = self.indexer.modules.get(mod_name)
             if mod_idx is None:
                 continue
@@ -757,6 +849,8 @@ class CrossFileTaintEngine:
                 continue
             self._analyze_module_calls(mod_name, mod_idx.file_path, tree)
             self._caller_modules += 1
+            if self.ast_trees and mod_name not in sanitizer_candidates:
+                self.ast_trees.pop(str(mod_idx.file_path), None)
             del tree
         _t4 = time.perf_counter()
 
@@ -779,6 +873,11 @@ class CrossFileTaintEngine:
         self._summary_seconds += time.perf_counter() - started
         self.module_facts[mod_name] = _harvest_module(
             mod_name, tree, summaries, self._shape_pool)
+        tdict = getattr(tree, "__dict__", None)
+        if tdict:
+            for k in list(tdict):
+                if k.startswith(("_cached_", "_tcs_")):
+                    tdict.pop(k, None)
 
     def _tree_for(self, mod_name: str) -> Optional[ast.AST]:
         """Re-read one module's tree on demand; the scanner's snapshot is reused when it matches."""
@@ -828,17 +927,19 @@ class CrossFileTaintEngine:
 
     def _resolve_name_reference(self, mod_name: str, name: str) -> tuple[str, str]:
         """(defining module, symbol) a bare reference spelling points at."""
+        self._ensure_symbol_tables()
         mod_idx = self.indexer.modules.get(mod_name)
         binding = mod_idx.imports.get(name) if mod_idx else None
         if binding is not None:
-            target_mod = self.indexer._match_registered_module(binding.source_module)
+            target_mod = self._match_module_cached(binding.source_module)
             if target_mod:
                 return (target_mod, binding.imported_name or name)
         return (mod_name, name)
 
     def _resolve_attr_reference(self, base: str, attr: str) -> tuple[str, str]:
         """(defining module, symbol) a dotted reference spelling points at."""
-        return (self.indexer._match_registered_module(base) or base, attr)
+        self._ensure_symbol_tables()
+        return (self._match_module_cached(base) or base, attr)
 
     def _resolve_reference_fact(
         self,
@@ -1056,14 +1157,12 @@ class CrossFileTaintEngine:
         else:
             return None
 
-        symbol_def = self.indexer.resolve_symbol(caller_mod, call_name)
-        if not symbol_def:
+        self._ensure_symbol_tables()
+        resolved_sym = self._mod_resolved_symbols.get(caller_mod, {}).get(call_name)
+        if not resolved_sym:
             return None
 
-        callee_mod = self._resolve_file_module(symbol_def.file_path)
-        if not callee_mod:
-            return None
-
+        callee_mod, symbol_def = resolved_sym
         summary = self.contracts.get((callee_mod, symbol_def.name))
         if summary is None:
             return None
@@ -1242,6 +1341,7 @@ class CrossFileTaintEngine:
         return self._sanitizer_tails
 
     def _module_sanitizer_aliases(self, mod_name: str) -> frozenset:
+        self._ensure_symbol_tables()
         cached = self._sanitizer_aliases.get(mod_name)
         if cached is not None:
             return cached
@@ -1249,7 +1349,7 @@ class CrossFileTaintEngine:
         mod_idx = self.indexer.modules.get(mod_name)
         if mod_idx is not None:
             for local_name, binding in mod_idx.imports.items():
-                target_mod = self.indexer._match_registered_module(binding.source_module)
+                target_mod = self._match_module_cached(binding.source_module)
                 if not target_mod:
                     continue
                 imported = binding.imported_name or local_name
@@ -1493,14 +1593,12 @@ class CrossFileTaintEngine:
         else:
             return None
 
-        symbol_def = self.indexer.resolve_symbol(caller_mod, call_name)
-        if not symbol_def:
+        self._ensure_symbol_tables()
+        resolved_sym = self._mod_resolved_symbols.get(caller_mod, {}).get(call_name)
+        if not resolved_sym:
             return None
 
-        callee_mod = self._resolve_file_module(symbol_def.file_path)
-        if not callee_mod:
-            return None
-
+        callee_mod, symbol_def = resolved_sym
         summary = self.contracts.get((callee_mod, symbol_def.name))
         if summary is None:
             return None
@@ -1543,8 +1641,12 @@ class CrossFileTaintEngine:
         over an unsafe inherited fallback, and a visited set bounds the walk on cyclic or
         repeated inheritance.
         """
+        cache_key = (class_ref[0], class_ref[1], attr)
+        if cache_key in self._inherited_method_cache:
+            return self._inherited_method_cache[cache_key]
         pending = [class_ref]
         seen: Set[tuple[str, str]] = set()
+        result: Optional[tuple[str, FunctionSummary]] = None
         while pending:
             name, mod = pending.pop(0)
             if (name, mod) in seen:
@@ -1553,20 +1655,28 @@ class CrossFileTaintEngine:
 
             summary = self.contracts.get((mod, f"{name}.{attr}"))
             if summary is not None:
-                return mod, summary
+                result = (mod, summary)
+                break
 
             for parent in self._base_classes(name, mod):
                 if parent not in seen:
                     pending.append(parent)
-        return None
+        self._inherited_method_cache[cache_key] = result
+        return result
 
     def _base_classes(self, class_name: str, class_mod: str) -> List[tuple[str, str]]:
         """Resolve the base classes of `class_name` to (class, module) pairs, in source order."""
+        ckey = (class_name, class_mod)
+        cached = self._base_classes_cache.get(ckey)
+        if cached is not None:
+            return cached
         facts = self.module_facts.get(class_mod)
         if facts is None:
+            self._base_classes_cache[ckey] = []
             return []
         bases = facts.bases.get(class_name)
         if bases is None:
+            self._base_classes_cache[ckey] = []
             return []
 
         parents: List[tuple[str, str]] = []
@@ -1576,6 +1686,7 @@ class CrossFileTaintEngine:
             parent = self._class_of_name(spelling, class_mod) if named else None
             if parent is not None:
                 parents.append(parent)
+        self._base_classes_cache[ckey] = parents
         return parents
 
     def _resolve_module_attribute_contract(
@@ -1600,13 +1711,8 @@ class CrossFileTaintEngine:
 
     def _imported_module_of(self, name: str, caller_mod: str) -> Optional[str]:
         """Module a bare Name refers to when it was bound by `import x[.y] [as name]`."""
-        mod_idx = self.indexer.modules.get(caller_mod)
-        if mod_idx is None:
-            return None
-        binding = mod_idx.imports.get(name)
-        if binding is None or binding.imported_name:
-            return None
-        return self.indexer._match_registered_module(binding.source_module)
+        self._ensure_symbol_tables()
+        return self._mod_import_aliases.get(caller_mod, {}).get(name)
 
     def _decorator_sanitized_params(self, callee_mod: str, summary: FunctionSummary) -> Set[int]:
         """Parameter indices that a validating decorator neutralises before the body runs.
@@ -1632,11 +1738,11 @@ class CrossFileTaintEngine:
             for decorator in func.decos:
                 if decorator.bare is None:
                     continue
-                symbol_def = self.indexer.resolve_symbol(callee_mod, decorator.bare)
-                if symbol_def is None or symbol_def.kind not in ("function", "async_function"):
+                resolved_dec = self._mod_resolved_symbols.get(callee_mod, {}).get(decorator.bare)
+                if resolved_dec is None:
                     continue
-                decorator_mod = self._resolve_file_module(symbol_def.file_path)
-                if decorator_mod is None:
+                decorator_mod, symbol_def = resolved_dec
+                if symbol_def.kind not in ("function", "async_function"):
                     continue
                 definition_facts = self.module_facts.get(decorator_mod)
                 definition = (definition_facts.funcs.get(symbol_def.name)
@@ -1666,11 +1772,12 @@ class CrossFileTaintEngine:
 
     def _class_of_name(self, name: str, caller_mod: str) -> Optional[tuple[str, str]]:
         """(class name, defining module) when `name` resolves to an indexed class."""
-        symbol_def = self.indexer.resolve_symbol(caller_mod, name)
-        if symbol_def is None or symbol_def.kind != "class":
+        self._ensure_symbol_tables()
+        resolved = self._mod_resolved_symbols.get(caller_mod, {}).get(name)
+        if resolved is None:
             return None
-        class_mod = self._resolve_file_module(symbol_def.file_path)
-        if class_mod is None:
+        class_mod, symbol_def = resolved
+        if symbol_def.kind != "class":
             return None
         return symbol_def.name, class_mod
 

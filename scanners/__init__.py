@@ -31,6 +31,8 @@ from .container_scanner import (
 )
 from .iac_scanner import (
     audit_iac_security_files,
+    is_dependabot_yaml_path,
+    is_django_settings_path,
     is_iac_security_path,
     is_kubernetes_manifest,
     is_terraform_path,
@@ -49,6 +51,7 @@ __all__ = [
     "audit_container_files", "audit_iac_security_files", "audit_security_files",
     "is_container_path", "is_compose_path", "is_dockerfile_name",
     "is_iac_security_path", "is_workflow_yaml_path", "is_terraform_path",
+    "is_dependabot_yaml_path", "is_django_settings_path",
     "is_kubernetes_manifest", "is_aux_security_path",
     "audit_sca_files", "is_manifest_path", "tag_reachability",
     "collect_components", "build_sbom",
@@ -66,5 +69,6 @@ def audit_security_files(files: Dict[str, str],
     """Run both scanners over ``{path: source}`` and return their findings, deterministically."""
     already_root = {item["file"] for item in legacy_findings if item.get("cwe") == "CWE-250"}
     findings = audit_container_files(files, already_root_reported=already_root)
-    findings.extend(audit_iac_security_files(files))
+    container_root = already_root | {item["file"] for item in findings if item.get("cwe") == "CWE-250"}
+    findings.extend(audit_iac_security_files(files, already_root_reported=container_root))
     return sorted(findings, key=lambda item: (item["file"], item["line"], item["cwe"]))

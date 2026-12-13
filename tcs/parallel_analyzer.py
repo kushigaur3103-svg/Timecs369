@@ -15,6 +15,7 @@ Architecture:
 from __future__ import annotations
 
 import ast
+import ctypes
 import json
 import os
 import sys
@@ -37,19 +38,51 @@ except ImportError:
 
 ANALYSIS_WORKER_RAM_BUDGET_MB = 600  # Budget 600 MB per analysis worker
 HARD_SAFETY_THRESHOLD_MB = 900       # Drop to 1 worker if RAM < 900 MB
+LOW_RAM_CAP_1000_MB = 1000           # Cap to 2 workers when free RAM < 1000 MB
+CRITICAL_RAM_CAP_450_MB = 450        # Cap to 1 worker when free RAM < 450 MB
 CI_TWO_CORE_RAM_MB = 1600            # Minimum free RAM before any second worker is opened
 MAX_PHASE2_WORKERS = 4               # Phase 2 caps here; the parent holds every parsed tree
+
+
+class _MEMORYSTATUSEX(ctypes.Structure):
+    _fields_ = [
+        ("dwLength", ctypes.c_uint32),
+        ("dwMemoryLoad", ctypes.c_uint32),
+        ("ullTotalPhys", ctypes.c_uint64),
+        ("ullAvailPhys", ctypes.c_uint64),
+        ("ullTotalPageFile", ctypes.c_uint64),
+        ("ullAvailPageFile", ctypes.c_uint64),
+        ("ullTotalVirtual", ctypes.c_uint64),
+        ("ullAvailVirtual", ctypes.c_uint64),
+        ("ullAvailExtendedVirtual", ctypes.c_uint64),
+    ]
+
+
+def _windows_available_ram_mb() -> Optional[float]:
+    if os.name != "nt":
+        return None
+    try:
+        status = _MEMORYSTATUSEX()
+        status.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return status.ullAvailPhys / (1024 * 1024)
+    except (AttributeError, OSError, ValueError):
+        return None
+    return None
 
 
 def available_ram_mb():
     """Free RAM in MB, or None when it cannot be measured.
 
-    psutil is the accurate source. Without it, Linux reports the same number in
-    `/proc/meminfo` as MemAvailable. Other platforms without psutil return None, and every caller
-    treats "unknown" as "no evidence of headroom" and stays on one worker.
+    psutil is the accurate source. Without it, Windows uses GlobalMemoryStatusEx and
+    Linux reports MemAvailable in `/proc/meminfo`. Other platforms without psutil return
+    None, and callers stay on one worker.
     """
     if psutil is not None:
         return psutil.virtual_memory().available / (1024 * 1024)
+    win_ram = _windows_available_ram_mb()
+    if win_ram is not None:
+        return win_ram
     try:
         with open("/proc/meminfo", encoding="ascii") as handle:
             for line in handle:
@@ -58,6 +91,19 @@ def available_ram_mb():
     except (OSError, ValueError, IndexError):
         return None
     return None
+
+
+def cap_workers_for_ram(requested_workers: int, free_ram_mb: Optional[float] = None) -> int:
+    """Enforce low-RAM worker caps: <=1 below 450 MB, <=2 below 1000 MB."""
+    ram = available_ram_mb() if free_ram_mb is None else free_ram_mb
+    if ram is None:
+        return 1
+    if ram < CRITICAL_RAM_CAP_450_MB:
+        return 1
+    workers = max(1, int(requested_workers))
+    if ram < LOW_RAM_CAP_1000_MB:
+        return min(workers, 2)
+    return workers
 
 
 def compute_analysis_workers() -> int:
@@ -77,7 +123,8 @@ def compute_analysis_workers() -> int:
     # once free RAM clears CI_TWO_CORE_RAM_MB.
     cpu_capacity = min(cpu_count, MAX_PHASE2_WORKERS) if free_ram_mb >= CI_TWO_CORE_RAM_MB else 1
     ram_capacity = max(1, int(free_ram_mb // ANALYSIS_WORKER_RAM_BUDGET_MB))
-    return max(1, min(cpu_capacity, ram_capacity))
+    workers = max(1, min(cpu_capacity, ram_capacity))
+    return cap_workers_for_ram(workers, free_ram_mb=free_ram_mb)
 
 
 def _scan_file_batch(args: Tuple[List[str], str, Dict[str, Any]]) -> Dict[str, Any]:
@@ -193,12 +240,22 @@ def parallel_scan_files(
             )
         return result.get("findings", []), result.get("file_count", 0)
     
-    # Partition files into batches (one per worker ideally)
-    batch_size = max(1, total_files // max_workers)
-    batches = []
-    for i in range(0, total_files, batch_size):
-        batch = file_paths[i:i + batch_size]
-        batches.append(batch)
+    # LPT (Longest Processing Time first): assign largest files first across balanced worker batches
+    def _file_bytes(p: str) -> int:
+        try:
+            return os.path.getsize(p)
+        except OSError:
+            return 0
+
+    sorted_paths = sorted(file_paths, key=lambda p: (-_file_bytes(p), p))
+    num_batches = min(max_workers, len(sorted_paths))
+    batches: List[List[str]] = [[] for _ in range(num_batches)]
+    batch_bytes = [0] * num_batches
+    for fpath in sorted_paths:
+        target_idx = min(range(num_batches), key=batch_bytes.__getitem__)
+        batches[target_idx].append(fpath)
+        batch_bytes[target_idx] += _file_bytes(fpath)
+    batches = [b for b, _sz in sorted(zip(batches, batch_bytes), key=lambda x: -x[1]) if b]
     
     all_findings = []
     total_scanned = 0

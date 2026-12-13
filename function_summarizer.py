@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 from symbol_indexer import GlobalSymbolIndex, SymbolDefinition
+from scan_cache import compute_function_cache_key
 
 
 KNOWN_SINKS = {
@@ -121,12 +122,61 @@ class FunctionSummary:
     # positional argument so parameter indices stay aligned with params.
     takes_receiver: bool = False
 
+    def to_dict(self) -> dict:
+        """Serialize contract to JSON-compatible dictionary for scan_cache v2."""
+        return {
+            "qualname": self.qualname,
+            "file_path": self.file_path,
+            "lineno": self.lineno,
+            "params": list(self.params),
+            "tainted_returns": sorted(self.tainted_returns),
+            "param_sinks": [
+                {
+                    "param_idx": e.param_idx,
+                    "param_name": e.param_name,
+                    "sink_cwe": e.sink_cwe,
+                    "sink_name": e.sink_name,
+                    "lineno": e.lineno,
+                }
+                for e in self.param_sinks
+            ],
+            "is_sanitizer": self.is_sanitizer,
+            "takes_receiver": self.takes_receiver,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "FunctionSummary":
+        """Reconstruct a FunctionSummary contract from cached dictionary payload."""
+        return cls(
+            qualname=str(data["qualname"]),
+            file_path=str(data["file_path"]),
+            lineno=int(data["lineno"]),
+            params=list(data.get("params") or []),
+            tainted_returns={int(i) for i in (data.get("tainted_returns") or ())},
+            param_sinks=[
+                ParamSinkEdge(
+                    param_idx=int(e["param_idx"]),
+                    param_name=str(e["param_name"]),
+                    sink_cwe=str(e["sink_cwe"]),
+                    sink_name=str(e["sink_name"]),
+                    lineno=int(e["lineno"]),
+                )
+                for e in (data.get("param_sinks") or ())
+            ],
+            is_sanitizer=bool(data.get("is_sanitizer", False)),
+            takes_receiver=bool(data.get("takes_receiver", False)),
+        )
+
 
 class FunctionSummarizer:
     """Pass 1.5: Computes taint contracts for all indexed functions."""
 
-    def __init__(self, indexer: GlobalSymbolIndex):
+    def __init__(self, indexer: GlobalSymbolIndex, cache=None, engine_version: str = ""):
         self.indexer = indexer
+        self.cache = cache
+        self.engine_version = engine_version
+        self.cache_hits = 0
+        self.cache_misses = 0
         self.summaries: dict[tuple[str, str], FunctionSummary] = {}  # (mod_name, func_name) -> Summary
 
     def build_all_summaries(self) -> dict[tuple[str, str], FunctionSummary]:
@@ -138,6 +188,18 @@ class FunctionSummarizer:
 
         return self.summaries
 
+    def _module_import_signature(self, mod_name: str) -> list[tuple[str, str]]:
+        mod_idx = self.indexer.modules.get(mod_name)
+        if mod_idx is None:
+            return []
+        sig = [
+            (k, f"{b.source_module}:{b.imported_name}")
+            for k, b in mod_idx.imports.items()
+        ]
+        for s in mod_idx.star_imports:
+            sig.append(("*", str(s)))
+        return sig
+
     def summarize_module(self, mod_name: str, file_path, tree: ast.AST) -> list[FunctionSummary]:
         """Summarise one module's top-level functions and methods; returns what it created.
 
@@ -147,19 +209,42 @@ class FunctionSummarizer:
         """
         path_str = str(file_path)
         created: list[FunctionSummary] = []
+        cache = self.cache
+        import_sig = self._module_import_signature(mod_name) if cache is not None else ()
+
+        def _get_or_summarize(fn_node, qual: str, is_method: bool) -> FunctionSummary:
+            if cache is None:
+                return self._summarize_function(
+                    fn_node, mod_name, path_str, qualname=qual, is_method=is_method
+                )
+            key = compute_function_cache_key(
+                ast.dump(fn_node, include_attributes=True),
+                import_sig,
+                path_str,
+                f"{'m' if is_method else 'f'}:{qual}",
+                self.engine_version,
+            )
+            cached = cache.get_function_summary(key)
+            if cached is not None:
+                self.cache_hits += 1
+                return FunctionSummary.from_dict(cached)
+            self.cache_misses += 1
+            summary = self._summarize_function(
+                fn_node, mod_name, path_str, qualname=qual, is_method=is_method
+            )
+            cache.set_function_summary(key, summary.to_dict())
+            return summary
+
         for stmt in tree.body:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                summary = self._summarize_function(stmt, mod_name, path_str)
+                summary = _get_or_summarize(stmt, stmt.name, False)
                 self.summaries[(mod_name, stmt.name)] = summary
                 created.append(summary)
             elif isinstance(stmt, ast.ClassDef):
                 for item in stmt.body:
                     if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         qual = f"{stmt.name}.{item.name}"
-                        summary = self._summarize_function(
-                            item, mod_name, path_str,
-                            qualname=qual, is_method=True,
-                        )
+                        summary = _get_or_summarize(item, qual, True)
                         self.summaries[(mod_name, qual)] = summary
                         created.append(summary)
         return created

@@ -59,7 +59,7 @@ def compute_safe_workers() -> int:
     - Budgets 550 MB per worker to prevent OOM
     """
     try:
-        from tcs.parallel_analyzer import available_ram_mb
+        from tcs.parallel_analyzer import available_ram_mb, cap_workers_for_ram
         free_ram_mb = available_ram_mb()
         if free_ram_mb is None:
             # No measurable free RAM means no evidence the pool fits, so the 900 MB floor is
@@ -92,9 +92,9 @@ def compute_safe_workers() -> int:
         # otherwise collapse to 1 worker through `cpu_count - MIN_FREE_CORES` and never use the
         # machine CI gave it. The 900 MB floor above still wins whenever free RAM drops.
         if cpu_count == 2 and max_workers == 1 and free_ram_mb >= CI_TWO_CORE_RAM_MB:
-            return 2
+            return cap_workers_for_ram(2, free_ram_mb=free_ram_mb)
 
-        return max_workers
+        return cap_workers_for_ram(max_workers, free_ram_mb=free_ram_mb)
         
     except Exception as exc:
         # Fallback to conservative defaults if psutil fails
@@ -281,6 +281,16 @@ def _parse_single_file(args: Tuple[str, Optional[str]]) -> Dict[str, Any]:
         }
 
 
+def _safe_file_size(filepath: str, source: Optional[str] = None) -> int:
+    """Return byte/char size for LPT largest-file-first scheduling without raising."""
+    if source is not None:
+        return len(source)
+    try:
+        return os.path.getsize(filepath)
+    except OSError:
+        return 0
+
+
 def parse_files_parallel(
     files: Dict[str, str],
     max_workers: Optional[int] = None,
@@ -340,12 +350,24 @@ def parse_files_parallel(
 
     # Use a bounded ThreadPoolExecutor for >= 100 files (when workers_initial > 1) because
     # C-level ast.parse / UTF-8 decode and I/O scale cleanly without multiprocessing AST pickling,
-    # and executor.map preserves discovery insertion order deterministically.
+    # and LPT (largest-file-first) scheduling avoids straggler tails while merging in canonical order.
     if total_files >= 100 and workers_initial > 1:
         t_workers = min(4, os.cpu_count() or 1)
         if t_workers > 1:
+            lpt_items = sorted(
+                enumerate(file_items),
+                key=lambda idx_item: (-_safe_file_size(idx_item[1][0], idx_item[1][1]), idx_item[0]),
+            )
+            ordered_results: List[Optional[Dict[str, Any]]] = [None] * total_files
+            lpt_chunk = max(1, min(8, total_files // (t_workers * 8)))
             with ThreadPoolExecutor(max_workers=t_workers) as pool:
-                for res in pool.map(_parse_single_file, file_items, chunksize=max(1, total_files // (t_workers * 4))):
+                for (orig_idx, _), res in zip(
+                    lpt_items,
+                    pool.map(_parse_single_file, (item for _, item in lpt_items), chunksize=lpt_chunk),
+                ):
+                    ordered_results[orig_idx] = res
+            for res in ordered_results:
+                if res is not None:
                     _merge(res)
         else:
             for filepath, source in file_items:
@@ -593,18 +615,23 @@ def read_and_parse_paths(paths: List[str],
     # parent below. The watchdog exists to stop a wedged worker, not to drop work.
     file_timeout = max(PER_FILE_TIMEOUT_S * 4, compute_adaptive_timeout(available_mb) * 4)
     try:
+        lpt_paths = sorted(
+            enumerate(paths),
+            key=lambda idx_p: (-_safe_file_size(idx_p[1]), idx_p[0]),
+        )
         with ProcessPoolExecutor(max_workers=workers) as executor:
-            futures = [executor.submit(_read_and_parse_path, p) for p in paths]
-            entries: List[Dict[str, Any]] = []
-            for path, future in zip(paths, futures):
+            futures = [(orig_idx, p, executor.submit(_read_and_parse_path, p))
+                       for orig_idx, p in lpt_paths]
+            entries: List[Optional[Dict[str, Any]]] = [None] * len(paths)
+            for orig_idx, path, future in futures:
                 try:
-                    entries.append(future.result(timeout=file_timeout))
+                    entries[orig_idx] = future.result(timeout=file_timeout)
                 except Exception as exc:
                     print(f"TimeCodeSecurity [GOVERNOR] worker lost for {path} "
                           f"({type(exc).__name__}: {exc}); re-parsing in parent",
                           file=sys.stderr)
-                    entries.append(_read_and_parse_here(path))
-        return entries
+                    entries[orig_idx] = _read_and_parse_here(path)
+        return [e if e is not None else _read_and_parse_here(paths[i]) for i, e in enumerate(entries)]
     except Exception as exc:
         print(f"TimeCodeSecurity [GOVERNOR] path fan-out unavailable "
               f"({type(exc).__name__}: {exc}); serial read+parse of {len(paths)} file(s)",
