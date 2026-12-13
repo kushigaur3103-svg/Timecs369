@@ -4476,6 +4476,7 @@ _P4_ASYNCIO_PAYLOAD_OFFSET = {
     "create_subprocess_exec": 0,
 }
 _C209_NODE_TYPES = (ast.ExceptHandler, ast.FunctionDef, ast.AsyncFunctionDef)
+_BATCH3A_NAME_ONLY_ATTRS = frozenset({"format", "run", "write", "filter_by"})
 _BATCH3A_CALL_TOKENS = frozenset({
     "set_cookie", "md5", "sha1", "sha256", "sha512", "save", "exempt", "csrf_exempt",
     "get_object_or_404", "get", "filter_by", "requests", "httpx", "urllib", "urlopen",
@@ -8326,6 +8327,196 @@ def _sink_gate_parallel(tracker, workers):
     return candidates
 
 
+_COLLECTOR_SHARED_TRACKER = None
+_COLLECTOR_PARALLEL_MIN_MODULES = 64
+
+
+def _collector_encode_node(ast_node, mod_hint: str, tracker, preorder_idx_cache: dict):
+    if ast_node is None:
+        return None
+    if mod_hint in tracker.modules:
+        idx_map = preorder_idx_cache.get(mod_hint)
+        if idx_map is None:
+            idx_map = {id(n): i for i, n in enumerate(_preorder_ast_nodes(tracker.modules[mod_hint]))}
+            preorder_idx_cache[mod_hint] = idx_map
+        idx = idx_map.get(id(ast_node))
+        if idx is not None:
+            return ("idx", mod_hint, idx)
+    return ("ast", None, ast_node)
+
+
+def _collector_run_chunk(tracker, mod_names: list[str], collector_names: tuple[str, ...],
+                         is_blindspot: bool = False):
+    """Execute one chunk of modules across `collector_names` and serialize new sinks/records."""
+    file_to_mod = {fp: m for m, fp in tracker.file_paths.items()}
+    preorder_idx_cache: dict[str, dict[int, int]] = {}
+    outputs = []
+
+    if is_blindspot:
+        base_sinks_len = len(tracker.sinks)
+        base_recs_len = len(tracker.sink_records)
+        parent_sink_ids = {s.id for s in tracker.sinks}
+        tracker._bs_worker_updates = {}
+        tracker._bs_worker_drops = set()
+        t0 = time.perf_counter()
+        try:
+            for _bs_mod in mod_names:
+                _bs_tree = tracker.modules[_bs_mod]
+                _bs_file = tracker.file_paths.get(_bs_mod, "unknown.py")
+                _bs_lines = tracker._source_lines_by_file.get(_bs_file, [])
+                tracker._run_blindspot_one_module(_bs_mod, _bs_tree, _bs_file, _bs_lines)
+        finally:
+            bs_updates = {
+                sid: meta for sid, meta in tracker._bs_worker_updates.items()
+                if sid in parent_sink_ids
+            }
+            bs_drops = sorted(tracker._bs_worker_drops & parent_sink_ids)
+            tracker._bs_worker_updates = None
+            tracker._bs_worker_drops = None
+        elapsed = time.perf_counter() - t0
+        new_sinks = tracker.sinks[base_sinks_len:]
+        new_recs = tracker.sink_records[base_recs_len:]
+        sink_id_to_local = {id(s): i for i, s in enumerate(new_sinks)}
+        ser_sinks = [
+            (s.symbol, s.operation, s.location.file, s.location.line_start,
+             s.location.column_start, s.location.line_end, s.location.column_end, s.metadata)
+            for s in new_sinks
+        ]
+        ser_recs = []
+        for rec in new_recs:
+            loc_file = getattr(getattr(rec.security_node, "location", None), "file", "")
+            m_hint = scope_module(rec.scope_id) if rec.scope_id else ""
+            if m_hint not in tracker.modules:
+                m_hint = file_to_mod.get(loc_file, "")
+            s_idx = sink_id_to_local.get(id(rec.security_node))
+            if s_idx is None:
+                s_idx = ("existing_id", rec.security_node.id)
+            ser_recs.append((
+                _collector_encode_node(rec.node, m_hint, tracker, preorder_idx_cache),
+                s_idx, rec.lineno, rec.scope_id, rec.call_context,
+            ))
+        outputs.append(("blindspot_all", elapsed, ser_sinks, ser_recs, bs_updates, bs_drops))
+        return outputs
+
+    dispatch = tracker._collector_method_map()
+    for cname in collector_names:
+        s_start = len(tracker.sinks)
+        r_start = len(tracker.sink_records)
+        t0 = time.perf_counter()
+        tracker._active_collector_modules = mod_names
+        try:
+            dispatch[cname]()
+        finally:
+            tracker._active_collector_modules = None
+        elapsed = time.perf_counter() - t0
+        new_sinks = tracker.sinks[s_start:]
+        new_recs = tracker.sink_records[r_start:]
+        sink_id_to_local = {id(s): i for i, s in enumerate(new_sinks)}
+        ser_sinks = [
+            (s.symbol, s.operation, s.location.file, s.location.line_start,
+             s.location.column_start, s.location.line_end, s.location.column_end, s.metadata)
+            for s in new_sinks
+        ]
+        ser_recs = []
+        for rec in new_recs:
+            loc_file = getattr(getattr(rec.security_node, "location", None), "file", "")
+            m_hint = scope_module(rec.scope_id) if rec.scope_id else ""
+            if m_hint not in tracker.modules:
+                m_hint = file_to_mod.get(loc_file, "")
+            s_idx = sink_id_to_local.get(id(rec.security_node))
+            if s_idx is None:
+                s_idx = ("existing_id", rec.security_node.id)
+            ser_recs.append((
+                _collector_encode_node(rec.node, m_hint, tracker, preorder_idx_cache),
+                s_idx, rec.lineno, rec.scope_id, rec.call_context,
+            ))
+        outputs.append((cname, elapsed, ser_sinks, ser_recs, None, None))
+    return outputs
+
+
+def _collector_fork_worker(payload):
+    mod_names, collector_names, is_blindspot = payload
+    tracker = _COLLECTOR_SHARED_TRACKER
+    if tracker is None:
+        raise RuntimeError("collector fork worker has no inherited tracker state")
+    return _collector_run_chunk(tracker, mod_names, collector_names, is_blindspot=is_blindspot)
+
+
+def _collector_graft_outputs(tracker, chunk_results: list, collector_names: tuple[str, ...],
+                             is_blindspot: bool = False) -> dict[str, float]:
+    """Merge worker chunk results in deterministic `(collector, chunk)` order into `tracker`."""
+    per_collector_wall: dict[str, float] = {}
+    parent_by_id: dict[str, SecurityNode] = {}
+    if is_blindspot:
+        parent_by_id = {s.id: s for s in tracker.sinks}
+        all_drops: set[str] = set()
+        for chunk_out in chunk_results:
+            for _cname, elapsed, _ser_sinks, _ser_recs, bs_updates, bs_drops in chunk_out:
+                if elapsed > per_collector_wall.get("blindspot_all", 0.0):
+                    per_collector_wall["blindspot_all"] = elapsed
+                if bs_updates:
+                    for sid, meta in bs_updates.items():
+                        target_s = parent_by_id.get(sid)
+                        if target_s is not None:
+                            target_s.metadata.update(meta)
+                if bs_drops:
+                    all_drops.update(bs_drops)
+        if all_drops:
+            removed = [r for r in tracker.sink_records if r.security_node.id in all_drops]
+            tracker._prune_sink_records(removed)
+            if any(sk.id in all_drops for sk in tracker.sinks):
+                tracker.sinks = [sk for sk in tracker.sinks if sk.id not in all_drops]
+            tracker.edges = [e for e in tracker.edges if e.target_id not in all_drops]
+
+    preorder_cache: dict[str, list] = {}
+    for c_idx, cname in enumerate(collector_names):
+        for chunk_out in chunk_results:
+            _out_name, elapsed, ser_sinks, ser_recs, _updates, _drops = chunk_out[c_idx]
+            if elapsed > per_collector_wall.get(cname, 0.0):
+                per_collector_wall[cname] = elapsed
+            created_sinks: list[SecurityNode] = []
+            for sym, op, fpath, ls, cs, le, ce, meta in ser_sinks:
+                sn = SecurityNode(
+                    id=tracker.next_sink_id(),
+                    node_type=NodeType.SINK,
+                    symbol=sym,
+                    operation=op,
+                    location=CodeLocation(
+                        file=fpath, line_start=ls, column_start=cs,
+                        line_end=le, column_end=ce,
+                    ),
+                    metadata=meta,
+                )
+                tracker.sinks.append(sn)
+                created_sinks.append(sn)
+            for node_ref, s_idx, lineno, scope_id, call_context in ser_recs:
+                if node_ref is None:
+                    ast_node = None
+                elif node_ref[0] == "idx":
+                    m_name, p_idx = node_ref[1], node_ref[2]
+                    p_nodes = preorder_cache.get(m_name)
+                    if p_nodes is None:
+                        p_nodes = _preorder_ast_nodes(tracker.modules[m_name])
+                        preorder_cache[m_name] = p_nodes
+                    ast_node = p_nodes[p_idx]
+                else:
+                    ast_node = node_ref[2]
+                if isinstance(s_idx, tuple):
+                    if not parent_by_id:
+                        parent_by_id = {s.id: s for s in tracker.sinks}
+                    sec_node = parent_by_id[s_idx[1]]
+                else:
+                    sec_node = created_sinks[s_idx]
+                tracker.sink_records.append(SinkRecord(
+                    node=ast_node,
+                    security_node=sec_node,
+                    lineno=lineno,
+                    scope_id=scope_id,
+                    call_context=call_context,
+                ))
+    return per_collector_wall
+
+
 # ─── Tolerant AST recovery - runs only after `ast.parse` has already raised SyntaxError ─────────
 # `ast.parse` is all-or-nothing. One statement this interpreter does not understand - a PEP 695
 # `type X = int`, a PEP 701 nested-quote f-string, a half-written function - throws away every other
@@ -8986,6 +9177,249 @@ class TaintTracker:
         self._sink_shortnames: frozenset = frozenset(
             name.split(".")[-1] for name in KNOWN_SINKS
         )
+        self._active_collector_modules: Optional[list[str]] = None
+        self._bs_worker_updates: Optional[dict[str, dict]] = None
+        self._bs_worker_drops: Optional[set[str]] = None
+
+    def _run_blindspot_one_module(self, _bs_mod: str, _bs_tree: ast.AST,
+                                  _bs_file: str, _bs_lines: list[str]) -> None:
+        _bs_use_gate = (self.low_ram_wave_size is None
+                        and not _bs_tree.__dict__.get("_has_dead_nodes"))
+        if _bs_use_gate:
+            _bs_facts = self._module_gate_facts(_bs_tree, _bs_mod)
+            _cl = _bs_facts.call_leaves_lower
+            _ck = _bs_facts.call_kws_lower
+            _cr = _bs_facts.call_roots_lower
+            _has_log = _bs_facts.has_log_call
+            _has_write = "write" in _cl or "writelines" in _cl
+            _run_c78 = "shell" in _ck and bool(_cl & _BS_CWE78_LEAVES)
+            _run_c532 = _has_log
+            _run_c668 = "host" in _ck and bool(_cl & _BS_CWE668_LEAVES)
+            _run_c93 = _bs_facts.has_request_ident
+            _run_c22 = "open" in _cl
+            _run_c94 = _has_write and "open" in _cl
+            _run_c79 = bool(_cl & _BS_XSS_SAFE_WRAPPERS_LOWER)
+            _run_c209 = (
+                (_bs_facts.has_return and (_bs_facts.has_except_handler or _bs_facts.has_cwe200_diag_signal))
+                or (_bs_facts.has_except_handler and bool(_cl & _BS_C209_RESPONSE_LEAVES_LOWER))
+            )
+            _run_c117 = _has_log and (
+                _bs_facts.has_request_ident
+                or _bs_facts.has_c117_endpoint_signal
+                or "get_json" in _cl
+                or "get_data" in _cl
+                or bool(set(_bs_file.replace("\\", "/").lower().split("/")[:-1]) & self.CWE117_PARAM_SOURCE_PACKAGES)
+            )
+            _run_c601 = bool(_cl & _BS_REDIRECT_LEAVES_LOWER)
+            _run_c319 = _bs_facts.has_http_scheme_str and (bool(_cl & _BS_TRANSPORT_LEAVES_LOWER) or "urllib" in _cr)
+            _run_c79j = bool(_cl & _BS_JINJA_LEAVES_LOWER)
+            _run_c89h = bool(_cl & _BS_HOOK_QUERY_LEAVES)
+            _run_c502 = (
+                bool(_cl & _BS_C502_SOCKET_LEAVES)
+                and bool((_bs_facts.import_tokens_lower | _cr) & _BS_C502_SOCKET_MODS)
+            )
+            _run_c89t = "text" in _cl
+            _run_c117e = _bs_facts.has_except_handler and _has_log
+            _run_c312 = _has_write
+            _run_c319r = "create_connection" in _cl or ("socket" in _cl and bool(_cl & _BS_RAW_SOCKET_LEAVES))
+            _run_c89o = "order" in _ck and bool(_cl & _BS_ORM_SEARCH_LEAVES)
+            if not (_run_c78 or _run_c532 or _run_c668 or _run_c93 or _run_c22 or _run_c94
+                    or _run_c79 or _run_c209 or _run_c117 or _run_c601 or _run_c319
+                    or _run_c79j or _run_c89h or _run_c502 or _run_c89t or _run_c117e
+                    or _run_c312 or _run_c319r or _run_c89o):
+                return
+        else:
+            _run_c78 = _run_c532 = _run_c668 = _run_c93 = _run_c22 = _run_c94 = True
+            _run_c79 = _run_c209 = _run_c117 = _run_c601 = _run_c319 = _run_c79j = True
+            _run_c89h = _run_c502 = _run_c89t = _run_c117e = _run_c312 = _run_c319r = _run_c89o = True
+        self._checkpoint_collector = _bs_file
+        try:
+            if _run_c78:
+                self._collect_cwe78_subprocess_calls(_bs_tree, _bs_file, _bs_lines)
+            if _run_c532:
+                self._collect_cwe532_logging_leaks(_bs_tree, _bs_file, _bs_lines, _bs_mod)
+            if _run_c668:
+                self._collect_cwe668_insecure_host_binding(_bs_tree, _bs_file, _bs_lines)
+            if _run_c93:
+                self._collect_cwe93_header_injection(_bs_tree, _bs_file, _bs_lines)
+            if _run_c22:
+                self._collect_cwe22_parameter_path_sinks(_bs_tree, _bs_file, _bs_lines, _bs_mod)
+            if _run_c94:
+                self._collect_cwe94_python_source_writes(_bs_tree, _bs_file, _bs_lines)
+            if _run_c79:
+                self._collect_cwe79_django_xss(_bs_tree, _bs_file, _bs_lines)
+            if _run_c209:
+                self._collect_cwe209_stack_trace_exposure(_bs_tree, _bs_file, _bs_lines)
+            if _run_c117:
+                self._collect_cwe117_log_injection(_bs_tree, _bs_file, _bs_lines)
+            if _run_c601:
+                self._collect_cwe601_open_redirect(_bs_tree, _bs_file, _bs_lines)
+            if _run_c319:
+                self._collect_cwe319_insecure_transport(_bs_tree, _bs_file, _bs_lines)
+            if _run_c79j:
+                self._collect_cwe79_insecure_jinja_config(_bs_tree, _bs_file, _bs_lines)
+            if _run_c89h:
+                self._collect_cwe89_hook_query_execution(_bs_tree, _bs_file, _bs_lines)
+            if _run_c502:
+                self._collect_cwe502_socket_deserialization(_bs_tree, _bs_file, _bs_lines)
+            # Appended after the passes above on purpose: a new collector inserted earlier would shift
+            # the sink ids those passes hand out, and parity is measured on those ids.
+            if _run_c89t:
+                self._collect_cwe89_sqlalchemy_text_interpolation(_bs_tree, _bs_file, _bs_lines)
+            self._prune_enclosed_sqlalchemy_text_sinks(_bs_tree, _bs_file)
+            if _run_c117e:
+                self._collect_cwe117_handler_echo_logging(_bs_tree, _bs_file, _bs_lines)
+            if _run_c312:
+                self._collect_cwe312_config_stream_writes(_bs_tree, _bs_file, _bs_lines)
+            # Appended last for the same reason as the passes above: the sink ids they hand out are
+            # parity-measured, so a new collector can only ever sit after them.
+            if _run_c319r:
+                self._collect_cwe319_raw_socket_cleartext(_bs_tree, _bs_file, _bs_lines)
+            if _run_c89o:
+                self._collect_cwe89_orm_order_injection(_bs_tree, _bs_file, _bs_lines, _bs_mod)
+        except Exception as _bs_exc:
+            print(f"TimeCodeSecurity [WARN] blindspot pass failed on {_bs_file} "
+                  f"({type(_bs_exc).__name__}: {_bs_exc}); skipping file.", file=_sys.stderr)
+        finally:
+            _bs_tree.__dict__.pop("_cached_all_nodes", None)
+            _bs_tree.__dict__.pop("_cached_node_buckets", None)
+            _bs_tree.__dict__.pop("_cached_node_type_buckets", None)
+            _bs_tree.__dict__.pop("_cached_node_type_views", None)
+            _bs_tree.__dict__.pop("_cached_handle_opens", None)
+            if self.low_ram_wave_size is not None:
+                self._wave_capture_new_records()
+                gc.collect()
+
+    def _iter_collector_modules(self, *, sorted_by_name: bool = False):
+        subset = getattr(self, "_active_collector_modules", None)
+        if subset is None:
+            if sorted_by_name:
+                for m in sorted(self.modules):
+                    yield m, self.modules[m]
+            else:
+                yield from self.modules.items()
+            return
+        if sorted_by_name:
+            for m in sorted(subset):
+                yield m, self.modules[m]
+        else:
+            for m in subset:
+                yield m, self.modules[m]
+
+    def _collector_method_map(self) -> dict:
+        return {
+            "batch2": self._collect_batch2_structural_findings,
+            "batch3a": self._collect_batch3a_structural_findings,
+            "cwe319_vars": self._collect_cwe319_variable_resolution_findings,
+            "batch3b": self._collect_batch3b_structural_findings,
+            "batch4": self._collect_batch4_structural_findings,
+            "phase3": self._collect_phase3_structural_findings,
+            "phase4": self._collect_phase4_structural_findings,
+            "intra_call_bridge": self._collect_intra_file_call_bridge_findings,
+            "cwe89_querybuilder": self._collect_cwe89_driver_querybuilder_findings,
+            "phase5": self._collect_phase5_structural_findings,
+            "phase6": self._collect_phase6_structural_findings,
+            "phase7": self._collect_phase7_structural_findings,
+            "phase8": self._collect_phase8_structural_findings,
+            "phase9": self._collect_phase9_structural_findings,
+            "response_write": self._collect_response_write_findings,
+            "template_xss": self._collect_template_response_xss_findings,
+            "cwe79_recovery": self._collect_cwe79_xss_recovery_findings,
+            "cwe22_traversal": self._collect_cwe22_path_traversal_findings,
+            "cwe502_deser": self._collect_cwe502_deserialization_findings,
+            "cluster1": self._collect_cluster1_structural_findings,
+            "cluster2": self._collect_cluster2_structural_findings,
+            "cluster3": self._collect_cluster3_structural_findings,
+            "django_post": self._collect_django_post_validation_findings,
+        }
+
+    def _collector_parallel_worker_count(self, min_modules: int = _COLLECTOR_PARALLEL_MIN_MODULES) -> int:
+        if getattr(self, "low_ram_wave_size", None) is not None:
+            return 1
+        if self.max_workers == 1:
+            return 1
+        env_raw = (os.environ.get("TCS_MAX_WORKERS") or "").strip()
+        env_cap = None
+        if env_raw:
+            try:
+                env_cap = max(1, int(env_raw))
+            except ValueError:
+                env_cap = None
+        if env_cap == 1:
+            return 1
+        if len(self.modules) < min_modules or not PARALLEL_PARSING_AVAILABLE:
+            return 1
+        if len(set(self.file_paths.values())) != len(self.modules):
+            return 1
+        try:
+            import multiprocessing
+            multiprocessing.get_context("fork")
+        except (ValueError, RuntimeError):
+            return 1
+        try:
+            from tcs.parallel_analyzer import compute_analysis_workers
+            workers = max(1, int(compute_analysis_workers()))
+        except Exception:
+            return 1
+        cap = min(4, os.cpu_count() or 1, workers)
+        if self.max_workers is not None:
+            cap = min(cap, max(1, int(self.max_workers)))
+        if env_cap is not None:
+            cap = min(cap, env_cap)
+        return max(1, cap)
+
+    def _run_collector_group_parallel(
+        self,
+        collector_names: tuple[str, ...],
+        ordered_mods: list[str],
+        workers: int,
+        *,
+        is_blindspot: bool = False,
+    ) -> Optional[dict[str, float]]:
+        """Run `collector_names` across `workers` forked processes; return wall map or None on fallback."""
+        global _COLLECTOR_SHARED_TRACKER
+        import concurrent.futures
+        import multiprocessing
+
+        if not ordered_mods or workers <= 1:
+            return None
+        fork_ctx = multiprocessing.get_context("fork")
+        num_chunks = min(len(ordered_mods), workers * 4)
+        chunk_size = (len(ordered_mods) + num_chunks - 1) // num_chunks
+        chunks = [
+            (ordered_mods[i:i + chunk_size], collector_names, is_blindspot)
+            for i in range(0, len(ordered_mods), chunk_size)
+        ]
+        t_start = time.perf_counter()
+        if hasattr(gc, "freeze"):
+            gc.freeze()
+        _COLLECTOR_SHARED_TRACKER = self
+        try:
+            try:
+                with concurrent.futures.ProcessPoolExecutor(
+                    max_workers=workers, mp_context=fork_ctx
+                ) as pool:
+                    chunk_results = list(pool.map(_collector_fork_worker, chunks, chunksize=1))
+            finally:
+                _COLLECTOR_SHARED_TRACKER = None
+        finally:
+            if hasattr(gc, "unfreeze"):
+                gc.unfreeze()
+        _collector_graft_outputs(self, chunk_results, collector_names, is_blindspot=is_blindspot)
+        total_wall = time.perf_counter() - t_start
+        raw_sum = 0.0
+        max_per_name: dict[str, float] = {}
+        for chunk_out in chunk_results:
+            for cname, elapsed, _s, _r, _u, _d in chunk_out:
+                max_per_name[cname] = max_per_name.get(cname, 0.0) + elapsed
+                raw_sum += elapsed
+        if raw_sum > 0.0:
+            return {
+                cname: total_wall * (max_per_name.get(cname, 0.0) / raw_sum)
+                for cname in collector_names
+            }
+        share = total_wall / max(1, len(collector_names))
+        return {cname: share for cname in collector_names}
 
     def _activate_wave_record_class(self):
         global _ACTIVE_WAVE_STORE
@@ -29071,7 +29505,7 @@ class TaintTracker:
         CWE-377, CWE-732, CWE-326, CWE-798, CWE-1004, CWE-209.
         Appends sinks + sink_records; analyze() emits synthetic edges for them.
         """
-        for mod_name, tree in self.modules.items():
+        for mod_name, tree in self._iter_collector_modules():
             facts = self._module_gate_facts(tree, mod_name)
             has_batch2_calls = bool(facts.call_import_tokens & _BATCH2_CALL_TOKENS)
             if not has_batch2_calls and not facts.has_str_assign_ge8 and not facts.has_except_handler:
@@ -29079,6 +29513,11 @@ class TaintTracker:
             file_path = self.file_paths.get(mod_name, "unknown.py")
             scope_id = f"{mod_name}:global"
             seen: set[tuple[str, int, int]] = set()
+            is_corpus_209 = False
+            has_web_fw_209 = False
+            if facts.has_except_handler:
+                is_corpus_209 = any(tok in file_path.replace("\\", "/") for tok in CWE22_CORPUS_SHIELD_TOKENS)
+                has_web_fw_209 = is_corpus_209 or self._module_has_web_framework_import(mod_name)
             if not tree.__dict__.get("_has_dead_nodes"):
                 if has_batch2_calls and not facts.has_str_assign_ge8 and not facts.has_except_handler:
                     _b2_nodes = self._module_calls(tree)
@@ -29091,8 +29530,11 @@ class TaintTracker:
                 if isinstance(node, ast.Call):
                     if not has_batch2_calls:
                         continue
-                    name = dotted_name(node.func) or ""
-                    canon = self.resolve_canonical_name(node.func, scope_id) or ""
+                    _b2_fn = node.func
+                    if isinstance(_b2_fn, ast.Attribute) and _b2_fn.attr not in _BATCH2_CALL_TOKENS:
+                        continue
+                    name = dotted_name(_b2_fn) or ""
+                    canon = self.resolve_canonical_name(_b2_fn, scope_id) or ""
                     names = {name, canon} - {"", None}
 
                     # CWE-377: direct invocation of tempfile.mktemp
@@ -29168,16 +29610,21 @@ class TaintTracker:
                         targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                         # A fixture can declare itself in the name (`dummy_api_key = "..."`) as well as
                         # in the value, so the first spelled-out target is read before the dummy test.
+                        target_strs: list[str] = []
                         registry_target_name = ""
                         for _target in targets:
+                            t_str = ""
                             if isinstance(_target, ast.Name):
-                                registry_target_name = _target.id
+                                t_str = _target.id
                             elif isinstance(_target, ast.Attribute):
-                                registry_target_name = dotted_name(_target) or _target.attr
+                                t_str = dotted_name(_target) or _target.attr
                             elif isinstance(_target, ast.Subscript) and isinstance(_target.value, ast.Name):
-                                registry_target_name = _target.value.id
-                            if registry_target_name:
-                                break
+                                t_str = _target.value.id
+                            target_strs.append(t_str)
+                            if not registry_target_name and t_str:
+                                registry_target_name = t_str
+                        if not any(t and CWE798_TARGET_RE.match(t) for t in target_strs):
+                            continue
                         # Suppress known test/dummy strings, non-credential UI constants, and regex/scanner definitions
                         if _is_cwe798_dummy_string(value_node.value, registry_target_name) \
                                 or self._c798_is_regex_or_scanner_definition(value_node.value, registry_target_name, file_path) \
@@ -29185,17 +29632,7 @@ class TaintTracker:
                                 or self._c798_is_clean_default_const_key(value_node.value, registry_target_name, file_path):
                             pass  # Skip this assignment - it's a test placeholder, UI message, or regex pattern
                         else:
-                            for target in targets:
-                                t_str = ""
-                                if isinstance(target, ast.Name):
-                                    t_str = target.id
-                                elif isinstance(target, ast.Attribute):
-                                    t_str = dotted_name(target) or target.attr
-                                elif isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
-                                    t_str = target.value.id
-                                if t_str and CWE798_TARGET_RE.match(t_str):
-                                    cwe_meta = {"operation": "HARDCODED_CREDENTIAL", "category": "HARDCODED_CREDENTIALS", "cwe": "CWE-798"}
-                                    break
+                            cwe_meta = {"operation": "HARDCODED_CREDENTIAL", "category": "HARDCODED_CREDENTIALS", "cwe": "CWE-798"}
 
                 elif isinstance(node, ast.ExceptHandler):
                     if not facts.has_except_handler:
@@ -29203,10 +29640,8 @@ class TaintTracker:
                     # CWE-209: sensitive error exposure from except handler (require web HTTP route/handler outside corpus)
                     handler_name = getattr(node, "name", None)
                     handler_body = list(node.body)
-                    is_corpus_209 = any(tok in file_path.replace("\\", "/") for tok in CWE22_CORPUS_SHIELD_TOKENS)
                     in_web_ctx_209 = (
-                        is_corpus_209
-                        or self._module_has_web_framework_import(mod_name)
+                        has_web_fw_209
                         or self._c209_web_context_around(node)
                     )
                     if not is_corpus_209 and in_web_ctx_209:
@@ -30886,6 +31321,8 @@ class TaintTracker:
                 existing.metadata["p4_edge_kind"] = edge_kind
             if edge_confidence is not None:
                 existing.metadata["p4_confidence"] = float(edge_confidence)
+            if self._bs_worker_updates is not None:
+                self._bs_worker_updates[existing.id] = dict(existing.metadata)
             return
         metadata = {
             "sink_type": category,
@@ -34996,6 +35433,8 @@ class TaintTracker:
         if any(sk.id in drop_ids for sk in self.sinks):
             self.sinks = [sk for sk in self.sinks if sk.id not in drop_ids]
         self.edges = [e for e in self.edges if e.target_id not in drop_ids]
+        if self._bs_worker_drops is not None:
+            self._bs_worker_drops.update(drop_ids)
 
     def _c89_enclosed_by_reported_sql_call(self, tree, inner_call, filename):
         inner_line = getattr(inner_call, "lineno", 0)
@@ -35572,7 +36011,7 @@ class TaintTracker:
         Purely structural, no taint inference. Appends sinks + sink_records; analyze() supplies
         the synthetic source through STRUCTURAL_SYNTHETIC_SOURCES.
         """
-        for mod_name, tree in sorted(self.modules.items()):
+        for mod_name, tree in self._iter_collector_modules(sorted_by_name=True):
             # `_c20_validated_post_reads` refuses every `if` whose test is not a zero-argument
             # `.is_valid()`, so a module that never spells that callee has nothing for the rule -- and
             # no statement index to build for it either, which is what the walk actually costs.
@@ -35626,7 +36065,7 @@ class TaintTracker:
         Appends sinks + sink_records; analyze() emits synthetic edges for them through
         STRUCTURAL_SYNTHETIC_SOURCES.
         """
-        for mod_name, tree in self.modules.items():
+        for mod_name, tree in self._iter_collector_modules():
             _c1_src = self._module_source_text(mod_name)
             if _c1_src is not None:
                 _c1_low = _c1_src.lower()
@@ -36618,7 +37057,7 @@ class TaintTracker:
                         found.add(sub.id)
             return found
 
-        for mod_name, tree in self.modules.items():
+        for mod_name, tree in self._iter_collector_modules():
             try:
                 facts = self._module_gate_facts(tree, mod_name)
                 has_taint_ctx = facts.has_request_ident or facts.has_cluster2_route_deco
@@ -37607,7 +38046,7 @@ class TaintTracker:
         def _lower_method(name: str) -> str:
             return (name or "").lower()
 
-        for mod_name, tree in self.modules.items():
+        for mod_name, tree in self._iter_collector_modules():
             try:
                 facts = self._module_gate_facts(tree, mod_name)
                 has_c3_logger = bool(
@@ -38738,10 +39177,15 @@ class TaintTracker:
         # of M modules is O(modules x functions) -- the dominant cost on large trees.
         functions_by_module: dict[str, list[tuple[str, ast.AST]]] = {}
         function_scopes = self._get_function_scopes_by_id()
-        for func_scope, func_node in self.functions.items():
-            if ":function:" in func_scope:
-                functions_by_module.setdefault(scope_module(func_scope), []).append(
-                    (func_scope, func_node))
+        _funcs_by_mod = self._ensure_funcs_by_mod()
+        for mod_name, _tree in self._iter_collector_modules():
+            _mod_fns = [
+                (sc, self.functions[sc])
+                for sc in _funcs_by_mod.get(mod_name, ())
+                if ":function:" in sc
+            ]
+            if _mod_fns:
+                functions_by_module[mod_name] = _mod_fns
         func_explicit_guard_cache: dict[int, bool] = {}
         # O(1) stand-in for the repo-wide assignment walk further down this collector. The
         # assignment table is not written by anything batch3a calls -- every writer runs in a later
@@ -38773,7 +39217,7 @@ class TaintTracker:
             _folded_const_memo[memo_key] = (node, value)
             return value
 
-        for mod_name, tree in self.modules.items():
+        for mod_name, tree in self._iter_collector_modules():
             facts = self._module_gate_facts(tree, mod_name)
             has_b3a_calls = bool(facts.call_import_tokens & _BATCH3A_CALL_TOKENS)
             if (not has_b3a_calls
@@ -38990,8 +39434,11 @@ class TaintTracker:
                                      and isinstance(_b3a_fn.value.value, ast.Name)
                                      and _b3a_fn.value.value.id == "urllib")):
                         continue
-                    name = dotted_name(node.func) or ""
-                    canon = self.resolve_canonical_name(node.func, scope_id) or ""
+                    name = dotted_name(_b3a_fn) or ""
+                    if isinstance(_b3a_fn, ast.Attribute) and _b3a_fn.attr in _BATCH3A_NAME_ONLY_ATTRS:
+                        canon = ""
+                    else:
+                        canon = self.resolve_canonical_name(_b3a_fn, scope_id) or ""
                     names = {name, canon} - {"", None}
 
                     # ─── CWE-614: set_cookie without secure=True ───
@@ -39791,7 +40238,7 @@ class TaintTracker:
         scheme_re = re.compile(r"^(?:http|ftp)://", re.IGNORECASE)
         suppress_re = CLUSTER3_NOSEC_RE
 
-        for mod_name, tree in self.modules.items():
+        for mod_name, tree in self._iter_collector_modules():
             facts = self._module_gate_facts(tree, mod_name)
             if not facts.has_cwe319_vars_candidate:
                 continue
@@ -40279,7 +40726,7 @@ class TaintTracker:
         CWE-90, CWE-776, CWE-200, CWE-384, CWE-770, CWE-605, CWE-269, CWE-652, CWE-522, CWE-937.
         Appends sinks + sink_records; analyze() emits synthetic edges for them.
         """
-        for mod_name, tree in self.modules.items():
+        for mod_name, tree in self._iter_collector_modules():
             facts = self._module_gate_facts(tree, mod_name)
             has_b3b_calls = bool(facts.call_import_tokens & _BATCH3B_CALL_TOKENS)
             if (not has_b3b_calls
@@ -40854,7 +41301,7 @@ class TaintTracker:
         CWE-1275: Sensitive Cookie with Improper SameSite Attribute
         CWE-208: Observable Timing Discrepancy ('Timing Attack')
         """
-        for mod_name, tree in self.modules.items():
+        for mod_name, tree in self._iter_collector_modules():
             file_path = self.file_paths.get(mod_name, "unknown.py")
             scope_id = f"{mod_name}:global"
             seen: set[tuple[str, int, int]] = set()
@@ -41296,7 +41743,7 @@ class TaintTracker:
         # subscript is one of the shapes those rules read and dropping it would change an input.
         rule_node_types = (ast.Call, ast.Assign, ast.AnnAssign, ast.Subscript)
 
-        for mod_name, tree in self.modules.items():
+        for mod_name, tree in self._iter_collector_modules():
             if self.low_ram_wave_size is None and not tree.__dict__.get("_has_dead_nodes"):
                 _p3_gf = self._module_gate_facts(tree, mod_name)
                 if not ((_p3_gf.call_leaves_lower | _p3_gf.import_tokens_lower) & _P3_TRIGGER_TOKENS):
@@ -41861,7 +42308,7 @@ class TaintTracker:
                 return True
             return False
 
-        for mod_name, tree in self.modules.items():
+        for mod_name, tree in self._iter_collector_modules():
             if self.low_ram_wave_size is None and not tree.__dict__.get("_has_dead_nodes"):
                 _p4_gf = self._module_gate_facts(tree, mod_name)
                 _p4_tokens = _p4_gf.call_leaves_lower | _p4_gf.call_roots_lower | _p4_gf.import_tokens_lower
@@ -42605,7 +43052,7 @@ class TaintTracker:
                 candidates.append((arg, caller_scope, call_site.lineno))
             return candidates
 
-        for mod_name, tree in self.modules.items():
+        for mod_name, tree in self._iter_collector_modules():
             if self.low_ram_wave_size is None and not tree.__dict__.get("_has_dead_nodes"):
                 _ib_gf = self._module_gate_facts(tree, mod_name)
                 if not ((_ib_gf.call_leaves_lower | _ib_gf.import_tokens_lower) & _INTRA_BRIDGE_TRIGGER_TOKENS):
@@ -46484,7 +46931,7 @@ class TaintTracker:
                 scope_id=scope_id,
             ))
 
-        for mod_name, tree in self.modules.items():
+        for mod_name, tree in self._iter_collector_modules():
             if self.low_ram_wave_size is None and not tree.__dict__.get("_has_dead_nodes"):
                 _p5_gf = self._module_gate_facts(tree, mod_name)
                 if not ((_p5_gf.call_leaves_lower | _p5_gf.import_tokens_lower) & _P5_TRIGGER_TOKENS):
@@ -46901,7 +47348,7 @@ class TaintTracker:
                 found_bound = True
             return found_bound
 
-        for mod_name, tree in self.modules.items():
+        for mod_name, tree in self._iter_collector_modules():
             if self.low_ram_wave_size is None and not tree.__dict__.get("_has_dead_nodes"):
                 _p6_gf = self._module_gate_facts(tree, mod_name)
                 if not ((_p6_gf.call_leaves_lower | _p6_gf.import_tokens_lower) & _P6_TRIGGER_TOKENS):
@@ -48789,7 +49236,7 @@ class TaintTracker:
                 if _r8.security_node.metadata.get("cwe") in ("CWE-601", "CWE-79", "CWE-328")
             }
 
-        for mod_name, tree in self.modules.items():
+        for mod_name, tree in self._iter_collector_modules():
             if self.low_ram_wave_size is None and not tree.__dict__.get("_has_dead_nodes"):
                 if self.file_paths.get(mod_name, "unknown.py") not in _p8_sink_files:
                     _p8_gf = self._module_gate_facts(tree, mod_name)
@@ -51802,10 +52249,59 @@ class TaintTracker:
             ("django_post", self._collect_django_post_validation_findings),
         )
         _s1_total = len(_s1_batches)
-        for _s1_idx, (_s1_name, _s1_collector) in enumerate(_s1_batches, 1):
+        _collector_workers = self._collector_parallel_worker_count()
+        _parallel_groups = (
+            ("batch2", "batch3a", "cwe319_vars", "batch3b", "batch4"),
+            ("phase3", "phase4"),
+            ("phase5", "phase6"),
+            ("cluster1", "cluster2"),
+            ("cluster3",),
+        )
+        _group_by_first = {g[0]: g for g in _parallel_groups}
+        _s1_idx = 0
+        if _collector_workers > 1:
+            self._get_function_scopes_by_id()
+            self._ensure_funcs_by_mod()
+            self._ensure_guards_by_var()
+            for _gm, _gt in self.modules.items():
+                self._module_gate_facts(_gt, _gm)
+            _ordered_mods_s1 = list(self.modules)
+        else:
+            _ordered_mods_s1 = []
+
+        while _s1_idx < _s1_total:
+            _s1_name, _s1_collector = _s1_batches[_s1_idx]
+            _par_group = _group_by_first.get(_s1_name) if _collector_workers > 1 else None
+            if _par_group is not None:
+                if _s1_name == "cluster3":
+                    self._sink_index_find("", 0, None)
+                for _g_off, _g_name in enumerate(_par_group, 1):
+                    print(f"TimeCodeSecurity [COLLECTOR-LIVE] ({_s1_idx + _g_off}/{_s1_total}) Starting {_g_name} (fork x{_collector_workers})...",
+                          file=_sys.stderr, flush=True)
+                _par_wall = None
+                try:
+                    _par_wall = self._run_collector_group_parallel(
+                        _par_group, _ordered_mods_s1, _collector_workers, is_blindspot=False,
+                    )
+                except Exception as _par_exc:
+                    print(f"TimeCodeSecurity [COLLECTORS] parallel group {_par_group} fallback "
+                          f"({type(_par_exc).__name__}: {_par_exc}); running serial", file=_sys.stderr)
+                    _par_wall = None
+                if _par_wall is not None:
+                    self._flush_stage1_structural_edges()
+                    for _g_off, _g_name in enumerate(_par_group, 1):
+                        _g_elapsed = _par_wall.get(_g_name, 0.0)
+                        self._collector_profile[_g_name] = self._collector_profile.get(_g_name, 0.0) + _g_elapsed
+                        _sink_deltas[_g_name] = len(self.sink_records) - _prev_sinks
+                        _prev_sinks = len(self.sink_records)
+                        print(f"TimeCodeSecurity [COLLECTOR-LIVE] ({_s1_idx + _g_off}/{_s1_total}) Finished {_g_name} in {_g_elapsed:.2f}s (group delta_sinks={_sink_deltas[_g_name]})",
+                              file=_sys.stderr, flush=True)
+                    _s1_idx += len(_par_group)
+                    continue
+
             self._checkpoint_collector = _s1_name
             self._profile_scope = _s1_name
-            print(f"TimeCodeSecurity [COLLECTOR-LIVE] ({_s1_idx}/{_s1_total}) Starting {_s1_name}...",
+            print(f"TimeCodeSecurity [COLLECTOR-LIVE] ({_s1_idx + 1}/{_s1_total}) Starting {_s1_name}...",
                   file=_sys.stderr, flush=True)
             _s1_t0 = _time.perf_counter()
             try:
@@ -51818,8 +52314,9 @@ class TaintTracker:
             self._flush_stage1_structural_edges()
             _sink_deltas[_s1_name] = len(self.sink_records) - _prev_sinks
             _prev_sinks = len(self.sink_records)
-            print(f"TimeCodeSecurity [COLLECTOR-LIVE] ({_s1_idx}/{_s1_total}) Finished {_s1_name} in {_s1_elapsed:.2f}s (delta_sinks={_sink_deltas[_s1_name]})",
+            print(f"TimeCodeSecurity [COLLECTOR-LIVE] ({_s1_idx + 1}/{_s1_total}) Finished {_s1_name} in {_s1_elapsed:.2f}s (delta_sinks={_sink_deltas[_s1_name]})",
                   file=_sys.stderr, flush=True)
+            _s1_idx += 1
         # Last, so their line+CWE dedup sees every sink the earlier phases already reported.
         self._checkpoint_collector = None
         # One label for the whole pass: `_checkpoint_collector` holds a file path here, so keying the
@@ -51827,123 +52324,24 @@ class TaintTracker:
         self._profile_scope = "blindspot_all"
         self._checkpoint_phase = "Blindspot collectors (14 CWE passes per module)"
         _bs_t0 = _time.perf_counter()
-        for _bs_mod in sorted(self.modules):
-            _bs_tree = self.modules[_bs_mod]
-            _bs_file = self.file_paths.get(_bs_mod, "unknown.py")
-            _bs_lines = self._source_lines_by_file.get(_bs_file, [])
-            _bs_use_gate = (self.low_ram_wave_size is None
-                            and not _bs_tree.__dict__.get("_has_dead_nodes"))
-            if _bs_use_gate:
-                _bs_facts = self._module_gate_facts(_bs_tree, _bs_mod)
-                _cl = _bs_facts.call_leaves_lower
-                _ck = _bs_facts.call_kws_lower
-                _cr = _bs_facts.call_roots_lower
-                _has_log = _bs_facts.has_log_call
-                _has_write = "write" in _cl or "writelines" in _cl
-                _run_c78 = "shell" in _ck and bool(_cl & _BS_CWE78_LEAVES)
-                _run_c532 = _has_log
-                _run_c668 = "host" in _ck and bool(_cl & _BS_CWE668_LEAVES)
-                _run_c93 = _bs_facts.has_request_ident
-                _run_c22 = "open" in _cl
-                _run_c94 = _has_write and "open" in _cl
-                _run_c79 = bool(_cl & _BS_XSS_SAFE_WRAPPERS_LOWER)
-                _run_c209 = (
-                    (_bs_facts.has_return and (_bs_facts.has_except_handler or _bs_facts.has_cwe200_diag_signal))
-                    or (_bs_facts.has_except_handler and bool(_cl & _BS_C209_RESPONSE_LEAVES_LOWER))
-                )
-                _run_c117 = _has_log and (
-                    _bs_facts.has_request_ident
-                    or _bs_facts.has_c117_endpoint_signal
-                    or "get_json" in _cl
-                    or "get_data" in _cl
-                    or bool(set(_bs_file.replace("\\", "/").lower().split("/")[:-1]) & self.CWE117_PARAM_SOURCE_PACKAGES)
-                )
-                _run_c601 = bool(_cl & _BS_REDIRECT_LEAVES_LOWER)
-                _run_c319 = _bs_facts.has_http_scheme_str and (bool(_cl & _BS_TRANSPORT_LEAVES_LOWER) or "urllib" in _cr)
-                _run_c79j = bool(_cl & _BS_JINJA_LEAVES_LOWER)
-                _run_c89h = bool(_cl & _BS_HOOK_QUERY_LEAVES)
-                _run_c502 = (
-                    bool(_cl & _BS_C502_SOCKET_LEAVES)
-                    and bool((_bs_facts.import_tokens_lower | _cr) & _BS_C502_SOCKET_MODS)
-                )
-                _run_c89t = "text" in _cl
-                _run_c117e = _bs_facts.has_except_handler and _has_log
-                _run_c312 = _has_write
-                _run_c319r = "create_connection" in _cl or ("socket" in _cl and bool(_cl & _BS_RAW_SOCKET_LEAVES))
-                _run_c89o = "order" in _ck and bool(_cl & _BS_ORM_SEARCH_LEAVES)
-                if not (_run_c78 or _run_c532 or _run_c668 or _run_c93 or _run_c22 or _run_c94
-                        or _run_c79 or _run_c209 or _run_c117 or _run_c601 or _run_c319
-                        or _run_c79j or _run_c89h or _run_c502 or _run_c89t or _run_c117e
-                        or _run_c312 or _run_c319r or _run_c89o):
-                    continue
-            else:
-                _run_c78 = _run_c532 = _run_c668 = _run_c93 = _run_c22 = _run_c94 = True
-                _run_c79 = _run_c209 = _run_c117 = _run_c601 = _run_c319 = _run_c79j = True
-                _run_c89h = _run_c502 = _run_c89t = _run_c117e = _run_c312 = _run_c319r = _run_c89o = True
-            self._checkpoint_collector = _bs_file
+        _bs_ran_parallel = False
+        if _collector_workers > 1:
+            self._sink_index_find("", 0, None)
             try:
-                if _run_c78:
-                    self._collect_cwe78_subprocess_calls(_bs_tree, _bs_file, _bs_lines)
-                if _run_c532:
-                    self._collect_cwe532_logging_leaks(_bs_tree, _bs_file, _bs_lines, _bs_mod)
-                if _run_c668:
-                    self._collect_cwe668_insecure_host_binding(_bs_tree, _bs_file, _bs_lines)
-                if _run_c93:
-                    self._collect_cwe93_header_injection(_bs_tree, _bs_file, _bs_lines)
-                if _run_c22:
-                    self._collect_cwe22_parameter_path_sinks(_bs_tree, _bs_file, _bs_lines, _bs_mod)
-                if _run_c94:
-                    self._collect_cwe94_python_source_writes(_bs_tree, _bs_file, _bs_lines)
-                if _run_c79:
-                    self._collect_cwe79_django_xss(_bs_tree, _bs_file, _bs_lines)
-                if _run_c209:
-                    self._collect_cwe209_stack_trace_exposure(_bs_tree, _bs_file, _bs_lines)
-                if _run_c117:
-                    self._collect_cwe117_log_injection(_bs_tree, _bs_file, _bs_lines)
-                if _run_c601:
-                    self._collect_cwe601_open_redirect(_bs_tree, _bs_file, _bs_lines)
-                if _run_c319:
-                    self._collect_cwe319_insecure_transport(_bs_tree, _bs_file, _bs_lines)
-                if _run_c79j:
-                    self._collect_cwe79_insecure_jinja_config(_bs_tree, _bs_file, _bs_lines)
-                if _run_c89h:
-                    self._collect_cwe89_hook_query_execution(_bs_tree, _bs_file, _bs_lines)
-                if _run_c502:
-                    self._collect_cwe502_socket_deserialization(_bs_tree, _bs_file, _bs_lines)
-                # Appended after the passes above on purpose: a new collector inserted earlier would shift
-                # the sink ids those passes hand out, and parity is measured on those ids.
-                if _run_c89t:
-                    self._collect_cwe89_sqlalchemy_text_interpolation(_bs_tree, _bs_file, _bs_lines)
-                self._prune_enclosed_sqlalchemy_text_sinks(_bs_tree, _bs_file)
-                if _run_c117e:
-                    self._collect_cwe117_handler_echo_logging(_bs_tree, _bs_file, _bs_lines)
-                if _run_c312:
-                    self._collect_cwe312_config_stream_writes(_bs_tree, _bs_file, _bs_lines)
-                # Appended last for the same reason as the passes above: the sink ids they hand out are
-                # parity-measured, so a new collector can only ever sit after them.
-                if _run_c319r:
-                    self._collect_cwe319_raw_socket_cleartext(_bs_tree, _bs_file, _bs_lines)
-                if _run_c89o:
-                    self._collect_cwe89_orm_order_injection(_bs_tree, _bs_file, _bs_lines, _bs_mod)
-            except Exception as _bs_exc:
-                print(f"TimeCodeSecurity [WARN] blindspot pass failed on {_bs_file} "
-                      f"({type(_bs_exc).__name__}: {_bs_exc}); skipping file.", file=_sys.stderr)
-            finally:
-                # The shared walk served all 19 passes above; drop it before the next module so the list
-                # of node references is bounded by one module instead of the whole repository. The Call
-                # bucket is a view of that same list, so it is released with it, for the same reason, at
-                # the same point, and so is the handle->open() map `_c94_handle_opens` caches, which the
-                # CWE-94 and CWE-312 passes share. In a `finally` because one collector raising halfway
-                # through the list must not leave this module's walk, bucket or map pinned either - no
-                # `except` here, so the original exception still propagates unchanged.
-                _bs_tree.__dict__.pop("_cached_all_nodes", None)
-                _bs_tree.__dict__.pop("_cached_node_buckets", None)
-                _bs_tree.__dict__.pop("_cached_node_type_buckets", None)
-                _bs_tree.__dict__.pop("_cached_node_type_views", None)
-                _bs_tree.__dict__.pop("_cached_handle_opens", None)
-                if self.low_ram_wave_size is not None:
-                    self._wave_capture_new_records()
-                    gc.collect()
+                _bs_par_wall = self._run_collector_group_parallel(
+                    ("blindspot_all",), sorted(self.modules), _collector_workers, is_blindspot=True,
+                )
+                _bs_ran_parallel = _bs_par_wall is not None
+            except Exception as _bs_par_exc:
+                print(f"TimeCodeSecurity [COLLECTORS] parallel blindspot fallback "
+                      f"({type(_bs_par_exc).__name__}: {_bs_par_exc}); running serial", file=_sys.stderr)
+                _bs_ran_parallel = False
+        if not _bs_ran_parallel:
+            for _bs_mod in sorted(self.modules):
+                _bs_tree = self.modules[_bs_mod]
+                _bs_file = self.file_paths.get(_bs_mod, "unknown.py")
+                _bs_lines = self._source_lines_by_file.get(_bs_file, [])
+                self._run_blindspot_one_module(_bs_mod, _bs_tree, _bs_file, _bs_lines)
         # One flush after the loop: every blindspot sink is created with `p4_source_id`, which
         # `_emit_structural_edge` defers, so an in-loop flush could only ever re-scan the stage-1
         # sinks that the per-collector flush above already emitted.

@@ -192,6 +192,102 @@ class TestPhase1Upgrades(unittest.TestCase):
         self.assertEqual(paths_par, paths_seq)
         self.assertEqual(skipped_par, skipped_seq)
 
+    def test_11_parallel_collector_chunk_graft_parity(self):
+        import copy
+        from unittest import mock
+        import ast_scanner
+
+        files = {
+            "app/mod_a.py": (
+                "import tempfile, subprocess, requests\n"
+                "from flask import request\n"
+                "def route_a():\n"
+                "    p = tempfile.mktemp()\n"
+                "    cmd = request.args.get('c')\n"
+                "    subprocess.run(cmd, shell=True)\n"
+                "    requests.get('http://example.com/' + cmd)\n"
+                "    return p\n"
+            ),
+            "app/mod_b.py": (
+                "import hashlib, pickle\n"
+                "from flask import Flask, request, make_response\n"
+                "app = Flask(__name__)\n"
+                "@app.route('/b')\n"
+                "def route_b():\n"
+                "    pw = request.form.get('pw')\n"
+                "    h = hashlib.md5(pw.encode()).hexdigest()\n"
+                "    resp = make_response('ok')\n"
+                "    resp.set_cookie('sid', h)\n"
+                "    return pickle.loads(request.data)\n"
+            ),
+            "app/mod_c.py": (
+                "import logging, sqlite3\n"
+                "from flask import request\n"
+                "from sqlalchemy import text\n"
+                "def route_c(session):\n"
+                "    u = request.args.get('u')\n"
+                "    logging.info('user=%s', u)\n"
+                "    conn = sqlite3.connect(':memory:')\n"
+                "    conn.execute(f'SELECT * FROM t WHERE x={u}')\n"
+                "    session.execute(text(f'SELECT * FROM t WHERE x={u}'))\n"
+            ),
+            "app/mod_d.py": (
+                "from Crypto.Cipher import AES\n"
+                "API_KEY = 'sk_live_1234567890abcdef1234567890'\n"
+                "def enc(k, d):\n"
+                "    return AES.new(k, AES.MODE_ECB).encrypt(d)\n"
+            ),
+            "app/mod_e.py": (
+                "import os\n"
+                "def open_p(fname):\n"
+                "    return open(os.path.join('/tmp', fname)).read()\n"
+            ),
+        }
+
+        seq_tracker = ast_scanner.TaintTracker(files=files, max_workers=1, audit_all=True)
+        _, _, seq_edges = seq_tracker.analyze()
+        seq_rows = sorted(
+            (s.id, s.location.file, s.location.line_start, s.metadata.get("cwe"), s.operation)
+            for s in seq_tracker.sinks
+        )
+        seq_edge_rows = sorted(
+            (e.source_id, e.target_id, e.kind)
+            for e in seq_edges
+        )
+
+        par_tracker = ast_scanner.TaintTracker(files=files, max_workers=4, audit_all=True)
+
+        def _fake_group_parallel(collector_names, ordered_mods, workers, *, is_blindspot=False):
+            chunks = [ordered_mods[i:i + 2] for i in range(0, len(ordered_mods), 2)]
+            chunk_results = []
+            for ch in chunks:
+                worker_clone = copy.deepcopy(par_tracker)
+                chunk_results.append(
+                    ast_scanner._collector_run_chunk(
+                        worker_clone, ch, collector_names, is_blindspot=is_blindspot
+                    )
+                )
+            ast_scanner._collector_graft_outputs(
+                par_tracker, chunk_results, collector_names, is_blindspot=is_blindspot
+            )
+            return {c: 0.01 for c in collector_names}
+
+        with mock.patch.object(par_tracker, "_collector_parallel_worker_count", return_value=2), \
+             mock.patch.object(par_tracker, "_run_collector_group_parallel", side_effect=_fake_group_parallel):
+            _, _, par_edges = par_tracker.analyze()
+
+        par_rows = sorted(
+            (s.id, s.location.file, s.location.line_start, s.metadata.get("cwe"), s.operation)
+            for s in par_tracker.sinks
+        )
+        par_edge_rows = sorted(
+            (e.source_id, e.target_id, e.kind)
+            for e in par_edges
+        )
+        self.assertEqual(par_rows, seq_rows)
+        self.assertEqual(par_edge_rows, seq_edge_rows)
+        self.assertEqual(len(par_tracker.sink_records), len(seq_tracker.sink_records))
+
 
 if __name__ == "__main__":
     unittest.main()

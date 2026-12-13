@@ -186,26 +186,32 @@ class GlobalSymbolIndex:
         if ast_trees and self.root_dir.is_dir():
             cwd_str = os.getcwd()
             root_str = str(self.root_dir)
+            root_prefix = root_str if root_str.endswith(os.sep) else (root_str + os.sep)
+            root_prefix_len = len(root_prefix)
             for raw_path in sorted(ast_trees, key=str):
                 val = ast_trees[raw_path]
                 tree = val[1] if isinstance(val, tuple) else val
                 if tree is None:
                     continue
                 raw_str = str(raw_path)
-                full_p = Path(raw_str)
-                try:
-                    rel = full_p.relative_to(self.root_dir)
-                except ValueError:
-                    abs_str = raw_str if os.path.isabs(raw_str) else os.path.abspath(os.path.join(cwd_str, raw_str))
-                    full_p = Path(abs_str)
+                if raw_str.startswith(root_prefix):
+                    full_p = Path(raw_str)
+                    rel = Path(raw_str[root_prefix_len:])
+                else:
+                    full_p = Path(raw_str)
                     try:
                         rel = full_p.relative_to(self.root_dir)
                     except ValueError:
+                        abs_str = raw_str if os.path.isabs(raw_str) else os.path.abspath(os.path.join(cwd_str, raw_str))
+                        full_p = Path(abs_str)
                         try:
-                            full_p = full_p.resolve()
                             rel = full_p.relative_to(self.root_dir)
                         except ValueError:
-                            continue
+                            try:
+                                full_p = full_p.resolve()
+                                rel = full_p.relative_to(self.root_dir)
+                            except ValueError:
+                                continue
                 if not rel.parts:
                     continue
                 py_files.append(full_p)
