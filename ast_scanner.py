@@ -1,5 +1,6 @@
 from __future__ import annotations
 import ast
+import time
 from tcs_config import (
     is_corpus_shielded,
     is_safe_subprocess_call,
@@ -8402,6 +8403,9 @@ def _collector_run_chunk(tracker, mod_names: list[str], collector_names: tuple[s
     for cname in collector_names:
         s_start = len(tracker.sinks)
         r_start = len(tracker.sink_records)
+        if not outputs:
+            _parent_sinks = tracker.sinks[:s_start]
+        _before_meta = [(s, s.id, dict(s.metadata)) for s in _parent_sinks]
         t0 = time.perf_counter()
         tracker._active_collector_modules = mod_names
         try:
@@ -8430,7 +8434,12 @@ def _collector_run_chunk(tracker, mod_names: list[str], collector_names: tuple[s
                 _collector_encode_node(rec.node, m_hint, tracker, preorder_idx_cache),
                 s_idx, rec.lineno, rec.scope_id, rec.call_context,
             ))
-        outputs.append((cname, elapsed, ser_sinks, ser_recs, None, None))
+        meta_updates = {
+            sid: dict(s.metadata)
+            for s, sid, old_m in _before_meta
+            if s.metadata != old_m
+        }
+        outputs.append((cname, elapsed, ser_sinks, ser_recs, meta_updates or None, None))
     return outputs
 
 
@@ -8472,6 +8481,13 @@ def _collector_graft_outputs(tracker, chunk_results: list, collector_names: tupl
     for c_idx, cname in enumerate(collector_names):
         for chunk_out in chunk_results:
             _out_name, elapsed, ser_sinks, ser_recs, _updates, _drops = chunk_out[c_idx]
+            if _updates and not is_blindspot:
+                if not parent_by_id:
+                    parent_by_id = {s.id: s for s in tracker.sinks}
+                for sid, meta in _updates.items():
+                    target_s = parent_by_id.get(sid)
+                    if target_s is not None:
+                        target_s.metadata.update(meta)
             if elapsed > per_collector_wall.get(cname, 0.0):
                 per_collector_wall[cname] = elapsed
             created_sinks: list[SecurityNode] = []
