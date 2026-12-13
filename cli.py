@@ -2824,6 +2824,7 @@ def _scan(args):
 
     cache = None
     _FILE_KEY_CACHE.clear()
+    _post_gc_old = None
     try:
         line_ranges = _parse_line_ranges(getattr(args, "lines", None))
         exclude_patterns = _parse_exclude_patterns(getattr(args, "exclude", None))
@@ -3199,6 +3200,9 @@ def _scan(args):
         else:
             _clock.mark("CrossScan")
             _clock.mark("Suppression")
+        if not _low_ram_gc:
+            _post_gc_old = gc.get_threshold()
+            gc.set_threshold(50000, 20, 20)
         if use_cache and cache is not None:
             try:
                 cache.save()
@@ -3331,6 +3335,8 @@ def _scan(args):
     except (OSError, ValueError) as exc:
         return _scan_failure(args, exc)
     finally:
+        if _post_gc_old is not None:
+            gc.set_threshold(*_post_gc_old)
         _FILE_KEY_CACHE.clear()
         if cache is not None:
             cache.close()
