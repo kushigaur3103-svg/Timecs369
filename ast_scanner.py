@@ -52029,6 +52029,7 @@ class TaintTracker:
         else:
             _scan_ssl_calls(self.raw_calls)
 
+        _t_after_ssl = _time.perf_counter()
         self._checkpoint_phase = "Graph evaluation cascade (per-sink taint resolution)"
         _cascade_records = self._wave_sink_records() if self.low_ram_wave_size is not None else self.sink_records
         _dropped_sink_ids: set[str] = set()
@@ -52773,22 +52774,28 @@ class TaintTracker:
                 _m_tree.__dict__.pop("_tcs_c22_mod_untrusted_src", None)
                 _m_tree.__dict__.pop("_tcs_module_unparse", None)
                 _m_tree.__dict__.pop("_tcs_c862_classes", None)
-            self.release_collector_gate_scratch()
+        _t_after_loop = _time.perf_counter()
 
         if _removed_sink_obj_ids:
             self.sinks = [s for s in self.sinks if id(s) not in _removed_sink_obj_ids]
         if _dropped_sink_ids:
             self.edges = [edge for edge in self.edges if edge.target_id not in _dropped_sink_ids]
         self._reconcile_stage1_edges()
+        _t_after_reconcile = _time.perf_counter()
         # Attach deterministic route-exposure triage metadata to every surviving SAST sink
         # (`EXPOSED_PUBLIC_ROUTE`, `AUTH_PROTECTED_ROUTE`, or `INTERNAL_NON_WEB`).
         self._annotate_sink_exposures(_cascade_records)
+        _t_after_exposure = _time.perf_counter()
         for _m_tree in self.modules.values():
             _m_tree.__dict__.pop("_tcs_route_wired_names", None)
         self.release_collector_gate_scratch()
         _t_cascade_end = _time.perf_counter()
         print(f"TimeCodeSecurity [PROFILE] Graph evaluation (per-sink cascade): "
-              f"{_t_cascade_end - _t_cascade:.2f}s ({len(self.sink_records)} sink records)",
+              f"{_t_cascade_end - _t_cascade:.2f}s ({len(self.sink_records)} sink records) "
+              f"[ssl={_t_after_ssl - _t_cascade:.2f}s loop={_t_after_loop - _t_after_ssl:.2f}s "
+              f"reconcile={_t_after_reconcile - _t_after_loop:.2f}s "
+              f"exposure={_t_after_exposure - _t_after_reconcile:.2f}s "
+              f"gc_scratch={_t_cascade_end - _t_after_exposure:.2f}s]",
               file=_sys.stderr)
         _t_end = _time.perf_counter()
         self._checkpoint_phase = "Analysis complete (reconcile/report serialization)"
