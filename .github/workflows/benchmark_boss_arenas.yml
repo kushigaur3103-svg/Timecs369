@@ -230,7 +230,10 @@ jobs:
           TCS_CYTHON_NTHREADS=4 \
           TCS_CYTHON_MODULES="ast_scanner.py,cross_file_engine.py,function_summarizer.py,symbol_indexer.py,secret_scanner.py,rule_engine.py,suppression_resolver.py,tcs_config.py" \
             python build_closed_wheel.py build_ext --inplace --parallel 4 || true
-          python -c "import ast_scanner; print('ast_scanner binary:', ast_scanner.__file__)" || true
+          if ! python -c "import cli, ast_scanner, rule_engine; print('ast_scanner binary:', ast_scanner.__file__); print('rule_engine binary:', rule_engine.__file__)"; then
+            echo "[WARN] Cython .so smoke-test failed; cleaning *.so and falling back to pure .py"
+            rm -f *.so
+          fi
 
       - name: Execute TimeCodeSecurity Scan (no wall-clock guard)
         # No `timeout` wrapper: the Transformers v4.38 run was killed at 2700s while the scan was

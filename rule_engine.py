@@ -1525,8 +1525,14 @@ def _harvest_sink_matcher_names() -> frozenset:
 
     src_path = pathlib.Path(__file__)
     if src_path.suffix != ".py":
-        import _tcs_sink_names
-        return frozenset(_tcs_sink_names.SINK_MATCHER_NAMES)
+        try:
+            import _tcs_sink_names
+            return frozenset(_tcs_sink_names.SINK_MATCHER_NAMES)
+        except ModuleNotFoundError:
+            sibling_py = src_path.parent / f"{__name__.rsplit('.', 1)[-1]}.py"
+            if not sibling_py.is_file():
+                raise
+            src_path = sibling_py
     tree = ast.parse(src_path.read_text(encoding="utf-8"))
 
     # 1. Literals inside every sink matcher body (target_names, attr checks, ...).
