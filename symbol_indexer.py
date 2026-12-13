@@ -188,6 +188,16 @@ class GlobalSymbolIndex:
             root_str = str(self.root_dir)
             root_prefix = root_str if root_str.endswith(os.sep) else (root_str + os.sep)
             root_prefix_len = len(root_prefix)
+            try:
+                _rel_root = os.path.relpath(root_str, cwd_str)
+            except ValueError:
+                _rel_root = ""
+            if _rel_root and _rel_root != "." and not _rel_root.startswith(".."):
+                rel_root_prefix = _rel_root if _rel_root.endswith(os.sep) else (_rel_root + os.sep)
+                rel_root_prefix_len = len(rel_root_prefix)
+            else:
+                rel_root_prefix = ""
+                rel_root_prefix_len = 0
             for raw_path in sorted(ast_trees, key=str):
                 val = ast_trees[raw_path]
                 tree = val[1] if isinstance(val, tuple) else val
@@ -197,6 +207,11 @@ class GlobalSymbolIndex:
                 if raw_str.startswith(root_prefix):
                     full_p = Path(raw_str)
                     rel = Path(raw_str[root_prefix_len:])
+                elif (rel_root_prefix and raw_str.startswith(rel_root_prefix)
+                      and ".." not in raw_str and "/./" not in raw_str):
+                    _sub = raw_str[rel_root_prefix_len:]
+                    full_p = Path(root_prefix + _sub)
+                    rel = Path(_sub)
                 else:
                     full_p = Path(raw_str)
                     try:

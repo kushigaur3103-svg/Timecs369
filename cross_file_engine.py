@@ -807,6 +807,17 @@ class CrossFileTaintEngine:
             return False
 
     def run(self) -> list[CrossFileFinding]:
+        _gc_tuned = not self._should_collect_gc_for_low_ram()
+        _gc_old_thresh = gc.get_threshold() if _gc_tuned else None
+        if _gc_tuned:
+            gc.set_threshold(50000, 20, 20)
+        try:
+            return self._run_impl()
+        finally:
+            if _gc_tuned and _gc_old_thresh is not None:
+                gc.set_threshold(*_gc_old_thresh)
+
+    def _run_impl(self) -> list[CrossFileFinding]:
         # Phase-1 instrumentation: disjoint stage clocks over the existing sequence.
         # Nothing here changes an algorithm, an iteration order, or a finding.
         _t0 = time.perf_counter()
