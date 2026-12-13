@@ -795,7 +795,16 @@ class CrossFileTaintEngine:
             self.reuse_trees.clear()
         self.reuse_trees = None
         self.indexer._ast_cache.clear()
-        gc.collect()
+        if self._should_collect_gc_for_low_ram():
+            gc.collect()
+
+    @staticmethod
+    def _should_collect_gc_for_low_ram() -> bool:
+        try:
+            import psutil
+            return (psutil.virtual_memory().available / (1024 ** 2)) < 1500.0
+        except Exception:
+            return False
 
     def run(self) -> list[CrossFileFinding]:
         # Phase-1 instrumentation: disjoint stage clocks over the existing sequence.
@@ -838,7 +847,8 @@ class CrossFileTaintEngine:
                     keep_paths.add(str(p))
             for stale_path in [k for k in self.ast_trees if k not in keep_paths]:
                 self.ast_trees.pop(stale_path, None)
-            gc.collect()
+            if self._should_collect_gc_for_low_ram():
+                gc.collect()
 
         for mod_name in emit_modules:
             mod_idx = self.indexer.modules.get(mod_name)
@@ -1247,6 +1257,8 @@ class CrossFileTaintEngine:
         nothing to add. Answering yes only costs one re-parse.
         """
         for qual, func in facts.funcs.items():
+            if not func.calls:
+                continue
             receivers = self._fact_receivers(mod_name, qual, func)
             for _lineno, site in func.calls:
                 resolved = self._resolve_site_contract(mod_name, site, receivers)
@@ -1361,8 +1373,10 @@ class CrossFileTaintEngine:
         return result
 
     def _may_hold_sanitizer_site(self, mod_name: str, facts: ModuleFacts) -> bool:
-        spellings = self._sanitizer_tail_set() | self._module_sanitizer_aliases(mod_name)
-        return bool(facts.assign_callees & spellings)
+        if facts.assign_callees & self._sanitizer_tail_set():
+            return True
+        aliases = self._module_sanitizer_aliases(mod_name)
+        return bool(aliases and (facts.assign_callees & aliases))
 
     def _sanitized_sites(
         self,
@@ -1433,22 +1447,29 @@ class CrossFileTaintEngine:
         receivers = self._instance_bindings(caller_mod, caller_func_name, func_node)
         for stmt in func_node.body:
             if isinstance(stmt, ast.Assign):
-                rhs_repr = ast.unparse(stmt.value) if hasattr(ast, "unparse") else ""
-                is_source = any(src in rhs_repr for src in TAINT_SOURCE_PATTERNS)
-
-                # Contract-aware propagation: a resolved callee summary is authoritative
-                # for whether its return value carries the taint of an argument.
-                summary = self._resolve_call_summary(caller_mod, stmt.value, receivers)
-                if summary is not None:
-                    if summary.is_sanitizer:
-                        is_derived = False
-                    else:
-                        is_derived = self._returns_tainted_arg(
-                            stmt.value, summary.params, summary.tainted_returns, tainted_vars,
-                            self._receiver_offset(caller_mod, stmt.value, summary, receivers),
-                        )
+                if isinstance(stmt.value, ast.Constant):
+                    is_source = False
+                    is_derived = False
+                elif isinstance(stmt.value, ast.Name):
+                    is_source = False
+                    is_derived = any(t_var in stmt.value.id for t_var in tainted_vars)
                 else:
-                    is_derived = any(t_var in rhs_repr for t_var in tainted_vars)
+                    rhs_repr = ast.unparse(stmt.value) if hasattr(ast, "unparse") else ""
+                    is_source = any(src in rhs_repr for src in TAINT_SOURCE_PATTERNS)
+
+                    # Contract-aware propagation: a resolved callee summary is authoritative
+                    # for whether its return value carries the taint of an argument.
+                    summary = self._resolve_call_summary(caller_mod, stmt.value, receivers)
+                    if summary is not None:
+                        if summary.is_sanitizer:
+                            is_derived = False
+                        else:
+                            is_derived = self._returns_tainted_arg(
+                                stmt.value, summary.params, summary.tainted_returns, tainted_vars,
+                                self._receiver_offset(caller_mod, stmt.value, summary, receivers),
+                            )
+                    else:
+                        is_derived = any(t_var in rhs_repr for t_var in tainted_vars)
 
                 if is_source or is_derived:
                     for target in stmt.targets:
@@ -1456,7 +1477,9 @@ class CrossFileTaintEngine:
                             tainted_vars.add(target.id)
 
             # Step B: Check external calls in this statement
-            for call_node in [n for n in ast.walk(stmt) if isinstance(n, ast.Call)]:
+            for call_node in ast.walk(stmt):
+                if not isinstance(call_node, ast.Call):
+                    continue
                 self._check_call_against_contracts(
                     caller_mod,
                     caller_file,
@@ -1895,15 +1918,23 @@ class CrossFileTaintEngine:
         Shared by direct calls and by event dispatch (`signal.send(...)` / `task.delay(...)`), so
         a handler reached through the bus gets the same binding rules and trace shape.
         """
+        if not summary.param_sinks:
+            return
+        sink_param_indices = {sink.param_idx for sink in summary.param_sinks}
         # Check if caller passed tainted arguments into callee's sink parameters
         neutralized = self._decorator_sanitized_params(callee_mod, summary)
         for arg_idx, arg in sorted(
             self._bind_call_args(call, summary.params, self._receiver_offset(caller_mod, call, summary, receivers)).items()
         ):
-            if arg_idx in neutralized:
+            if arg_idx not in sink_param_indices or arg_idx in neutralized:
                 continue
-            arg_repr = ast.unparse(arg) if hasattr(ast, "unparse") else ""
-            is_tainted_arg = any(t in arg_repr for t in tainted_vars) or any(src in arg_repr for src in TAINT_SOURCE_PATTERNS)
+            if isinstance(arg, ast.Constant):
+                continue
+            if isinstance(arg, ast.Name):
+                is_tainted_arg = any(t in arg.id for t in tainted_vars) or any(src in arg.id for src in TAINT_SOURCE_PATTERNS)
+            else:
+                arg_repr = ast.unparse(arg) if hasattr(ast, "unparse") else ""
+                is_tainted_arg = any(t in arg_repr for t in tainted_vars) or any(src in arg_repr for src in TAINT_SOURCE_PATTERNS)
 
             if is_tainted_arg:
                 # Check target sinks

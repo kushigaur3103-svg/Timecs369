@@ -4460,6 +4460,22 @@ class _ModuleGateFacts:
 _BATCH2_CALL_TOKENS = frozenset({
     "mktemp", "chmod", "set_cookie", "generate", "generate_private_key",
 })
+_BATCH2_NODE_TYPES = (ast.Call, ast.Assign, ast.AnnAssign, ast.ExceptHandler)
+_BATCH3A_ACTION_TYPES = (
+    ast.Call, ast.BinOp, ast.Assign, ast.AnnAssign, ast.FunctionDef, ast.Compare, ast.If,
+)
+_P4_SPAWN_EXEC_SINKS = frozenset({
+    "os.execl", "os.execle", "os.execlp", "os.execlpe",
+    "os.execv", "os.execve", "os.execvp", "os.execvpe",
+    "os.spawnl", "os.spawnle", "os.spawnlp", "os.spawnlpe",
+    "os.spawnv", "os.spawnve", "os.spawnvp", "os.spawnvpe",
+})
+_P4_ASYNCIO_PAYLOAD_OFFSET = {
+    "subprocess_exec": 1,
+    "subprocess_shell": 1,
+    "create_subprocess_exec": 0,
+}
+_C209_NODE_TYPES = (ast.ExceptHandler, ast.FunctionDef, ast.AsyncFunctionDef)
 _BATCH3A_CALL_TOKENS = frozenset({
     "set_cookie", "md5", "sha1", "sha256", "sha512", "save", "exempt", "csrf_exempt",
     "get_object_or_404", "get", "filter_by", "requests", "httpx", "urllib", "urlopen",
@@ -8808,11 +8824,17 @@ class TaintTracker:
         # and parallel Phase 2 alike. Sorting is the whole fix: the same files, the same values, one
         # order. It is also the order `_phase2_ordered_modules` already uses, so Phase 2's two paths
         # and every later phase now read from a single canonical sequence.
-        _ordered = sorted(self.modules, key=lambda m: (self.file_paths.get(m, ""), m))
-        self.modules = {sys.intern(_mod): self.modules[_mod] for _mod in _ordered}
-        self.file_paths = {sys.intern(_mod): sys.intern(self.file_paths[_mod])
-                           for _mod in _ordered}
-        self.dead_node_ids: set = self._compute_dead_node_ids()
+        import gc as _init_gc
+        _init_old_thresh = _init_gc.get_threshold()
+        _init_gc.set_threshold(50000, 20, 20)
+        try:
+            _ordered = sorted(self.modules, key=lambda m: (self.file_paths.get(m, ""), m))
+            self.modules = {sys.intern(_mod): self.modules[_mod] for _mod in _ordered}
+            self.file_paths = {sys.intern(_mod): sys.intern(self.file_paths[_mod])
+                               for _mod in _ordered}
+            self.dead_node_ids: set = self._compute_dead_node_ids()
+        finally:
+            _init_gc.set_threshold(*_init_old_thresh)
         self.imports = {m: {} for m in self.modules}
         self.scope_imports: dict = {}
         self.sources: list[SecurityNode] = []
@@ -8946,9 +8968,11 @@ class TaintTracker:
         self._source_counter = 0
         self._sink_counter = 0
         
-        # Store source lines for nosec suppression check
+        # Store source lines for nosec suppression check (only for parsed/active modules).
         self._source_lines_by_file: dict[str, list[str]] = {}
-        for fpath, code in self.files.items():
+        _active_fps = set(self.file_paths.values()) if self.file_paths else set(self.files)
+        for fpath in _active_fps:
+            code = self.files.get(fpath)
             if code is not None:
                 self._source_lines_by_file[fpath] = code.splitlines()
         # Per-module hits of `COLLECTOR_TEXT_TRIGGER_VOCAB`, released at the collector boundary.
@@ -9897,6 +9921,20 @@ class TaintTracker:
                 self._funcs_index_list = funcs
             self._funcs_index_len = cur_len
         return self._funcs_by_mod
+
+    def _get_function_scopes_by_id(self) -> dict[int, str]:
+        """Cached {id(func_node): scope_id} mapping over `self.functions`."""
+        funcs = self.functions
+        cur_len = len(funcs)
+        cached = getattr(self, "_function_scopes_by_id", None)
+        if (cached is None
+                or getattr(self, "_function_scopes_by_id_ref", None) is not funcs
+                or getattr(self, "_function_scopes_by_id_len", -1) != cur_len):
+            cached = {id(fn): sc for sc, fn in funcs.items()}
+            self._function_scopes_by_id = cached
+            self._function_scopes_by_id_ref = funcs
+            self._function_scopes_by_id_len = cur_len
+        return cached
 
     def _ensure_guards_by_var(self) -> dict[str, list[dict]]:
         guards = self.containment_guards
@@ -18862,10 +18900,7 @@ class TaintTracker:
         owner_scope = scope_id
         func_node = self.functions.get(scope_id) if scope_id else None
         if not records and func_node is not None:
-            function_scopes = getattr(self, "_function_scopes_by_id", None)
-            if function_scopes is None:
-                function_scopes = {id(fn): sc for sc, fn in self.functions.items()}
-                self._function_scopes_by_id = function_scopes
+            function_scopes = self._get_function_scopes_by_id()
             cur = getattr(func_node, "parent", None)
             while cur is not None:
                 if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -21146,10 +21181,7 @@ class TaintTracker:
         if not recs:
             fn_node = self.functions.get(scope_id)
             if fn_node is not None:
-                function_scopes = getattr(self, "_function_scopes_by_id", None)
-                if function_scopes is None:
-                    function_scopes = {id(fn): sc for sc, fn in self.functions.items()}
-                    self._function_scopes_by_id = function_scopes
+                function_scopes = self._get_function_scopes_by_id()
                 cur = getattr(fn_node, "parent", None)
                 while cur is not None:
                     if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -24954,6 +24986,8 @@ class TaintTracker:
     def _complement_pair(node: ast.AST, op_type) -> bool:
         """True if `op_type(X, ..., not X, ...)` holds for one of the operands."""
         if not (isinstance(node, ast.BoolOp) and isinstance(node.op, op_type)):
+            return False
+        if not any(isinstance(value, ast.UnaryOp) and isinstance(value.op, ast.Not) for value in node.values):
             return False
         try:
             keys = [ast.unparse(value.operand)
@@ -29045,7 +29079,14 @@ class TaintTracker:
             file_path = self.file_paths.get(mod_name, "unknown.py")
             scope_id = f"{mod_name}:global"
             seen: set[tuple[str, int, int]] = set()
-            for node in self._reachable_nodes(tree):
+            if not tree.__dict__.get("_has_dead_nodes"):
+                if has_batch2_calls and not facts.has_str_assign_ge8 and not facts.has_except_handler:
+                    _b2_nodes = self._module_calls(tree)
+                else:
+                    _b2_nodes = self._module_nodes_of_types(tree, _BATCH2_NODE_TYPES)
+            else:
+                _b2_nodes = self._reachable_nodes(tree)
+            for node in _b2_nodes:
                 cwe_meta = None
                 if isinstance(node, ast.Call):
                     if not has_batch2_calls:
@@ -30102,7 +30143,7 @@ class TaintTracker:
         """
         self.files.clear()
 
-    def release_collector_gate_scratch(self) -> None:
+    def release_collector_gate_scratch(self, final: bool = False) -> None:
         """Drop the per-module gate caches and the node lists the collector phase existed to serve.
 
         Memory only, never behaviour: every structure released here is a cache with a rebuild path,
@@ -30129,8 +30170,45 @@ class TaintTracker:
             cache.pop("_cached_node_type_views", None)
             cache.pop("_cached_all_nodes", None)
             cache.pop("_cached_preorder_nodes", None)
+            cache.pop("_cached_handle_opens", None)
+            cache.pop("_tcs_module_unparse", None)
+            cache.pop("_tcs_c862_classes", None)
+            cache.pop("_tcs_c22_mod_untrusted_src", None)
+            cache.pop("_c79_web_html_ctx", None)
+            if final:
+                cache.pop("_cached_module_nodes", None)
+                cache.pop("_cached_c770_products", None)
+                cache.pop("_cached_shadowed_names", None)
+                cache.pop("_cached_stdlib_time_names", None)
+                cache.pop("_cached_symbol_paths", None)
+                cache.pop("_cached_class_table", None)
+                cache.pop("_cached_import_bindings", None)
+                cache.pop("_cached_is_migration_module", None)
+                cache.pop("_cached_guard_decorator_imports", None)
+                cache.pop("_tcs_docstring_names", None)
+                cache.pop("_tcs_route_wired_names", None)
+                cache.pop("_tcs_has_router_auth", None)
+                cache.pop("_tcs_guard_decorator_names", None)
+                cache.pop("_c117_operator_sealed", None)
+                cache.pop("_c_has_web_srv_import", None)
+                cache.pop("_c79_has_web_fw_import", None)
+                cache.pop("_c79_has_http_web_fw", None)
+                cache.pop("_c22_untrusted_free", None)
+                cache.pop("_c22_hub_resolvers", None)
+                cache.pop("_c22_operator_facts", None)
+                cache.pop("_c22_entrypoint_facts", None)
+                cache.pop("_c22_has_remote_network", None)
+                cache.pop("_c22_cli_command_params", None)
+                cache.pop("_c22_ospath_names", None)
+                cache.pop("_c22_param_proofs", None)
+                cache.pop("_c22_scope_binds", None)
+                cache.pop("_c22_scope_names", None)
+                cache.pop("_c22_bound_values", None)
+                cache.pop("_c22_alias_index", None)
+                cache.pop("_c22_slice_g_facts", None)
         self._module_text_token_cache = {}
-        gc.collect()
+        if getattr(self, "low_ram_wave_size", None) is not None:
+            gc.collect()
 
     def _module_gate_facts(self, tree: ast.AST, mod_name: str) -> _ModuleGateFacts:
         """Single-pass per-module call, import, and structural trigger summary for collector gates."""
@@ -32351,7 +32429,7 @@ class TaintTracker:
         that is returned two statements later. A logging call is not a reply, so `logger.error(str(e))`
         is out of this rule by construction and belongs to CWE-532/CWE-117 instead.
         """
-        table = self._memo_assignment_map(tree)
+        table = None
         emitted = set()
         emitted_lines: set[int] = set()
 
@@ -32400,12 +32478,15 @@ class TaintTracker:
         # An `elif` is exact because a node is never both an ExceptHandler and a FunctionDef.
         handlers = []
         web_handlers = []
-        for node in self._module_nodes(tree):
+        for node in self._module_nodes_of_types(tree, _C209_NODE_TYPES):
             if isinstance(node, ast.ExceptHandler):
                 handlers.append(node)
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and \
                     self._c209_is_web_handler(node):
                 web_handlers.append(node)
+        if not handlers and not web_handlers:
+            return
+        table = self._memo_assignment_map(tree)
 
         is_corpus_209 = any(tok in filename.replace("\\", "/") for tok in CWE22_CORPUS_SHIELD_TOKENS)
         _fw_roots_209 = (self._CWE79_WEB_FRAMEWORK_MODULES | CWE209_WEB_FRAMEWORK_ROOTS) - {"aiohttp"}
@@ -32498,7 +32579,7 @@ class TaintTracker:
                         continue
                     _emit(ret)
 
-        dispatchers = self._c209_reply_dispatcher_scopes(tree, self._module_nodes(tree))
+        dispatchers = self._c209_reply_dispatcher_scopes(tree) if handlers else {}
         if dispatchers:
             # The same `handlers` bucket as the first loop: the baseline rebuilt this identical list
             # by re-scanning the module, and nothing between the two loops can change which nodes are
@@ -32546,12 +32627,19 @@ class TaintTracker:
         *nodes* is the module's cached node list, supplied only by the blindspot pass that already
         holds it; both loops below read the same nodes `ast.walk(tree)` would yield, in the same order.
         """
-        calls = [node for node in (nodes if nodes is not None else _cached_module_nodes(tree))
-                 if isinstance(node, ast.Call) and self._c209_is_response_call(node)]
+        if nodes is None:
+            calls = [node for node in self._module_calls(tree)
+                     if self._c209_is_response_call(node)]
+        else:
+            calls = [node for node in nodes
+                     if isinstance(node, ast.Call) and self._c209_is_response_call(node)]
         if not calls:
             return {}
-        functions = [node for node in (nodes if nodes is not None else _cached_module_nodes(tree))
-                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        if nodes is None:
+            functions = self._module_nodes_of_types(tree, (ast.FunctionDef, ast.AsyncFunctionDef))
+        else:
+            functions = [node for node in nodes
+                         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
         owned: dict[int, list] = {}
         for call in calls:
             enclosing = [func for func in functions
@@ -35123,9 +35211,8 @@ class TaintTracker:
 
     def _c89_orm_scope_at(self, module, lineno):
         """The function scope that lexically contains *lineno*, else the module-global scope."""
-        for scope_id, func in self.functions.items():
-            if scope_module(scope_id) != module:
-                continue
+        for scope_id in self._ensure_funcs_by_mod().get(module, ()):
+            func = self.functions[scope_id]
             end = getattr(func, "end_lineno", None) or func.lineno
             if func.lineno <= lineno <= end:
                 return scope_id
@@ -35156,8 +35243,9 @@ class TaintTracker:
         if key in cache:
             return cache[key]
         matches = []
-        for scope_id in self.functions:
-            if not scope_id.startswith(module + ":function:"):
+        mod_prefix = module + ":function:"
+        for scope_id in self._ensure_funcs_by_mod().get(module, ()):
+            if not scope_id.startswith(mod_prefix):
                 continue
             if scope_id.rsplit(":function:", 1)[-1].rsplit(".", 1)[-1] == last:
                 matches.append(scope_id)
@@ -36434,7 +36522,7 @@ class TaintTracker:
         Appends sinks + sink_records; edges come from the generic p3_source_id synthetic
         path in analyze().
         """
-        function_scopes = {id(function): scope for scope, function in self.functions.items()}
+        function_scopes = self._get_function_scopes_by_id()
 
         _scope_memo: dict[int, str] = {}
         # (id(call node), scope) -> the dotted forms that call can be written as. Passes 3 and 5
@@ -37487,7 +37575,7 @@ class TaintTracker:
         Appends sinks + sink_records; edges come from the generic p3_source_id synthetic
         path in analyze().
         """
-        function_scopes = {id(function): scope for scope, function in self.functions.items()}
+        function_scopes = self._get_function_scopes_by_id()
 
         _scope_memo: dict[int, str] = {}
 
@@ -38649,9 +38737,8 @@ class TaintTracker:
         # ever needs the current module's functions, and scanning self.functions for each
         # of M modules is O(modules x functions) -- the dominant cost on large trees.
         functions_by_module: dict[str, list[tuple[str, ast.AST]]] = {}
-        function_scopes: dict[int, str] = {}
+        function_scopes = self._get_function_scopes_by_id()
         for func_scope, func_node in self.functions.items():
-            function_scopes.setdefault(id(func_node), func_scope)
             if ":function:" in func_scope:
                 functions_by_module.setdefault(scope_module(func_scope), []).append(
                     (func_scope, func_node))
@@ -38877,7 +38964,8 @@ class TaintTracker:
                     # node type; the set is exact-spelled so the hot path pays no `lower()`.
                     module_touches_uploads = True
 
-                nodes_in_order.append(node)
+                if isinstance(node, _BATCH3A_ACTION_TYPES):
+                    nodes_in_order.append(node)
 
             # CWE-916/759 provenance is the enclosing function's own name and parameters, resolved
             # once per module. See `_t26_password_scope_names`: the collector's `scope_id` is the
@@ -39176,7 +39264,7 @@ class TaintTracker:
                                             isinstance(_c862, ast.ClassDef)
                                             and any((dotted_name(b) or "").endswith("Feed") for b in _c862.bases)
                                             and any(_m862 is enclosing_func for _m862 in _c862.body)
-                                            for _c862 in ast.walk(tree)
+                                            for _c862 in self._module_node_buckets(tree, (ast.ClassDef,))[ast.ClassDef]
                                         )
                                     )
                                     and not self._c862_view_is_public_readonly_view(enclosing_func)
@@ -40874,7 +40962,7 @@ class TaintTracker:
 
     def _collect_phase3_structural_findings(self) -> None:
         """Activate the Phase 3 crypto-mode, protocol, and SVG sink registries."""
-        function_scopes = {id(function): scope for scope, function in self.functions.items()}
+        function_scopes = self._get_function_scopes_by_id()
 
         def _scope_for(node: ast.AST, mod_name: str, memo: dict) -> str:
             """Enclosing function scope, remembering every ancestor the walk passes through.
@@ -41218,12 +41306,13 @@ class TaintTracker:
             # One physical traversal, every reachable node in it, and both rules passes below run
             # over that same list, dead-code pruned. The scope walk is memoised per module
             # (`_scope_for`), so the nodes that do reach a rule cost a dict lookup.
-            nodes_in_order = self._reachable_nodes(tree)
+            if not tree.__dict__.get("_has_dead_nodes"):
+                nodes_in_order = self._module_nodes_of_types(tree, rule_node_types)
+            else:
+                nodes_in_order = [n for n in self._reachable_nodes(tree) if isinstance(n, rule_node_types)]
             scope_memo: dict[int, tuple] = {}
 
             for node in nodes_in_order:
-                if not isinstance(node, rule_node_types):
-                    continue
                 if isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Call):
                     scope_id = _scope_for(node, mod_name, scope_memo)
                     response_call = node.value
@@ -41249,8 +41338,6 @@ class TaintTracker:
                             dynamic_response_vars.setdefault((scope_id, target.id), []).append(node.lineno)
 
             for node in nodes_in_order:
-                if not isinstance(node, rule_node_types):
-                    continue
                 lineno = getattr(node, "lineno", 1)
                 if isinstance(node, ast.Call):
                     scope_id = _scope_for(node, mod_name, scope_memo)
@@ -41348,7 +41435,7 @@ class TaintTracker:
 
     def _collect_phase4_structural_findings(self) -> None:
         """Collect Phase 4 deserialization, dynamic-code, and process sinks."""
-        function_scopes = {id(function): scope for scope, function in self.functions.items()}
+        function_scopes = self._get_function_scopes_by_id()
         deserialization_sinks = {"dill.load", "dill.loads", "shelve.open", "jsonpickle.decode"}
         pickle_sinks = {"pickle.loads", "pickle.load", "_pickle.loads", "_pickle.load"}
         code_sinks = {
@@ -41782,7 +41869,10 @@ class TaintTracker:
                         or any(tok.endswith("bashoperator") for tok in _p4_tokens)):
                     continue
             seen.clear()
-            for node in self._reachable_nodes(tree):
+            _p4_calls = (self._module_calls(tree)
+                         if not tree.__dict__.get("_has_dead_nodes")
+                         else self._reachable_nodes(tree))
+            for node in _p4_calls:
                 if not isinstance(node, ast.Call) or not isinstance(node.func, ast.AST):
                     continue
                 scope_id = _scope_for(node, mod_name)
@@ -41791,33 +41881,36 @@ class TaintTracker:
 
                 # A document the scanned program wrote itself is not an attacker payload,
                 # whichever of the three deserialization branches matched it.
-                owns_document = self._deserializes_own_document(node, scope_id, lineno)
-
-                if names & pickle_sinks:
-                    payload = _argument(node, 0, {"data", "file", "stream"})
-                    if _is_dynamic(payload, scope_id, lineno) and not owns_document and not self._is_safe_cwe502_sink(node, "pickle.load", scope_id):
-                        _add_finding(
-                            node, mod_name, scope_id, "DESERIALIZATION",
-                            "UNSAFE_DESERIALIZATION", "CWE-502",
-                        )
-                elif "yaml.load" in names or "yaml.load_all" in names:
-                    loader = next((kw.value for kw in node.keywords if kw.arg == "Loader"), node.args[1] if len(node.args) > 1 else None)
-                    loader_name = ""
-                    if isinstance(loader, ast.AST):
-                        loader_name = self.resolve_canonical_name(loader, scope_id) or dotted_name(loader) or ""
-                    # BaseLoader yields plain strings and builds no objects, so it parses
-                    # without executing anything — same guarantee as the Safe pair. A class this
-                    # module declares over one of those bases keeps it too, provided nothing in the
-                    # file registers a constructor back onto it.
-                    loader_leaf = loader_name.rsplit(".", 1)[-1]
-                    _loader_def_mod = loader_name.rsplit(".", 1)[0] if "." in loader_name else ""
-                    if (loader_leaf not in CWE502_SAFE_LOADER_BASES
-                            and not self._c502_local_safe_loader_class(loader_leaf, mod_name)
-                            and not (_loader_def_mod and self._c502_local_safe_loader_class(loader_leaf, _loader_def_mod))
-                            and not owns_document):
+                _is_pickle = bool(names & pickle_sinks)
+                _is_yaml = ("yaml.load" in names or "yaml.load_all" in names)
+                _is_other_deser = bool(names & deserialization_sinks)
+                if _is_pickle or _is_yaml or _is_other_deser:
+                    owns_document = self._deserializes_own_document(node, scope_id, lineno)
+                    if _is_pickle:
+                        payload = _argument(node, 0, {"data", "file", "stream"})
+                        if _is_dynamic(payload, scope_id, lineno) and not owns_document and not self._is_safe_cwe502_sink(node, "pickle.load", scope_id):
+                            _add_finding(
+                                node, mod_name, scope_id, "DESERIALIZATION",
+                                "UNSAFE_DESERIALIZATION", "CWE-502",
+                            )
+                    elif _is_yaml:
+                        loader = next((kw.value for kw in node.keywords if kw.arg == "Loader"), node.args[1] if len(node.args) > 1 else None)
+                        loader_name = ""
+                        if isinstance(loader, ast.AST):
+                            loader_name = self.resolve_canonical_name(loader, scope_id) or dotted_name(loader) or ""
+                        # BaseLoader yields plain strings and builds no objects, so it parses
+                        # without executing anything — same guarantee as the Safe pair. A class this
+                        # module declares over one of those bases keeps it too, provided nothing in the
+                        # file registers a constructor back onto it.
+                        loader_leaf = loader_name.rsplit(".", 1)[-1]
+                        _loader_def_mod = loader_name.rsplit(".", 1)[0] if "." in loader_name else ""
+                        if (loader_leaf not in CWE502_SAFE_LOADER_BASES
+                                and not self._c502_local_safe_loader_class(loader_leaf, mod_name)
+                                and not (_loader_def_mod and self._c502_local_safe_loader_class(loader_leaf, _loader_def_mod))
+                                and not owns_document):
+                            _add_finding(node, mod_name, scope_id, "DESERIALIZATION", "UNSAFE_DESERIALIZATION", "CWE-502")
+                    elif _is_other_deser and not owns_document and not self._is_safe_cwe502_sink(node, "deserialization", scope_id):
                         _add_finding(node, mod_name, scope_id, "DESERIALIZATION", "UNSAFE_DESERIALIZATION", "CWE-502")
-                elif names & deserialization_sinks and not owns_document and not self._is_safe_cwe502_sink(node, "deserialization", scope_id):
-                    _add_finding(node, mod_name, scope_id, "DESERIALIZATION", "UNSAFE_DESERIALIZATION", "CWE-502")
 
                 if "jwt.encode" in names:
                     key_expr = next((kw.value for kw in node.keywords if kw.arg == "key"), None)
@@ -42014,13 +42107,7 @@ class TaintTracker:
                 # "-c", cmd)`: the path is a literal and only the payload is user-controlled.
                 # `os.P_*` mode handles and the trailing `os.environ` argument are neither command
                 # text nor input, so `os.`-rooted attributes are skipped entirely.
-                spawn_exec_sinks = {
-                    "os.execl", "os.execle", "os.execlp", "os.execlpe",
-                    "os.execv", "os.execve", "os.execvp", "os.execvpe",
-                    "os.spawnl", "os.spawnle", "os.spawnlp", "os.spawnlpe",
-                    "os.spawnv", "os.spawnve", "os.spawnvp", "os.spawnvpe",
-                }
-                if names & spawn_exec_sinks:
+                if names & _P4_SPAWN_EXEC_SINKS:
                     payload = [
                         argument for argument in node.args[1:]
                         if not (
@@ -42039,13 +42126,8 @@ class TaintTracker:
                 # `loop.subprocess_exec`/`subprocess_shell` take the protocol factory first, so
                 # only the arguments after it are command text; the factory is a lambda and would
                 # otherwise read as dynamic on every call.
-                asyncio_payload_offset = {
-                    "subprocess_exec": 1,
-                    "subprocess_shell": 1,
-                    "create_subprocess_exec": 0,
-                }
                 call_attr = node.func.attr if isinstance(node.func, ast.Attribute) else None
-                if call_attr in asyncio_payload_offset:
+                if call_attr in _P4_ASYNCIO_PAYLOAD_OFFSET:
                     receiver = node.func.value
                     receiver_root = (
                         receiver.id if isinstance(receiver, ast.Name)
@@ -42058,7 +42140,7 @@ class TaintTracker:
                         or receiver_root.endswith("_loop")
                     )
                     if is_asyncio_call:
-                        payload = list(node.args[asyncio_payload_offset[call_attr]:])
+                        payload = list(node.args[_P4_ASYNCIO_PAYLOAD_OFFSET[call_attr]:])
                         if (not self._c78_is_build_or_install_script(mod_name, node, scope_id, lineno)
                                 and not (call_attr == "create_subprocess_exec"
                                          and all(isinstance(p, ast.Constant)
@@ -42206,7 +42288,7 @@ class TaintTracker:
         query, safe builder, sanitizer, pure literal, ok/nosec suppression, 2-hop cap,
         visited-function cycle set).
         """
-        function_scopes = {id(function): scope for scope, function in self.functions.items()}
+        function_scopes = self._get_function_scopes_by_id()
         sql_sinks = {
             "cursor.execute", "cursor.executemany",
             "connection.execute", "engine.execute", "session.execute",
@@ -43955,7 +44037,7 @@ class TaintTracker:
         Findings are emitted on BOTH the call line and the argument-expression line so
         multi-line sink calls match the semgrep annotation convention within tolerance.
         """
-        function_scopes = {id(function): scope for scope, function in self.functions.items()}
+        function_scopes = self._get_function_scopes_by_id()
         execute_attrs = {"execute", "executemany", "executescript"}
         driver_attrs = {"run", "fetch", "fetchall", "fetchrow", "fetchval", "cursor"}
         builder_attrs = {"distinct", "having", "group_by", "order_by", "filter", "where", "join"}
@@ -44628,7 +44710,7 @@ class TaintTracker:
                 self.sinks = [sk for sk in self.sinks if sk.id not in pruned]
             self.edges = [e for e in self.edges if e.target_id not in pruned]
 
-        function_scopes = {id(function): scope for scope, function in self.functions.items()}
+        function_scopes = self._get_function_scopes_by_id()
 
         def _scope_for(node: ast.AST, mod_name: str) -> str:
             current = node
@@ -45438,7 +45520,7 @@ class TaintTracker:
     def _collect_cwe22_path_traversal_findings(self) -> None:
         """Phase 11: recover path traversal constructs where request/user-controlled
         data flows into file-system sinks (open, os.remove, send_file, FileResponse)."""
-        function_scopes = {id(function): scope for scope, function in self.functions.items()}
+        function_scopes = self._get_function_scopes_by_id()
 
         # SUPPRESSION ENFORCEMENT: prune paths annotated '# ok:' on same or previous line.
         # SANITIZER GUARD: skip paths wrapped in secure_filename/os.path.basename/os.path.abspath.
@@ -45928,7 +46010,7 @@ class TaintTracker:
     def _collect_cwe502_deserialization_findings(self) -> None:
         """Phase 11.1: recover insecure deserialization constructs where untrusted data
         flows into dangerous deserialization sinks (pickle, yaml.load, shelve, etc.)."""
-        function_scopes = {id(function): scope for scope, function in self.functions.items()}
+        function_scopes = self._get_function_scopes_by_id()
 
         # SUPPRESSION ENFORCEMENT: prune deserialization sinks annotated '# ok:' on same or previous lines.
         # ZERO-FP GUARD: Also prune sinks with pure static constant arguments.
@@ -46201,7 +46283,7 @@ class TaintTracker:
 
     def _collect_phase5_structural_findings(self) -> None:
         """Collect Phase 5 path traversal, archive extraction, and TLS findings."""
-        function_scopes = {id(function): scope for scope, function in self.functions.items()}
+        function_scopes = self._get_function_scopes_by_id()
         path_write_sinks = {"open", "builtins.open"}
         path_delete_sinks = {"os.remove", "os.unlink", "shutil.rmtree"}
         tls_sinks = {
@@ -46490,7 +46572,7 @@ class TaintTracker:
 
     def _collect_phase6_structural_findings(self) -> None:
         """Collect SQL injection findings from dynamically constructed query text."""
-        function_scopes = {id(function): scope for scope, function in self.functions.items()}
+        function_scopes = self._get_function_scopes_by_id()
         execute_methods = {
             "cursor.execute", "cursor.executemany",
             "connection.execute", "engine.execute", "session.execute",
@@ -46903,7 +46985,7 @@ class TaintTracker:
         def _p7_volume(label: str, n: int) -> None:
             self._phase7_volumes[label] = self._phase7_volumes.get(label, 0) + n
 
-        function_scopes = {id(function): scope for scope, function in self.functions.items()}
+        function_scopes = self._get_function_scopes_by_id()
         # One memo for the two pure resolvers this collector leans on. Nothing in this
         # collector's line range writes assignments_by_scope, and neither folder has side
         # effects, so one (kind, node, scope, line) cannot fold two different ways during a
@@ -47641,7 +47723,7 @@ class TaintTracker:
 
     def _collect_phase8_structural_findings(self) -> None:
         """Collect open redirect, weak hash, and insecure cookie findings."""
-        function_scopes = {id(function): scope for scope, function in self.functions.items()}
+        function_scopes = self._get_function_scopes_by_id()
         redirect_sinks = {
             "redirect", "flask.redirect", "django.shortcuts.redirect",
             "HttpResponseRedirect", "django.http.HttpResponseRedirect",
@@ -48843,7 +48925,7 @@ class TaintTracker:
 
     def _collect_phase9_structural_findings(self) -> None:
         """Collect concrete hardcoded credentials and catastrophic regex patterns."""
-        function_scopes = {id(function): scope for scope, function in self.functions.items()}
+        function_scopes = self._get_function_scopes_by_id()
         sensitive_names = {
             "password", "passwd", "secret", "api_key", "apikey", "auth_token",
             "access_token", "private_key", "client_secret",
@@ -49237,7 +49319,7 @@ class TaintTracker:
 
     def _collect_response_write_findings(self) -> None:
         """Detect dynamic content written to known HTTP response objects."""
-        function_scopes = {id(function): scope for scope, function in self.functions.items()}
+        function_scopes = self._get_function_scopes_by_id()
         response_factories = {
             "HttpResponse", "django.http.HttpResponse", "HttpResponseBadRequest",
             "django.http.HttpResponseBadRequest", "JsonResponse", "django.http.JsonResponse",
@@ -49427,7 +49509,7 @@ class TaintTracker:
 
     def _collect_template_response_xss_findings(self) -> None:
         """Collect tainted HTTP response bodies and dynamic stored template content."""
-        function_scopes = {id(function): scope for scope, function in self.functions.items()}
+        function_scopes = self._get_function_scopes_by_id()
         response_sinks = {
             "HttpResponse", "django.http.HttpResponse",
             "HttpResponseBadRequest", "django.http.HttpResponseBadRequest",
@@ -50053,24 +50135,24 @@ class TaintTracker:
                         )
 
     def analyze(self):
-        """Run the analysis pipeline with scoped garbage-collector control.
+        """Run the analysis pipeline with scoped garbage-collector threshold control.
 
-        The pipeline allocates millions of short-lived AST wrapper and record
-        objects, so the generational collector spends its time promoting and
-        scavenging garbage that reference counting already frees, while the pass
-        itself creates no cycles worth collecting mid-flight. Disabling is scoped
-        to this call and restores the caller's own state in `finally`: a scan must
-        not leave the CLI, server, worker or test process permanently running with
-        GC switched off.
+        On high-RAM hosts (`low_ram_wave_size is None`), ~5M live `.parent`-linked AST nodes
+        repeatedly trigger Python's default `(700, 10, 10)` cyclic GC during collector loops.
+        Raising thresholds to `(50000, 20, 20)` inside a `try...finally` block eliminates
+        mid-scan stop-the-world pauses while keeping default thresholds untouched in low-RAM
+        wave mode.
         """
         import gc
-        gc_was_enabled = gc.isenabled()
-        if gc_was_enabled:
-            gc.disable()
+        is_low_ram = getattr(self, "low_ram_wave_size", None) is not None
+        old_thresh = None
+        if not is_low_ram:
+            old_thresh = gc.get_threshold()
+            gc.set_threshold(50000, 20, 20)
         try:
             return self._analyze_pipeline()
         finally:
-            if getattr(self, "low_ram_wave_size", None) is not None:
+            if is_low_ram:
                 self.modules = {}
                 self._wave_store.close()
                 self._deactivate_wave_record_class()
@@ -50078,8 +50160,9 @@ class TaintTracker:
             # phase-boundary release unconditional: a collector raising halfway through the phase
             # cannot leave a repository's worth of cached name answers attached to this tracker.
             self.release_collector_memos()
-            if gc_was_enabled:
-                gc.enable()
+            if old_thresh is not None:
+                gc.set_threshold(*old_thresh)
+            if is_low_ram and gc.isenabled():
                 gc.collect()
 
     _CENTRAL_GATE_CWES = frozenset({
@@ -52808,7 +52891,7 @@ class TaintTracker:
         _t_after_exposure = _time.perf_counter()
         for _m_tree in self.modules.values():
             _m_tree.__dict__.pop("_tcs_route_wired_names", None)
-        self.release_collector_gate_scratch()
+        self.release_collector_gate_scratch(final=True)
         _t_cascade_end = _time.perf_counter()
         _top_cwe_str = " ".join(
             f"{k}={v:.2f}s({_cwe_loop_counts.get(k, 0)})"

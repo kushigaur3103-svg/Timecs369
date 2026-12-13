@@ -277,6 +277,12 @@ def parse_xml(payload):
         monkeypatch.setattr(ast_scanner.gc, "collect", lambda: collected.append(True))
         tracker.release_collector_gate_scratch()
         assert all(key not in tree.__dict__ for key in cache_keys)
+        assert collected == []
+        for key in cache_keys:
+            tree.__dict__[key] = []
+        tracker.low_ram_wave_size = 10
+        tracker.release_collector_gate_scratch(final=True)
+        assert all(key not in tree.__dict__ for key in cache_keys)
         assert collected == [True]
 
     def test_module_node_buckets_cache_one_ordered_pass_per_type_set(self):

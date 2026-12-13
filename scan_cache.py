@@ -207,6 +207,30 @@ class ScanCache:
             except OSError:
                 pass
 
+    def has_scan_entries(self) -> bool:
+        """True when scan_cache might hold any persisted or pending entries."""
+        if self._pending_writes:
+            return True
+        if not self.cache_path.is_file():
+            return False
+        try:
+            conn = self._open_conn()
+            return conn.execute("SELECT 1 FROM scan_cache LIMIT 1").fetchone() is not None
+        except sqlite3.DatabaseError:
+            return False
+
+    def has_function_summaries(self) -> bool:
+        """True when function_summary_cache might hold any persisted or pending entries."""
+        if self._pending_func_writes:
+            return True
+        if not self.cache_path.is_file():
+            return False
+        try:
+            conn = self._open_conn()
+            return conn.execute("SELECT 1 FROM function_summary_cache LIMIT 1").fetchone() is not None
+        except sqlite3.DatabaseError:
+            return False
+
     def get(self, key: str) -> Optional[Dict[str, Any]]:
         """Return a fresh copy of a non-expired cached entry on hit, or None on miss."""
         now = self._next_ts()

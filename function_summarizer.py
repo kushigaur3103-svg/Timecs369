@@ -6,13 +6,15 @@ Extracts deterministic taint contracts (Param -> Return, Param -> Sink) per func
 from __future__ import annotations
 
 import ast
+from collections import deque
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 from symbol_indexer import GlobalSymbolIndex, SymbolDefinition
-from scan_cache import compute_function_cache_key
+from scan_cache import compute_function_cache_key, _tcs_config_digest
+from tcs_config import is_safe_non_db_execute as _ssot_non_db_89
 
 
 KNOWN_SINKS = {
@@ -168,6 +170,24 @@ class FunctionSummary:
         )
 
 
+_C502_WORKER_TOKENS = (
+    "shm_broadcast", "kv_connector", "kv_transfer", "compilation/caching",
+    "all_reduce_utils", "cpu_communicator", "iceberg_manifest",
+    "communicator", "connector", "broadcast", "/worker", "_worker", "worker/",
+    "/executor", "_executor", "executor/",
+)
+_C78_CMD_MODULES = frozenset({"os", "subprocess", "asyncio", "pty", "shutil", "commands"})
+_C78_CMD_RECV_ALIASES = frozenset({
+    "os", "subprocess", "sp", "asyncio", "ctx", "fabric", "invoke",
+    "pexpect", "delegator", "sarge", "pty",
+})
+_CWE22_OPEN_EXCLUDED_TOKENS = (
+    "models/registry.py", "model_registry.py", "/models/",
+    "/loader", "/downloader", "/cli/", "/ctl/", "/cache",
+)
+_CWE22_OPEN_EXCLUDED_PREFIXES = ("models/", "loader", "downloader", "cli/", "ctl/", "cache")
+
+
 class FunctionSummarizer:
     """Pass 1.5: Computes taint contracts for all indexed functions."""
 
@@ -178,6 +198,7 @@ class FunctionSummarizer:
         self.cache_hits = 0
         self.cache_misses = 0
         self.summaries: dict[tuple[str, str], FunctionSummary] = {}  # (mod_name, func_name) -> Summary
+        self._config_digest = _tcs_config_digest() if cache is not None else ""
 
     def build_all_summaries(self) -> dict[tuple[str, str], FunctionSummary]:
         for mod_name, mod_idx in self.indexer.modules.items():
@@ -210,10 +231,27 @@ class FunctionSummarizer:
         path_str = str(file_path)
         created: list[FunctionSummary] = []
         cache = self.cache
-        import_sig = self._module_import_signature(mod_name) if cache is not None else ()
+        import_sig = (
+            sorted((str(a), str(t)) for a, t in self._module_import_signature(mod_name))
+            if cache is not None else ()
+        )
+        cache_readable = cache.has_function_summaries() if cache is not None else False
 
         def _get_or_summarize(fn_node, qual: str, is_method: bool) -> FunctionSummary:
             if cache is None:
+                return self._summarize_function(
+                    fn_node, mod_name, path_str, qualname=qual, is_method=is_method
+                )
+            # Zero-parameter functions and test assertions cannot carry param->return or param->sink
+            # edges; building their FunctionSummary directly avoids ast.dump + SQLite overhead.
+            if fn_node.name in TEST_ASSERTION_METHODS or (
+                not fn_node.args.args and fn_node.args.kwarg is None
+            ) or (
+                is_method and len(fn_node.args.args) == 1
+                and fn_node.args.args[0].arg in ("self", "cls")
+                and fn_node.args.kwarg is None
+                and not _has_static_decorator(fn_node)
+            ):
                 return self._summarize_function(
                     fn_node, mod_name, path_str, qualname=qual, is_method=is_method
                 )
@@ -223,8 +261,9 @@ class FunctionSummarizer:
                 path_str,
                 f"{'m' if is_method else 'f'}:{qual}",
                 self.engine_version,
+                config_digest=self._config_digest,
             )
-            cached = cache.get_function_summary(key)
+            cached = cache.get_function_summary(key) if cache_readable else None
             if cached is not None:
                 self.cache_hits += 1
                 return FunctionSummary.from_dict(cached)
@@ -301,10 +340,11 @@ class FunctionSummarizer:
         sanitized: Set[str] = set()
         local_imports: dict[str, tuple[str, str]] = {}
 
-        from collections import deque
         _ast_cls = ast.AST
         _leaf_types = (ast.Constant, ast.Name, ast.Load, ast.Store, ast.Del, ast.Pass, ast.Break, ast.Continue)
         fp_sum_low = (file_path or "").replace("\\", "/").lower()
+        _mod_idx = self.indexer.modules.get(mod_name)
+        _bmap = getattr(_mod_idx, "imports", None)
         for stmt in node.body:
             stype = type(stmt)
             if stype in (ast.Pass, ast.Break, ast.Continue, ast.Global, ast.Nonlocal):
@@ -376,20 +416,7 @@ class FunctionSummarizer:
                         cwe = "CWE-502"
                     elif cwe == "CWE-502" and not self._is_unsafe_deserialization_call(sub, mod_name, local_imports):
                         continue
-                    if cwe == "CWE-502" and any(tok in fp_sum_low for tok in (
-                        "shm_broadcast", "kv_connector", "kv_transfer", "compilation/caching",
-                        "all_reduce_utils", "cpu_communicator", "iceberg_manifest",
-                        "communicator", "connector", "broadcast", "/worker", "_worker", "worker/",
-                        "/executor", "_executor", "executor/",
-                    )):
-                        continue
-                    if cwe == "CWE-78" and (
-                        fp_sum_low.endswith("/collect_env.py")
-                        or fp_sum_low == "collect_env.py"
-                        or self._is_static_sys_executable_pip(sub)
-                        or self._is_safe_dev_diag_cmd(sub)
-                        or self._is_static_list_non_shell_cmd(sub, func_node=node)
-                    ):
+                    if cwe == "CWE-502" and any(tok in fp_sum_low for tok in _C502_WORKER_TOKENS):
                         continue
                     if cwe == "CWE-78":
                         _has_shell_true = any(
@@ -398,8 +425,6 @@ class FunctionSummarizer:
                             and kw.value.value is True
                             for kw in sub.keywords
                         )
-                        _mod_idx = self.indexer.modules.get(mod_name)
-                        _bmap = getattr(_mod_idx, "imports", None)
                         if isinstance(sub.func, ast.Attribute):
                             _recv78 = self._callee_name(sub.func.value) or ""
                             _recv78_l = _recv78.lower()
@@ -407,35 +432,42 @@ class FunctionSummarizer:
                             if _recv78 and local_imports and _recv78 in local_imports:
                                 _smod, _simp = local_imports[_recv78]
                                 _is_cmd_mod = (
-                                    _smod in ("os", "subprocess", "asyncio", "pty", "shutil", "commands")
-                                    or _simp in ("os", "subprocess", "asyncio", "pty", "shutil", "commands")
+                                    _smod in _C78_CMD_MODULES
+                                    or _simp in _C78_CMD_MODULES
                                 )
                             if not _is_cmd_mod and _recv78 and _bmap:
                                 _bind = _bmap.get(_recv78)
                                 if _bind is not None:
                                     _is_cmd_mod = (
-                                        _bind.source_module in ("os", "subprocess", "asyncio", "pty", "shutil", "commands")
-                                        or (_bind.imported_name or "") in ("os", "subprocess", "asyncio", "pty", "shutil", "commands")
+                                        _bind.source_module in _C78_CMD_MODULES
+                                        or (_bind.imported_name or "") in _C78_CMD_MODULES
                                     )
                             if not (
                                 _has_shell_true
                                 or _is_cmd_mod
-                                or _recv78_l in ("os", "subprocess", "sp", "asyncio", "ctx", "fabric", "invoke", "pexpect", "delegator", "sarge", "pty")
+                                or _recv78_l in _C78_CMD_RECV_ALIASES
                             ):
                                 continue
                         elif isinstance(sub.func, ast.Name):
                             _is_cmd_imp = False
                             if local_imports and call_name in local_imports:
                                 _smod, _ = local_imports[call_name]
-                                _is_cmd_imp = _smod in ("os", "subprocess", "asyncio", "pty", "shutil", "commands")
+                                _is_cmd_imp = _smod in _C78_CMD_MODULES
                             if not _is_cmd_imp and _bmap:
                                 _bind = _bmap.get(call_name)
                                 if _bind is not None:
-                                    _is_cmd_imp = _bind.source_module in ("os", "subprocess", "asyncio", "pty", "shutil", "commands")
+                                    _is_cmd_imp = _bind.source_module in _C78_CMD_MODULES
                             if not (_has_shell_true or _is_cmd_imp):
                                 continue
+                        if (
+                            fp_sum_low.endswith("/collect_env.py")
+                            or fp_sum_low == "collect_env.py"
+                            or self._is_static_sys_executable_pip(sub)
+                            or self._is_safe_dev_diag_cmd(sub)
+                            or self._is_static_list_non_shell_cmd(sub, func_node=node)
+                        ):
+                            continue
                     if cwe == "CWE-89" and call_name in ("execute", "executemany") and isinstance(sub.func, ast.Attribute):
-                        from tcs_config import is_safe_non_db_execute as _ssot_non_db_89
                         if _ssot_non_db_89(sub, fp_sum_low):
                             if not any(
                                 isinstance(n_89, ast.Call) and self._callee_name(n_89.func) == "text"
@@ -475,9 +507,7 @@ class FunctionSummarizer:
                         ):
                             continue
                     if cwe == "CWE-22" and call_name == "open":
-                        if any(tok in fp_sum_low for tok in (
-                            "models/registry.py", "model_registry.py", "/models/", "/loader", "/downloader", "/cli/", "/ctl/", "/cache",
-                        )) or fp_sum_low.startswith(("models/", "loader", "downloader", "cli/", "ctl/", "cache")):
+                        if any(tok in fp_sum_low for tok in _CWE22_OPEN_EXCLUDED_TOKENS) or fp_sum_low.startswith(_CWE22_OPEN_EXCLUDED_PREFIXES):
                             continue
                         # A JWT / credential-signing helper (generate_sf_jwt, sign_token, ...)
                         # opens its own signing key file, not a user-controlled traversal path.
@@ -859,6 +889,11 @@ class FunctionSummarizer:
         alias_map: dict[str, set[int]],
         kw_containers: frozenset[str] = frozenset(),
     ) -> set[int]:
+        if isinstance(expr, ast.Constant):
+            return set()
+        if isinstance(expr, ast.Name):
+            hit = alias_map.get(expr.id)
+            return set(hit) if hit else set()
         referenced: set[int] = set()
         for node in ast.walk(expr):
             if isinstance(node, ast.Name) and node.id in alias_map:
@@ -905,8 +940,9 @@ class FunctionSummarizer:
             return frozenset(), []
         slots: list[str] = []
         seen = {container}
+        containers = frozenset({container})
         for sub in ast.walk(node):
-            slot = FunctionSummarizer._kwarg_slot(sub, frozenset({container}))
+            slot = FunctionSummarizer._kwarg_slot(sub, containers)
             if slot is None:
                 continue
             virtual = f"{slot[0]}[{slot[1]}]"

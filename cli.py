@@ -1568,7 +1568,20 @@ def _low_ram_wave_size(file_count, available_ram_mb):
     return None
 
 
-def _release_python_scan_state(tracker, files):
+def _should_collect_gc_for_low_ram(wave_size=None, avail_ram_gb=None):
+    """True when low-RAM wave mode is active or available RAM is below 1500 MB."""
+    if wave_size is not None:
+        return True
+    if avail_ram_gb is not None and avail_ram_gb > 0:
+        return (avail_ram_gb * 1024.0) < 1500.0
+    try:
+        import psutil
+        return (psutil.virtual_memory().available / (1024 ** 2)) < 1500.0
+    except Exception:
+        return False
+
+
+def _release_python_scan_state(tracker, files, low_ram=False):
     """Drop the scanner's duplicate source references before the cross-file pass runs.
 
     The caller's `files` alias and the tracker's parsed trees stay alive through AST analysis
@@ -1577,12 +1590,14 @@ def _release_python_scan_state(tracker, files):
     offered to the engine and drops the scanner's separate references to them.
     """
     _PARTIAL["file_count"] = len(files)
+    is_wave = getattr(tracker, "low_ram_wave_size", None) is not None if tracker is not None else False
     if tracker is not None:
         tracker.release_raw_sources()
     files.clear()
     _PARTIAL["files"] = None
     _PARTIAL["tracker"] = None
-    gc.collect()
+    if low_ram or is_wave:
+        gc.collect()
 
 
 def _scope_findings_to_diff(findings, intervals, repo_root):
@@ -2917,10 +2932,11 @@ def _scan(args):
         if files:
             _PARTIAL["files"] = files
             py_cache_keys = {}
-            if use_cache:
+            if use_cache and cache.has_scan_entries():
                 dep_hashes_by_path = _local_import_dep_hashes(files, args.path)
                 cached_entries = {}
                 all_cacheable = True
+                cache_miss_seen = False
                 for fpath, source in files.items():
                     raw_bytes = source.encode("utf-8", errors="replace")
                     if not is_cacheable_bytes(raw_bytes):
@@ -2935,9 +2951,12 @@ def _scan(args):
                         dep_hashes=dep_hashes_by_path.get(fpath),
                     )
                     py_cache_keys[fpath] = (ck, len(raw_bytes))
-                    entry = cache.get(ck)
-                    if entry is not None:
-                        cached_entries[fpath] = entry
+                    if not cache_miss_seen:
+                        entry = cache.get(ck)
+                        if entry is not None:
+                            cached_entries[fpath] = entry
+                        else:
+                            cache_miss_seen = True
                 if all_cacheable and len(cached_entries) == len(files):
                     python_cache_hit = True
                     ast_findings = []
@@ -2976,6 +2995,28 @@ def _scan(args):
                     _clock.mark("Analyze")
                     ast_findings = _findings_for(tracker, edges)
                     if use_cache:
+                        if not py_cache_keys:
+                            preparsed = (
+                                {tracker.file_paths[m]: t for m, t in tracker.modules.items()}
+                                if getattr(tracker, "low_ram_wave_size", None) is None
+                                else None
+                            )
+                            dep_hashes_by_path = _local_import_dep_hashes(
+                                files, args.path, preparsed_trees=preparsed,
+                            )
+                            for fpath, source in files.items():
+                                raw_bytes = source.encode("utf-8", errors="replace")
+                                if not is_cacheable_bytes(raw_bytes):
+                                    continue
+                                ck = compute_cache_key(
+                                    raw_bytes,
+                                    cache_options_hash,
+                                    cache_engine_version,
+                                    scope_kind="python",
+                                    file_key=fpath,
+                                    dep_hashes=dep_hashes_by_path.get(fpath),
+                                )
+                                py_cache_keys[fpath] = (ck, len(raw_bytes))
                         by_file = {}
                         for row in ast_findings:
                             by_file.setdefault(str(row.get("file", "")).replace("\\", "/"), []).append(row)
@@ -3131,9 +3172,12 @@ def _scan(args):
         if (has_python_scan and scope in ("all", "python")
                 and getattr(tracker, "low_ram_wave_size", None) is None):
             cross_ast_trees = _cross_scan_ast_trees(tracker)
+        _low_ram_gc = _should_collect_gc_for_low_ram(
+            low_ram_wave_size, available_ram_before_gb)
         if has_python_scan:
-            _release_python_scan_state(tracker, files)
+            _release_python_scan_state(tracker, files, low_ram=_low_ram_gc)
             tracker = None
+            _PARTIAL["tracker"] = None
         cross_findings = []
         if scope in ("all", "python"):
             cross_findings, cross_engine = _run_cross_scan(
@@ -3147,7 +3191,8 @@ def _scan(args):
             findings = _suppress_cross_file_sanitized(findings, cross_engine)
             cross_engine.release_transient_ast_caches()
             del cross_engine
-            gc.collect()
+            if _low_ram_gc:
+                gc.collect()
             _clock.mark("Suppression")
             findings.extend(cross_findings)
             _PARTIAL["findings"] = findings
