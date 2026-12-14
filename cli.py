@@ -164,7 +164,7 @@ VENDOR_DIRS = frozenset({"vendor", "_vendor", "third_party", "thirdparty", "_thi
 # Non-production filenames skipped inside an otherwise-production tree, and the auto-generated protobuf
 # suffix. A file named on the command line is never skipped -- only a directory walk applies these.
 NON_PRODUCTION_FILENAMES = ("test_*.py", "*_test.py", "*_tests.py", "*_testing.py", "conftest.py",
-                            "demo_*.py", "*_demo.py", "*_mock.py")
+                            "demo_*.py", "*_demo.py", "*_mock.py", "*.fixture.py", "*_fixture.py")
 # Directory-name markers for non-production trees whose full name varies by project: LiteLLM's
 # `tests/proxy_load_test/` and `example_config_yaml/` are load drivers and sample configs, not
 # shipped surface. Substring match, applied only while the non-production prune is active.

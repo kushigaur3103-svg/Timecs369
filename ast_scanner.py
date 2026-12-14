@@ -37605,8 +37605,28 @@ class TaintTracker:
                             if not _is_cors_mw_init942 and ef is not None and any(isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Subscript) and isinstance(st.targets[0].slice, ast.Constant) and isinstance(st.targets[0].slice.value, str) and st.targets[0].slice.value.lower() == "access-control-allow-credentials" and isinstance(st.value, ast.Constant) and (st.value.value is True or (isinstance(st.value.value, str) and st.value.value.lower() == "true")) for st in ast.walk(ef)):
                                 _add(node.value, "PERMISSIVE_CORS_POLICY", "INSECURE_CONFIGURATION", "CWE-942")
                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "setattr" and len(node.args) >= 3 and not isinstance(node.args[1], ast.Constant):
-                        _sc = _scope_for(node, mod_name); _tv = _ent_fn_t(_enclosing_function(node), _sc)
-                        if _expr_is_tainted(node.args[1], _sc) or _expr_is_tainted(node.args[2], _sc) or any(isinstance(x, ast.Name) and x.id in _tv for x in list(ast.walk(node.args[1])) + list(ast.walk(node.args[2]))):
+                        _ef915 = _enclosing_function(node)
+                        _sc = _scope_for(node, mod_name); _tv = _ent_fn_t(_ef915, _sc)
+                        _k915 = node.args[1]
+                        _k915_const = False
+                        if isinstance(_k915, ast.Name) and _k915.id not in _tv and not _expr_is_tainted(_k915, _sc):
+                            if _k915.id.isupper() and len(_k915.id) >= 2 and "_" in _k915.id:
+                                _k915_const = True
+                            elif _ef915 is not None:
+                                _p_args = list(_ef915.args.posonlyargs) + list(_ef915.args.args)
+                                _p_defs = list(_ef915.args.defaults)
+                                _def_map = dict(zip(_p_args[len(_p_args) - len(_p_defs):], _p_defs))
+                                for _kwa, _kwd in zip(_ef915.args.kwonlyargs, _ef915.args.kw_defaults):
+                                    if _kwd is not None:
+                                        _def_map[_kwa] = _kwd
+                                for _pa, _dv in _def_map.items():
+                                    if _pa.arg == _k915.id:
+                                        if (isinstance(_dv, ast.Constant) and isinstance(_dv.value, str)) or (
+                                            isinstance(_dv, ast.Name) and _dv.id.isupper() and "_" in _dv.id
+                                        ):
+                                            _k915_const = True
+                                        break
+                        if not _k915_const and (_expr_is_tainted(node.args[1], _sc) or _expr_is_tainted(node.args[2], _sc) or any(isinstance(x, ast.Name) and x.id in _tv for x in list(ast.walk(node.args[1])) + list(ast.walk(node.args[2])))):
                             _add(node, "UNSAFE_SETATTR", "MASS_ASSIGNMENT", "CWE-915")
                     if isinstance(node, ast.Return) and isinstance(node.value, ast.Tuple) and len(node.value.elts) >= 2:
                         e0, e1 = node.value.elts[0], node.value.elts[1]
@@ -44901,8 +44921,20 @@ class TaintTracker:
             if not _is_string_construction(resolved, res_scope, res_lineno):
                 return False
             if require_shape_or_db:
-                if not (_has_sql_shape(resolved) or _db_like_receiver(call, scope_id,
-                                                                      getattr(call, "lineno", 1))):
+                _call_attr = call.func.attr if isinstance(call.func, ast.Attribute) else ""
+                if _call_attr == "run":
+                    _cypher_re = re.compile(
+                        r"\b(?:MATCH|RETURN|MERGE|CREATE|CALL)\b",
+                        re.IGNORECASE,
+                    )
+                    _has_cypher = any(
+                        isinstance(sub, ast.Constant) and isinstance(sub.value, str) and _cypher_re.search(sub.value)
+                        for sub in ast.walk(resolved)
+                    )
+                    if not (_has_sql_shape(resolved) or _has_cypher):
+                        return False
+                elif not (_has_sql_shape(resolved) or _db_like_receiver(call, scope_id,
+                                                                        getattr(call, "lineno", 1))):
                     return False
             elif _c89_template_is_endpoint_path_only(call, resolved):
                 # Only the no-SQL-shape branch can be talked out of a finding by its template: the
