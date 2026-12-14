@@ -29296,6 +29296,8 @@ class TaintTracker:
     def _c798_is_regex_or_scanner_definition(value: str, target_name: str = "", file_path: str = "") -> bool:
         """True when a credential-named constant holds a regex pattern or scanner rule definition
         rather than a concrete secret value."""
+        if value and "-----BEGIN" in value and re.search(r"\[[^\]]*(?:A-Z|a-z|0-9|\\[wsdWSDB])[^\]]*\][*+?{]", value):
+            return True
         if not value or CWE798_SECRET_FINGERPRINT_RE.search(value):
             return False
         if re.search(r"\(\?[imsx-]+[:)]|\(\?:|\(\?=|\(\?!|\(\?<=|\(\?<!", value):
@@ -40186,7 +40188,8 @@ class TaintTracker:
                                         continue
                                 if not pinned and (
                                     ident.lower() in ("authority", "role", "status", "scope", "provider")
-                                    or ident.lower().endswith(("_type", "_mode", "_method", "_scheme", "_kind", "_strategy", "_role", "_status", "_authority", "_enum", "_scope", "_state", "_provider"))
+                                    or ident.lower().endswith(("_type", "_mode", "_method", "_scheme", "_kind", "_strategy", "_role", "_status", "_authority", "_enum", "_scope", "_state", "_provider", "_source", "_origin", "_format"))
+                                    or const_val.lower() in {"unavailable", "available", "present", "absent", "missing", "expired", "revoked", "valid", "invalid", "active", "inactive", "pending", "unknown", "configured", "unconfigured", "enabled", "disabled", "none", "null", "empty"}
                                     or (
                                         ident.lower() in ("auth", "authentication", "auth_scheme", "auth_mode", "auth_type", "auth_method")
                                         and const_val.lower() in {"oauth", "oauth2", "bearer", "basic", "digest", "jwt", "oidc", "saml", "mtls", "kerberos", "none", "anonymous", "token", "api_key", "apikey", "subscription", "auto", "manual", "cli", "sdk", "service_account", "managed_identity", "iam"}
@@ -41065,7 +41068,18 @@ class TaintTracker:
 
                         if name == "urllib.request.Request" and node.args:
                             url_node = node.args[0]
-                            for c_call, c_scope, c_line in self.raw_calls:
+                            _req_fn = getattr(node, "parent", None)
+                            while _req_fn is not None and not isinstance(_req_fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                                _req_fn = getattr(_req_fn, "parent", None)
+                            _search_root = _req_fn if _req_fn is not None else tree
+                            for c_call in ast.walk(_search_root):
+                                if not isinstance(c_call, ast.Call):
+                                    continue
+                                _hdr_fn = getattr(c_call, "parent", None)
+                                while _hdr_fn is not None and not isinstance(_hdr_fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                                    _hdr_fn = getattr(_hdr_fn, "parent", None)
+                                if _hdr_fn is not _req_fn:
+                                    continue
                                 cn = dotted_name(c_call.func) or ""
                                 if cn.endswith(".add_header"):
                                     for ah_arg in c_call.args:

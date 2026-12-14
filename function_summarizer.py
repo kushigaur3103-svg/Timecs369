@@ -429,8 +429,11 @@ class FunctionSummarizer:
                             _recv78 = self._callee_name(sub.func.value) or ""
                             _recv78_l = _recv78.lower()
                             _is_cmd_mod = False
+                            _is_asyncio_78 = (_recv78_l == "asyncio")
                             if _recv78 and local_imports and _recv78 in local_imports:
                                 _smod, _simp = local_imports[_recv78]
+                                if _smod == "asyncio" or _simp == "asyncio":
+                                    _is_asyncio_78 = True
                                 _is_cmd_mod = (
                                     _smod in _C78_CMD_MODULES
                                     or _simp in _C78_CMD_MODULES
@@ -438,10 +441,14 @@ class FunctionSummarizer:
                             if not _is_cmd_mod and _recv78 and _bmap:
                                 _bind = _bmap.get(_recv78)
                                 if _bind is not None:
+                                    if _bind.source_module == "asyncio" or (_bind.imported_name or "") == "asyncio":
+                                        _is_asyncio_78 = True
                                     _is_cmd_mod = (
                                         _bind.source_module in _C78_CMD_MODULES
                                         or (_bind.imported_name or "") in _C78_CMD_MODULES
                                     )
+                            if _is_asyncio_78 and call_name == "run":
+                                continue
                             if not (
                                 _has_shell_true
                                 or _is_cmd_mod
@@ -450,13 +457,20 @@ class FunctionSummarizer:
                                 continue
                         elif isinstance(sub.func, ast.Name):
                             _is_cmd_imp = False
+                            _is_asyncio_imp = False
                             if local_imports and call_name in local_imports:
                                 _smod, _ = local_imports[call_name]
+                                if _smod == "asyncio":
+                                    _is_asyncio_imp = True
                                 _is_cmd_imp = _smod in _C78_CMD_MODULES
                             if not _is_cmd_imp and _bmap:
                                 _bind = _bmap.get(call_name)
                                 if _bind is not None:
+                                    if _bind.source_module == "asyncio":
+                                        _is_asyncio_imp = True
                                     _is_cmd_imp = _bind.source_module in _C78_CMD_MODULES
+                            if _is_asyncio_imp and call_name == "run":
+                                continue
                             if not (_has_shell_true or _is_cmd_imp):
                                 continue
                         if (
