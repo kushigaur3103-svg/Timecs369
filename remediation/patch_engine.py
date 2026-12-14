@@ -91,6 +91,87 @@ class RemediationEngine:
         self.dispatcher = dispatcher or RuleDispatcher()
         self.verifier = verifier or RemediationVerifier()
 
+    @staticmethod
+    def _prefer_surgical_source(
+        source_code: str,
+        orig_tree: ast.AST,
+        line_number: int,
+        patched_source: str,
+        patched_snippet: Optional[str],
+    ) -> str:
+        """Replace only the target statement (plus any new top-level imports) when
+        semantically identical to patched_source, preserving comments and formatting."""
+        if not patched_snippet or not patched_snippet.strip() or line_number <= 0:
+            return patched_source
+        try:
+            candidates = [
+                n for n in ast.walk(orig_tree)
+                if isinstance(n, ast.stmt)
+                and getattr(n, "lineno", 0)
+                and n.lineno <= line_number <= (n.end_lineno or n.lineno)
+            ]
+            if not candidates:
+                return patched_source
+            stmt = min(candidates, key=lambda n: (n.end_lineno or n.lineno) - n.lineno)
+            start_line = stmt.lineno
+            end_line = stmt.end_lineno or stmt.lineno
+
+            eol = "\r\n" if "\r\n" in source_code else "\n"
+            orig_lines = source_code.splitlines(keepends=True)
+            if end_line > len(orig_lines):
+                return patched_source
+
+            snip_raw_lines = patched_snippet.splitlines()
+            snip_lines = [ln + eol for ln in snip_raw_lines]
+            if end_line == len(orig_lines) and not orig_lines[end_line - 1].endswith(("\n", "\r\n")):
+                snip_lines[-1] = snip_raw_lines[-1]
+
+            new_lines = orig_lines[: start_line - 1] + snip_lines + orig_lines[end_line:]
+
+            patched_tree = ast.parse(patched_source)
+            orig_imports = {
+                ast.unparse(n) for n in orig_tree.body
+                if isinstance(n, (ast.Import, ast.ImportFrom))
+            }
+            added_imports = []
+            for s in patched_tree.body:
+                if isinstance(s, (ast.Import, ast.ImportFrom)):
+                    imp_str = ast.unparse(s)
+                    if imp_str not in orig_imports:
+                        orig_imports.add(imp_str)
+                        added_imports.append(imp_str + eol)
+
+            if added_imports:
+                insert_line = 1
+                if (
+                    orig_tree.body
+                    and isinstance(orig_tree.body[0], ast.Expr)
+                    and isinstance(orig_tree.body[0].value, ast.Constant)
+                    and isinstance(orig_tree.body[0].value.value, str)
+                ):
+                    insert_line = (orig_tree.body[0].end_lineno or orig_tree.body[0].lineno) + 1
+                for s in orig_tree.body:
+                    if isinstance(s, ast.ImportFrom) and s.module == "__future__":
+                        insert_line = max(insert_line, (s.end_lineno or s.lineno) + 1)
+                idx = min(max(insert_line - 1, 0), len(new_lines))
+                new_lines = new_lines[:idx] + added_imports + new_lines[idx:]
+
+            candidate = "".join(new_lines)
+            cand_tree = ast.parse(candidate)
+
+            cand_imps = {ast.unparse(n) for n in cand_tree.body if isinstance(n, (ast.Import, ast.ImportFrom))}
+            patch_imps = {ast.unparse(n) for n in patched_tree.body if isinstance(n, (ast.Import, ast.ImportFrom))}
+            if cand_imps != patch_imps:
+                return patched_source
+
+            cand_body = [ast.dump(n) for n in cand_tree.body if not isinstance(n, (ast.Import, ast.ImportFrom))]
+            patch_body = [ast.dump(n) for n in patched_tree.body if not isinstance(n, (ast.Import, ast.ImportFrom))]
+            if cand_body == patch_body:
+                return candidate
+        except Exception:
+            return patched_source
+        return patched_source
+
     def remediate(
         self,
         finding: Dict[str, Any],
@@ -191,6 +272,11 @@ class RemediationEngine:
                 verification_passed=False,
                 limitations=limitations or ("Code construct or SQL pattern is unsupported for automated parameterization",)
             )
+
+        # 4. Surgical Source Preservation (avoid full-file ast.unparse diff)
+        patched_source = self._prefer_surgical_source(
+            source_code, tree, line_number, patched_source, patched_snippet
+        )
 
         # 5. Syntax Gate (D-1)
         try:

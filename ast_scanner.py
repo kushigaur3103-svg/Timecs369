@@ -43713,6 +43713,38 @@ class TaintTracker:
                         return True
                 _enc89 = self.functions.get(scope_id) if scope_id else None
                 if _enc89 is not None:
+                    def _is_const_str_guard(_test, _var_name):
+                        if isinstance(_test, ast.BoolOp) and isinstance(_test.op, ast.And):
+                            return any(_is_const_str_guard(_v, _var_name) for _v in _test.values)
+                        if isinstance(_test, ast.Compare) and len(_test.ops) == 1 and len(_test.comparators) == 1:
+                            if isinstance(_test.left, ast.Name) and _test.left.id == _var_name:
+                                _op0, _cmp0 = _test.ops[0], _test.comparators[0]
+                                if isinstance(_op0, ast.Eq) and isinstance(_cmp0, ast.Constant) and isinstance(_cmp0.value, str):
+                                    return True
+                                if isinstance(_op0, ast.In) and isinstance(_cmp0, (ast.Tuple, ast.List, ast.Set)) and _cmp0.elts:
+                                    if all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in _cmp0.elts):
+                                        return True
+                        return False
+
+                    for _if89 in ast.walk(_enc89):
+                        if not isinstance(_if89, ast.If) or not _if89.body:
+                            continue
+                        _b_start = getattr(_if89.body[0], "lineno", 0)
+                        _b_end = getattr(_if89.body[-1], "end_lineno", None) or getattr(_if89.body[-1], "lineno", 0)
+                        if _b_start <= lineno <= _b_end and _is_const_str_guard(_if89.test, part.id):
+                            _reassigned = False
+                            for _sub89 in ast.walk(_if89):
+                                _sl = getattr(_sub89, "lineno", 0)
+                                if not (_if89.lineno < _sl <= lineno):
+                                    continue
+                                if isinstance(_sub89, ast.Assign) and any(isinstance(t, ast.Name) and t.id == part.id for t in _sub89.targets):
+                                    _reassigned = True
+                                    break
+                                if isinstance(_sub89, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)) and isinstance(_sub89.target, ast.Name) and _sub89.target.id == part.id:
+                                    _reassigned = True
+                                    break
+                            if not _reassigned:
+                                return True
                     _binds89 = []
                     for _for89 in ast.walk(_enc89):
                         if not isinstance(_for89, ast.For):
@@ -46907,6 +46939,24 @@ class TaintTracker:
                     keyword.value, scope_id, lineno
                 ):
                     return True
+            fn_node = getattr(call, "parent", None)
+            while fn_node is not None and not isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                fn_node = getattr(fn_node, "parent", None)
+            if fn_node is not None:
+                has_resolve = False
+                has_containment = False
+                for sub in ast.walk(fn_node):
+                    sub_line = getattr(sub, "lineno", 0)
+                    if not sub_line or sub_line >= lineno:
+                        continue
+                    if isinstance(sub, ast.Call):
+                        leaf = (dotted_name(sub.func) or "").rsplit(".", 1)[-1]
+                        if leaf in ("resolve", "realpath", "abspath"):
+                            has_resolve = True
+                        elif leaf in ("relative_to", "is_relative_to", "commonpath"):
+                            has_containment = True
+                    if has_resolve and has_containment:
+                        return True
             return False
 
         seen: set[tuple[str, int, int]] = set()
