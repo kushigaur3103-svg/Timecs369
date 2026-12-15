@@ -17934,6 +17934,51 @@ class TaintTracker:
                 p, scope_id, lineno, depth + 1) for p in parts)
         return False
 
+    def _c22_name_is_proven_upload_file(self, name: str, scope_id: str, lineno: int) -> bool:
+        """True when *name* is proven to be a Starlette/FastAPI UploadFile at *lineno*."""
+        fn = self.functions.get(scope_id)
+        if fn is None:
+            return False
+
+        def _is_upload_type(node: ast.AST, allow_optional: bool = False) -> bool:
+            if isinstance(node, ast.Name):
+                return node.id.endswith("UploadFile")
+            if isinstance(node, ast.Attribute):
+                return node.attr.endswith("UploadFile")
+            if isinstance(node, ast.Tuple) and node.elts:
+                return all(_is_upload_type(e, False) for e in node.elts)
+            if allow_optional and isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+                parts = (node.left, node.right)
+                non_none = [x for x in parts if not (isinstance(x, ast.Constant) and x.value is None)]
+                return len(non_none) == 1 and _is_upload_type(non_none[0], False)
+            if allow_optional and isinstance(node, ast.Subscript):
+                base = node.value.id if isinstance(node.value, ast.Name) else (
+                    node.value.attr if isinstance(node.value, ast.Attribute) else ""
+                )
+                if base == "Optional":
+                    return _is_upload_type(node.slice, False)
+            return False
+
+        all_args = list(fn.args.posonlyargs) + list(fn.args.args) + list(fn.args.kwonlyargs)
+        for arg in all_args:
+            if arg.arg == name and arg.annotation is not None and _is_upload_type(arg.annotation, allow_optional=True):
+                return True
+
+        for sub in ast.walk(fn):
+            if not isinstance(sub, ast.If) or not sub.body:
+                continue
+            b_start = sub.body[0].lineno
+            b_end = max((getattr(s, "end_lineno", None) or s.lineno) for s in sub.body)
+            if not (b_start <= lineno <= b_end):
+                continue
+            checks = sub.test.values if (isinstance(sub.test, ast.BoolOp) and isinstance(sub.test.op, ast.And)) else [sub.test]
+            for chk in checks:
+                if (isinstance(chk, ast.Call) and isinstance(chk.func, ast.Name) and chk.func.id == "isinstance"
+                        and len(chk.args) == 2 and isinstance(chk.args[0], ast.Name) and chk.args[0].id == name
+                        and _is_upload_type(chk.args[1], allow_optional=False)):
+                    return True
+        return False
+
     def _c22_path_is_proven_temp_root(self, expr: ast.AST, scope_id: str = "",
                                       lineno: int = 0, depth: int = 0,
                                       allow_literal: bool = False) -> bool:
@@ -17971,6 +18016,11 @@ class TaintTracker:
                 r.value_node, r.scope_id, r.lineno, depth + 1) for r in records)
         if isinstance(expr, ast.Attribute):
             if expr.attr in CWE22_TEMPFILE_NAME_ATTRS:
+                # `upload.file.name` on a proven Starlette/FastAPI UploadFile is an OS SpooledTemporaryFile path.
+                if (isinstance(expr.value, ast.Attribute) and expr.value.attr == "file"
+                        and isinstance(expr.value.value, ast.Name)
+                        and self._c22_name_is_proven_upload_file(expr.value.value.id, scope_id, lineno)):
+                    return True
                 # `fh.name` / `td.name`: the handle or the context manager has to be the tempfile's.
                 return self._c22_path_is_proven_temp_root(
                     expr.value, scope_id, lineno, depth + 1)
