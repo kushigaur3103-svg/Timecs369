@@ -31578,6 +31578,10 @@ class TaintTracker:
             for sub in ast.walk(arg):
                 if id(sub) in redacted or not isinstance(sub, ast.Name):
                     continue
+                _sub_low = sub.id.lower()
+                if (_sub_low.endswith(("_role", "_roles", "_name", "_id", "_status", "_type", "_count", "_url"))
+                        and not any(w in _sub_low for w in ("token", "secret", "key", "pass", "cred", "auth", "jwt", "bearer"))):
+                    continue
                 value = self._blindspot_latest_assignment(table, sub.id, call.lineno)
                 if value is not None and self._c532_live_compound_token_nodes(
                         value, table, call.lineno):
@@ -31702,6 +31706,29 @@ class TaintTracker:
                 _p532 = getattr(sub, "parent", None)
                 if not (isinstance(_p532, ast.Subscript) and _p532.slice is sub) and self._c532_is_constant_event_name(sub.id, None, 0):
                     continue
+                # Loop target in comprehension (e.g. `for secret in detected`) is not itself logged
+                if isinstance(_p532, ast.comprehension) and _p532.target is sub:
+                    continue
+                # Safe metadata subscript: e.g. secret["type"], token["kind"]
+                if (isinstance(_p532, ast.Subscript) and _p532.value is sub
+                        and isinstance(_p532.slice, ast.Constant) and isinstance(_p532.slice.value, str)
+                        and _p532.slice.value.lower() in ("type", "kind", "name", "count", "length", "len", "status", "category", "field", "source", "provider")):
+                    continue
+                # Safe dict.get("non_secret_key"): e.g. jwt.get("custom_validate")
+                if (isinstance(_p532, ast.Attribute) and _p532.value is sub and _p532.attr == "get"):
+                    _gp532 = getattr(_p532, "parent", None)
+                    if (isinstance(_gp532, ast.Call) and _gp532.func is _p532 and _gp532.args
+                            and isinstance(_gp532.args[0], ast.Constant) and isinstance(_gp532.args[0].value, str)):
+                        _gk = _gp532.args[0].value.lower()
+                        if not any(w in _gk for w in ("secret", "token", "key", "pass", "auth", "cred", "jwt", "bearer", "private")):
+                            continue
+                # Safe helper call reading non-secret config: e.g. get_secret("AZURE_API_VERSION")
+                if (isinstance(_p532, ast.Call) and _p532.func is sub and _p532.args
+                        and isinstance(_p532.args[0], ast.Constant) and isinstance(_p532.args[0].value, str)):
+                    _ak = _p532.args[0].value.upper()
+                    if (_ak.endswith(("_VERSION", "_URL", "_HOST", "_REGION", "_ENDPOINT", "_MODEL", "_MODE", "_ENV", "_NAME", "_TYPE"))
+                            and not any(w in _ak for w in ("KEY", "SECRET", "TOKEN", "PASS", "AUTH", "CRED", "PRIVATE"))):
+                        continue
                 names.append(sub.id)
             elif isinstance(sub, ast.Attribute):
                 names.append(sub.attr)
@@ -37038,10 +37065,19 @@ class TaintTracker:
                 if not isinstance(sub, ast.Attribute):
                     continue
                 cursor = sub
+                _non_web_req = False
                 while isinstance(cursor, ast.Attribute):
                     if cursor.attr == "request":
+                        if isinstance(cursor.value, ast.Name) and (
+                            cursor.value.id.lower() in ("upstream", "response", "resp", "error", "err", "exc", "exception")
+                            or cursor.value.id.lower().endswith(("_error", "_err", "_exc", "_exception", "_response", "_resp", "_upstream"))
+                        ):
+                            _non_web_req = True
+                            break
                         return True
                     cursor = cursor.value
+                if _non_web_req:
+                    continue
                 if isinstance(cursor, ast.Name) and cursor.id == "request":
                     if scope and self._cwe918_unwrap_http_request_ctor(
                             cursor, scope, getattr(sub, "lineno", 0)) is not None:
