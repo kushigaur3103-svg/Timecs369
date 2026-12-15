@@ -29366,6 +29366,9 @@ class TaintTracker:
                 return True
         words = stripped.split()
         is_non_cred_name = bool(CWE798_NON_CREDENTIAL_NAME_RE.search(target_name))
+        if (target_name.lower().endswith(("_type", "_kind", "_category"))
+                and re.fullmatch(r"[A-Za-z]+(?: [A-Za-z]+)+", stripped)):
+            return True
         if (target_name.lower().endswith(("_prefix", "_suffix"))
                 and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.:-]*[_.:-]", stripped)):
             return True
@@ -37750,8 +37753,15 @@ class TaintTracker:
                         has_context_kw = any(kw.arg == "context" for kw in
                                              getattr(node, "keywords", []))
                         if not has_context_kw:
-                            _add(node, "UNVERIFIED_HTTPS_CONNECTION", "INSECURE_TRANSPORT",
-                                 "CWE-295")
+                            _in_exc_ctor = any(
+                                isinstance(p, ast.Call)
+                                and (dotted_name(p.func) or "").split(".")[-1].endswith(("Error", "Exception"))
+                                and any(a is node for a in p.args)
+                                for p in ast.walk(tree)
+                            )
+                            if not _in_exc_ctor:
+                                _add(node, "UNVERIFIED_HTTPS_CONNECTION", "INSECURE_TRANSPORT",
+                                     "CWE-295")
 
                     # CWE-295: urllib3.PoolManager with certificate checks disabled.
                     if segs & CLUSTER2_POOL_MANAGER_SEGMENTS and "urllib3" in roots:
@@ -40194,8 +40204,19 @@ class TaintTracker:
                                     or ident.lower().endswith(("_type", "_mode", "_method", "_scheme", "_kind", "_strategy", "_role", "_status", "_authority", "_enum", "_scope", "_state", "_provider", "_source", "_origin", "_format"))
                                     or const_val.lower() in {"unavailable", "available", "present", "absent", "missing", "expired", "revoked", "valid", "invalid", "active", "inactive", "pending", "unknown", "configured", "unconfigured", "enabled", "disabled", "none", "null", "empty"}
                                     or (
-                                        ident.lower() in ("auth", "authentication", "auth_scheme", "auth_mode", "auth_type", "auth_method")
-                                        and const_val.lower() in {"oauth", "oauth2", "bearer", "basic", "digest", "jwt", "oidc", "saml", "mtls", "kerberos", "none", "anonymous", "token", "api_key", "apikey", "subscription", "auto", "manual", "cli", "sdk", "service_account", "managed_identity", "iam"}
+                                        (
+                                            ident.lower().lstrip("_") in ("auth", "authentication", "auth_scheme", "auth_mode", "auth_type", "auth_method", "oauth2_flow", "oauth_flow")
+                                            or ident.lower().endswith(("_flow", "_auth_type", "_auth_mode", "_auth_scheme", "_auth_method"))
+                                        )
+                                        and const_val.lower() in {"oauth", "oauth2", "bearer", "basic", "digest", "jwt", "oidc", "saml", "mtls", "kerberos", "none", "anonymous", "token", "api_key", "apikey", "subscription", "auto", "manual", "cli", "sdk", "service_account", "managed_identity", "iam", "sigv4", "aws_sigv4", "hmac", "authorization_code", "client_credentials", "device_code", "implicit", "pkce", "refresh_token"}
+                                    )
+                                    or (
+                                        ident.lower().endswith(("_header", "_header_name"))
+                                        and const_val.lower() in {"authorization", "proxy-authorization", "x-api-key", "api-key", "x-auth-token"}
+                                    )
+                                    or (
+                                        ident.lower().endswith(("_name", "_key_name", "_env", "_var"))
+                                        and bool(re.fullmatch(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+", const_val))
                                     )
                                 ):
                                     continue

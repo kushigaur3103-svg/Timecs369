@@ -101,7 +101,7 @@ _REAL_PROVIDER_TOKEN_RE = re.compile(
 )
 # Four tokens that say what a value is *for* instead of carrying one. Kept apart from
 # PLACEHOLDER_WORDS so this reader's newer refusal can be measured without moving the older one.
-NON_SECRET_PLACEHOLDER_TOKENS = ("temporary_key", "replace_me", "not_found", "not_a_real_key")
+NON_SECRET_PLACEHOLDER_TOKENS = ("temporary_key", "replace_me", "not_found", "not_a_real_key", "akiaiosfodnn7example")
 # `user:user@localhost` proves a developer default rather than a deployed credential: the secret and
 # its own username are the same dictionary word, and the host is this machine, so no deployment can
 # be relying on it. Airflow ships exactly this pair in `default_airflow.cfg`, `default_test.cfg` and
@@ -371,6 +371,8 @@ def _iter_hits(source: str) -> Iterator[Tuple[int, str, str, str, str]]:
                 if marker in line:
                     match = pattern.search(line)
                     if match and not is_refused(match.group(0), named=True):
+                        if label == "PEM Private Key" and '"placeholder"' in line.lower() and "..." in line:
+                            continue
                         yield lineno, label, severity, _redact(match.group(0)), "vendor"
         if has_url and "://" in line and "@" in line:
             for match in SERVICE_URL.finditer(line):
