@@ -3749,6 +3749,7 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     scan_parser = commands.add_parser("scan", help="Scan a Python file or directory", epilog="Persistent policy: save defaults under a policy: block in root .tcs.yaml (CLI flags always override).")
     scan_parser.add_argument("path", type=Path, help="Python file or directory to scan")
+    scan_parser.add_argument("-v", "--verbose", action="store_true", help="Show internal [PROFILE] and [COLLECTOR-LIVE] debug logs")
     scan_parser.add_argument("--sarif", metavar="OUTPUT_PATH", help="Write findings as SARIF 2.1.0 JSON")
     scan_parser.add_argument("--sbom", metavar="OUTPUT_PATH",
                              help="Write the dependency inventory and its advisories as a "
@@ -3921,7 +3922,16 @@ def main(argv=None):
         try:
             if not getattr(args, "all", False):
                 _apply_yaml_policy(args)
-            return _scan(args)
+            _show_prof = getattr(args, "verbose", False) or os.environ.get("TIMECS_PROFILE", "").strip().lower() in ("1", "true", "yes")
+            _orig_stderr = sys.stderr
+            if not _show_prof:
+                sys.stderr = _QuietProfileStderr(_orig_stderr)
+            try:
+                rc = _scan(args)
+            finally:
+                sys.stderr = _orig_stderr
+            _maybe_notify_update(args)
+            return rc
         except Exception as exc:
             # Anything unhandled is an internal error: emit the fallback artefacts and
             # exit 2 instead of dying on a traceback with an empty report.
@@ -3930,6 +3940,95 @@ def main(argv=None):
     if args.tolerance < 0:
         parser.error("--tolerance must be zero or greater")
     return _compare(args)
+
+
+class _QuietProfileStderr:
+    """Suppress internal [PROFILE] and [COLLECTOR-LIVE] lines unless --verbose is set."""
+    def __init__(self, wrapped):
+        self._wrapped = wrapped
+        self._skip_nl = False
+
+    def write(self, s):
+        if not s:
+            return 0
+        if self._skip_nl and s == "\n":
+            self._skip_nl = False
+            return len(s)
+        if "TimeCodeSecurity [PROFILE]" in s or "TimeCodeSecurity [COLLECTOR-LIVE]" in s:
+            self._skip_nl = not s.endswith("\n")
+            return len(s)
+        self._skip_nl = False
+        return self._wrapped.write(s)
+
+    def flush(self):
+        return self._wrapped.flush()
+
+    def __getattr__(self, name):
+        return getattr(self._wrapped, name)
+
+
+def _parse_ver_tuple(ver_str: str) -> tuple[int, ...]:
+    nums = re.findall(r"\d+", str(ver_str or ""))
+    return tuple(int(x) for x in nums[:4]) if nums else (0,)
+
+
+def _maybe_notify_update(args=None, *, _force_tty: bool = False, _current_ver: str | None = None) -> None:
+    """Print a 1-line PyPI update notice to stderr (24h cached, 1s timeout, CI/JSON/offline safe)."""
+    try:
+        if os.environ.get("TIMECS_NO_UPDATE_CHECK", "").strip().lower() in ("1", "true", "yes"):
+            return
+        if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+            return
+        if args is not None and getattr(args, "format", None) == "json":
+            return
+        if not _force_tty and not getattr(sys.stderr, "isatty", lambda: False)():
+            return
+
+        if _current_ver is None:
+            import importlib.metadata as _im
+            try:
+                _current_ver = _im.version("timecs")
+            except Exception:
+                return
+
+        cache_path = Path.home() / ".timecs_update_cache.json"
+        now = time.time()
+        latest_ver = None
+
+        try:
+            if cache_path.is_file():
+                cached = json.loads(cache_path.read_text(encoding="utf-8"))
+                if isinstance(cached, dict) and (now - float(cached.get("checked_at", 0))) < 86400:
+                    latest_ver = str(cached.get("latest") or "").strip() or None
+        except Exception:
+            pass
+
+        if latest_ver is None:
+            import urllib.request
+            req = urllib.request.Request(
+                "https://pypi.org/pypi/timecs/json",
+                headers={"User-Agent": f"timecs/{_current_ver}"},
+            )
+            with urllib.request.urlopen(req, timeout=1.0) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            latest_ver = str((data.get("info") or {}).get("version") or "").strip() or None
+            if latest_ver:
+                try:
+                    cache_path.write_text(
+                        json.dumps({"checked_at": now, "latest": latest_ver}),
+                        encoding="utf-8",
+                    )
+                except Exception:
+                    pass
+
+        if latest_ver and _parse_ver_tuple(latest_ver) > _parse_ver_tuple(_current_ver):
+            print(
+                f"\n[INF] New timecs version available: {_current_ver} -> {latest_ver}  "
+                f"(run: pip install -U timecs)",
+                file=sys.stderr,
+            )
+    except Exception:
+        return
 
 
 if __name__ == "__main__":
