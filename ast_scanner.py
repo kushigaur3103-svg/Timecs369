@@ -46173,6 +46173,7 @@ class TaintTracker:
                         body = node.args[0] if node.args else next(
                             (kw.value for kw in node.keywords if kw.arg in {"content", "response", "body", "data"}), None)
                         if (isinstance(body, (ast.Dict, ast.List, ast.Tuple, ast.Set))
+                                and not (call_seg == "make_response" and isinstance(body, ast.Dict))
                                 and _marker(body, scope_id, lineno)):
                             _emit79(node, mod_name, scope_id, "HTML_RESPONSE_CONTAINER_BODY")
 
