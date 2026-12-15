@@ -45253,6 +45253,14 @@ class TaintTracker:
                         _emit89(node, mod_name, scope_id)
                     continue
                 if attr in builder_attrs:
+                    if attr == "join" and (
+                        isinstance(node.func.value, ast.Constant)
+                        or (
+                            isinstance(node.func.value, ast.Attribute)
+                            and node.func.value.attr in {"pathsep", "sep", "linesep", "altsep"}
+                        )
+                    ):
+                        continue
                     if _vulnerable_call(node, scope_id, mod_name,
                                         require_shape_or_db=self._t25_builder_needs_sql_proof(attr, node)):
                         _emit89(node, mod_name, scope_id)
@@ -47137,6 +47145,18 @@ class TaintTracker:
                             marker in filter_name.lower() for marker in ("safe", "secure", "validate", "sanitize")
                         ):
                             return True
+                        if isinstance(keyword.value, ast.Name):
+                            _fn_ref = getattr(call, "parent", None)
+                            while _fn_ref is not None and not isinstance(_fn_ref, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
+                                _fn_ref = getattr(_fn_ref, "parent", None)
+                            if _fn_ref is not None:
+                                for _def in ast.walk(_fn_ref):
+                                    if isinstance(_def, (ast.FunctionDef, ast.AsyncFunctionDef)) and _def.name == keyword.value.id:
+                                        for _inner in ast.walk(_def):
+                                            if isinstance(_inner, ast.Call):
+                                                _inner_leaf = (dotted_name(_inner.func) or "").rsplit(".", 1)[-1]
+                                                if _inner_leaf == "data_filter":
+                                                    return True
                 if keyword.arg in {"path", "destination", "dest"} and _is_safe_path(
                     keyword.value, scope_id, lineno
                 ):

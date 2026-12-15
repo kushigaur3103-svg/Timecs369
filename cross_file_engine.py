@@ -1452,7 +1452,13 @@ class CrossFileTaintEngine:
 
         # Check function parameters (e.g. 'request')
         for arg in func_node.args.args:
-            if arg.arg in ("request", "req"):
+            if arg.arg == "request":
+                tainted_vars.add(arg.arg)
+            elif arg.arg == "req":
+                if arg.annotation is not None and hasattr(ast, "unparse"):
+                    _ann = ast.unparse(arg.annotation).lower()
+                    if "request" not in _ann and _ann not in ("any", "object"):
+                        continue
                 tainted_vars.add(arg.arg)
 
         receivers = self._instance_bindings(caller_mod, caller_func_name, func_node)
