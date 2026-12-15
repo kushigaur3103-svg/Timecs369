@@ -17293,9 +17293,51 @@ class TaintTracker:
                 return not self._module_has_web_framework_import(mod_name)
         return False
 
+    def _c400_receiver_is_http_client_outgoing_request(self, receiver: ast.AST, scope_id: str, mod_name: str) -> bool:
+        """True when reading an outgoing HTTP client request inside an HTTPAdapter/Transport or client Auth class."""
+        cur = receiver
+        while isinstance(cur, ast.Attribute):
+            cur = cur.value
+        if not isinstance(cur, ast.Name) or cur.id.lower() not in {"request", "req", "prepared_request"}:
+            return False
+        cls_scope = self._get_enclosing_class_scope(scope_id)
+        if not cls_scope:
+            return False
+        cls_node = self.classes.get(cls_scope)
+        if not isinstance(cls_node, ast.ClassDef):
+            return False
+        base_leaves = set()
+        for b in getattr(cls_node, "bases", ()):
+            if isinstance(b, ast.Name):
+                base_leaves.add(b.id)
+            elif isinstance(b, ast.Attribute):
+                base_leaves.add(b.attr)
+        if base_leaves & {"HTTPAdapter", "BaseAdapter", "BaseTransport", "AsyncBaseTransport"}:
+            return True
+        if (cls_node.name == "Auth" or bool(base_leaves & {"Auth", "AuthBase"})) and not self._cwe79_module_has_http_web_framework(mod_name):
+            return True
+        return False
+
+    def _is_cli_console_markup_expr(self, expr: ast.AST, mod_name: str = "") -> bool:
+        """True when a non-web module has a literal `</>` CLI tag (Cleo/Rich) inside a single constant with no HTML/JS sink tags."""
+        if mod_name and self._cwe79_module_has_http_web_framework(mod_name):
+            return False
+        parts = []
+        for sub in ast.walk(expr):
+            if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                parts.append(sub.value)
+        if not parts or not any("</>" in part for part in parts):
+            return False
+        low = "".join(parts).lower()
+        if any(tok in low for tok in ("<script", "<iframe", "<svg", "<img", "<object", "<embed", "javascript:", "onerror=", "onload=", "onclick=")):
+            return False
+        return True
+
     def _is_untrusted_stream(self, receiver: ast.AST, scope_id: str, lineno: int, recv_taint: Optional[TaintValue] = None) -> bool:
         mod_name = scope_module(scope_id) if scope_id else ""
         if self._c400_receiver_is_cache_wrapper(receiver, scope_id, lineno, mod_name):
+            return False
+        if self._c400_receiver_is_http_client_outgoing_request(receiver, scope_id, mod_name):
             return False
 
         def _name_matches_stream(ident: str) -> bool:
@@ -26234,7 +26276,8 @@ class TaintTracker:
                     )
                     if (not _skip_non_web_html_ret
                             and self._is_html_construction_expr(stmt.value, scope_id)
-                            and not self._is_debug_repr_return(stmt, scope_id)):
+                            and not self._is_debug_repr_return(stmt, scope_id)
+                            and not self._is_cli_console_markup_expr(stmt.value, mod_name)):
                         sink_id = self.next_sink_id()
                         sink_node = SecurityNode(
                             id=sink_id,
@@ -46078,6 +46121,7 @@ class TaintTracker:
                                         or (in_raise and _tag_free_payload(arg))
                                         or not _call_allows_dynamic_html_arg(node, arg, scope_id, lineno, tree)
                                         or _should_skip_non_web_html_expr(arg)
+                                        or self._is_cli_console_markup_expr(arg, mod_name)
                                         or _c79_markup_is_escaped_only(arg, resolve=_c79_res_arg, local_call_safe=_c79_loc_arg)
                                         or _is_framework_debug_html_page(arg)):
                                     continue
@@ -46096,6 +46140,7 @@ class TaintTracker:
                                         or (in_raise and _tag_free_payload(kw.value))
                                         or not _call_allows_dynamic_html_arg(node, kw.value, scope_id, lineno, tree)
                                         or _should_skip_non_web_html_expr(kw.value)
+                                        or self._is_cli_console_markup_expr(kw.value, mod_name)
                                         or _c79_markup_is_escaped_only(kw.value, resolve=_c79_res_kw, local_call_safe=_c79_loc_kw)
                                         or _is_framework_debug_html_page(kw.value)):
                                     continue
