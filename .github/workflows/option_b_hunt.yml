@@ -26,10 +26,10 @@ jobs:
           import re
           urls = []
           for part in re.split(r"[\r\n,]+", raw_u):
-              item = part.strip().strip("\"\'")
+              item = part.strip().strip("\x22\x27")
               if not item:
                   continue
-              m = re.search(r"(https?://[^\s)\]"]+)", item)
+              m = re.search(r"(https?://[^\s)\]\x22\x27]+)", item)
               urls.append(m.group(1) if m else item.split("(")[-1].rstrip(")").strip())
           all_fs, stats = [], []
           for idx, u in enumerate(urls, 1):
