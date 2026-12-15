@@ -29296,7 +29296,10 @@ class TaintTracker:
     def _c798_is_regex_or_scanner_definition(value: str, target_name: str = "", file_path: str = "") -> bool:
         """True when a credential-named constant holds a regex pattern or scanner rule definition
         rather than a concrete secret value."""
-        if value and "-----BEGIN" in value and re.search(r"\[[^\]]*(?:A-Z|a-z|0-9|\\[wsdWSDB])[^\]]*\][*+?{]", value):
+        if value and "-----BEGIN" in value and (
+            re.search(r"\(\?[imsx-]+[:)]|\(\?:|\(\?=|\(\?!|\(\?<=|\(\?<!", value)
+            or re.search(r"\[[^\]]*(?:A-Z|a-z|0-9|\\[wsdWSDB])[^\]]*\]", value)
+        ):
             return True
         if not value or CWE798_SECRET_FINGERPRINT_RE.search(value):
             return False
