@@ -17300,10 +17300,18 @@ class TaintTracker:
             cur = cur.value
         if not isinstance(cur, ast.Name) or cur.id.lower() not in {"request", "req", "prepared_request"}:
             return False
-        cls_scope = self._get_enclosing_class_scope(scope_id)
-        if not cls_scope:
-            return False
-        cls_node = self.classes.get(cls_scope)
+        cls_node = None
+        parent = getattr(receiver, "parent", None)
+        while parent is not None:
+            if isinstance(parent, ast.ClassDef):
+                cls_node = parent
+                break
+            parent = getattr(parent, "parent", None)
+        if cls_node is None:
+            cls_scope = self._get_enclosing_class_scope(scope_id)
+            if cls_scope and cls_scope in self.classes:
+                cls_name = cls_scope.rsplit(":", 1)[-1].rsplit(".", 1)[-1]
+                cls_node = self._module_class_table(mod_name).get(cls_name)
         if not isinstance(cls_node, ast.ClassDef):
             return False
         base_leaves = set()
