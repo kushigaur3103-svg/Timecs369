@@ -559,11 +559,11 @@ def _progress(message):
 def _ux_enabled(args):
     """True only for a human watching a terminal, never for a data pipe or a log.
 
-    `--format json` is an absolute veto: that stdout is parsed by every benchmark and CI job, so
+    `--format json` / `--format sarif` is an absolute veto: that stdout is parsed by every benchmark and CI job, so
     the styled UX stays off even when TIMECS_FORCE_BANNER asks for it. Otherwise a real TTY turns
     it on, and the env var exists so a test can drive the same code path over a pipe.
     """
-    if getattr(args, "format", "table") == "json":
+    if getattr(args, "format", "table") in ("json", "sarif"):
         return False
     if os.environ.get("TIMECS_FORCE_BANNER") == "1":
         return True
@@ -1819,8 +1819,8 @@ def clean_default_note(held) -> str:
     if not held:
         return ""
     noun = "finding" if len(held) == 1 else "findings"
-    return (f"Note: Held back {len(held)} hygiene/low-severity/low-confidence/dormant-SCA {noun} "
-            f"by the clean default policy; pass --all to show all.")
+    return (f"Note: {len(held)} hygiene/low-severity/low-confidence/dormant-SCA {noun} "
+            f"held back by clean-default policy.")
 
 
 def vendor_scope_note() -> str:
@@ -2507,6 +2507,18 @@ def _js_ts_findings(path):
     return sorted(mapped, key=lambda item: (item["file"], item["line"], item["cwe"]))
 
 
+def _collect_sarif_targets(args) -> list[str]:
+    """Return deduplicated output paths that should receive SARIF 2.1.0 JSON."""
+    targets: list[str] = []
+    for raw in (
+        getattr(args, "sarif", None),
+        getattr(args, "output_path", None) if getattr(args, "format", None) == "sarif" else None,
+    ):
+        if raw and raw not in targets:
+            targets.append(raw)
+    return targets
+
+
 def _scan_failure(args, exc):
     """A crashed scan still owes CI parsable artefacts, then reports exit 2.
 
@@ -2516,8 +2528,10 @@ def _scan_failure(args, exc):
     """
     message = f"{type(exc).__name__}: {exc}"
     print(f"[FATAL] TimeCodeSecurity scan aborted: {message}", file=sys.stderr)
-    if getattr(args, "format", "") == "json":
-        print(json.dumps({
+    fmt = getattr(args, "format", "")
+    out_path = getattr(args, "output_path", None)
+    if fmt == "json":
+        payload_text = json.dumps({
             "scope": getattr(args, "scope", "all"),
             "status": "incomplete",
             "error": message,
@@ -2526,12 +2540,24 @@ def _scan_failure(args, exc):
             "fast_path_skipped_files": 0,
             "unparseable_files": 0,
             "findings": [],
-        }, indent=2))
-    if getattr(args, "sarif", None):
+        }, indent=2) + "\n"
+        if out_path:
+            try:
+                atomic_write_text(Path(out_path), payload_text)
+            except OSError as write_exc:
+                print(f"Error writing JSON file: {write_exc}", file=sys.stderr)
+        else:
+            sys.stdout.write(payload_text)
+    sarif_targets = _collect_sarif_targets(args)
+    if sarif_targets or fmt == "sarif":
         try:
             document = bound_sarif_document(
                 _sarif_document([], Path.cwd().resolve(), execution_successful=False))
-            atomic_write_text(Path(args.sarif), json.dumps(document, indent=2) + "\n")
+            sarif_text = json.dumps(document, indent=2) + "\n"
+            for target in sarif_targets:
+                atomic_write_text(Path(target), sarif_text)
+            if fmt == "sarif" and not sarif_targets:
+                sys.stdout.write(sarif_text)
         except OSError as write_exc:
             print(f"Error writing fallback SARIF file: {write_exc}", file=sys.stderr)
     return 2
@@ -2623,20 +2649,34 @@ def _flush_partial(reason):
         file_count = len(files)
     else:
         file_count = _PARTIAL.get("file_count") or 0
-    if getattr(args, "format", "") == "json":
-        print(json.dumps({
+    fmt = getattr(args, "format", "")
+    out_path = getattr(args, "output_path", None)
+    if fmt == "json":
+        payload_text = json.dumps({
             "scope": getattr(args, "scope", "all"),
             "status": "partial",
             "terminated_by": reason,
             "total_discovered_files": file_count,
             "scanned_files": file_count,
             "findings": findings,
-        }, indent=2), flush=True)
-    if getattr(args, "sarif", None):
+        }, indent=2) + "\n"
+        if out_path:
+            try:
+                atomic_write_text(Path(out_path), payload_text)
+            except OSError as exc:
+                print(f"[warning] Partial JSON write failed: {exc}", file=sys.stderr, flush=True)
+        else:
+            print(payload_text.rstrip("\n"), flush=True)
+    sarif_targets = _collect_sarif_targets(args)
+    if sarif_targets or fmt == "sarif":
         try:
             document = bound_sarif_document(
                 _sarif_document(findings, Path.cwd().resolve(), execution_successful=False))
-            atomic_write_text(Path(args.sarif), json.dumps(document, indent=2) + "\n")
+            sarif_text = json.dumps(document, indent=2) + "\n"
+            for target in sarif_targets:
+                atomic_write_text(Path(target), sarif_text)
+            if fmt == "sarif" and not sarif_targets:
+                print(sarif_text.rstrip("\n"), flush=True)
         except OSError as exc:
             print(f"[warning] Partial SARIF write failed: {exc}", file=sys.stderr, flush=True)
             return findings
@@ -3344,7 +3384,7 @@ def _scan(args):
     if ux:
         banner.print_phase(4, 4, "reporting", stream=sys.stderr)
     if args.format == "json":
-        sys.stdout.write(json.dumps({
+        json_text = json.dumps({
             "scope": scope,
             "line_filter": [list(r) for r in line_ranges] if line_ranges else None,
             "diff_ref": diff_ref,
@@ -3364,9 +3404,28 @@ def _scan(args):
             "findings_by_scope": _scope_breakdown(findings, aux_scopes),
             "findings": findings,
             "sca_fix_plan": _sca_fix_plan(findings),
-        }, indent=2) + "\n")
+        }, indent=2) + "\n"
+        out_path = getattr(args, "output_path", None)
+        if out_path:
+            try:
+                atomic_write_text(Path(out_path), json_text)
+            except OSError as exc:
+                print(f"Error writing JSON file: {exc}", file=sys.stderr)
+                return 2
+        else:
+            sys.stdout.write(json_text)
         # A scope note belongs on stderr for a machine run: the payload and its keys stay exactly
         # as they are, so nothing that parses this output changes behaviour.
+        scope_note = non_production_scope_note()
+        if scope_note:
+            print(scope_note, file=sys.stderr)
+        policy_note = clean_default_note(held_back)
+        if policy_note:
+            print(policy_note, file=sys.stderr)
+        vendor_note = vendor_scope_note()
+        if vendor_note:
+            print(vendor_note, file=sys.stderr)
+    elif args.format == "sarif":
         scope_note = non_production_scope_note()
         if scope_note:
             print(scope_note, file=sys.stderr)
@@ -3381,10 +3440,10 @@ def _scan(args):
             print(_ascii_table(display_rows))
         elif hidden_rows:
             print(f"[+] No findings at the default {TABLE_DEFAULT_CONFIDENCE.upper()} confidence "
-                  f"floor; {len(hidden_rows)} row(s) are held back, listed in the note below.")
+                  f"floor; {len(hidden_rows)} row(s) are held back (details below).")
         elif held_back:
-            print(f"[+] No findings at the clean default policy floor; {len(held_back)} row(s) are "
-                  f"held back, listed in the note below (pass --all to show all).")
+            print(f"[+] No findings at the clean default policy floor; {len(held_back)} "
+                  f"lower-priority/hygiene finding(s) held back (pass --all to inspect).")
         else:
             if _SCOPE_STATS["skipped_files"] or _SCOPE_STATS["skipped_filenames"]:
                 # Nothing was reported, but the walk did not read everything: "Clean scan!" over a
@@ -3420,17 +3479,21 @@ def _scan(args):
             print(traces)
     _clock.mark("StdoutOutput")
 
-    if args.sarif:
+    sarif_targets = _collect_sarif_targets(args)
+    sarif_size_mb = 0
+    if sarif_targets or args.format == "sarif":
         try:
             document = bound_sarif_document(_sarif_document(findings, Path.cwd().resolve()))
-            sarif_path = Path(args.sarif)
-            atomic_write_text(sarif_path, json.dumps(document, indent=2) + "\n")
-            sarif_size_mb = sarif_path.stat().st_size / (1024 ** 2) if sarif_path.exists() else 0
+            sarif_text = json.dumps(document, indent=2) + "\n"
+            for target in sarif_targets:
+                sarif_path = Path(target)
+                atomic_write_text(sarif_path, sarif_text)
+                sarif_size_mb = sarif_path.stat().st_size / (1024 ** 2) if sarif_path.exists() else 0
+            if args.format == "sarif" and not sarif_targets:
+                sys.stdout.write(sarif_text)
         except OSError as exc:
             print(f"Error writing SARIF file: {exc}", file=sys.stderr)
             return 2
-    else:
-        sarif_size_mb = 0
     _clock.mark("SARIFDump")
 
     sbom_path_text = getattr(args, "sbom", None)
@@ -3463,7 +3526,7 @@ def _scan(args):
             print(f"Peak Memory RSS:          {peak_rss_mb:.1f} MB", file=sys.stderr)
             print(f"Available RAM (min):      {available_ram_gb:.2f} GB", file=sys.stderr)
             print(f"Total Findings:           {len(findings)}", file=sys.stderr)
-            if args.sarif:
+            if sarif_targets:
                 print(f"SARIF File Size:          {sarif_size_mb:.2f} MB {'✓' if sarif_size_mb < 10 else '⚠ EXCEEDS 10 MB'}", file=sys.stderr)
             print(f"Files Discovered:         {total_discovered_files} "
                   f"(python: {python_discovered}, docker: {aux_file_counts['docker']}, "
@@ -3488,7 +3551,7 @@ def _scan(args):
     _clock.report()
     if ux:
         banner.print_completion(duration_ms / 1000, len(findings),
-                                sarif_path=str(args.sarif) if args.sarif else None,
+                                sarif_path=str(sarif_targets[0]) if sarif_targets else None,
                                 sbom_path=sbom_path_text or None, stream=sys.stderr)
 
     # Exit-code parity with `tcs_cli.py`: a scan that finds something exits 1, so CI can gate
@@ -3774,7 +3837,11 @@ def main(argv=None):
              "--write-baseline, so only NEW findings are reported (applied after inline "
              "suppressions and --diff)",
     )
-    scan_parser.add_argument("--format", choices=("table", "json"), default="table", help="Output format (default: table)")
+    scan_parser.add_argument("--format", choices=("table", "json", "sarif"), default="table", help="Output format (default: table)")
+    scan_parser.add_argument(
+        "-o", "--output", dest="output_path", metavar="OUTPUT_PATH", default=None,
+        help="Write formatted output (--format json or --format sarif) to OUTPUT_PATH instead of stdout",
+    )
     scan_parser.add_argument(
         "--scope", choices=("all", "python", "docker", "iac", "sca", "secrets", "html"),
         default="all",
@@ -3979,7 +4046,7 @@ def _maybe_notify_update(args=None, *, _force_tty: bool = False, _current_ver: s
             return
         if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
             return
-        if args is not None and getattr(args, "format", None) == "json":
+        if args is not None and getattr(args, "format", None) in ("json", "sarif"):
             return
         if not _force_tty and not getattr(sys.stderr, "isatty", lambda: False)():
             return
