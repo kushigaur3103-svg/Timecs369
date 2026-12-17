@@ -89,3 +89,9 @@ Save policy options in the repository root `.tcs.yaml` under a `policy:` block (
 - Python cache keys hash `(file_bytes, local_import_dependency_hashes, canonical_scan_options_and_policy_hash, engine_version)`, so editing an imported helper file automatically invalidates its importers.
 - `--no-cache`: Disable reading from or writing to `scan_cache.db` for a single `timecs scan` run.
 - `--clear-cache`: Clear `scan_cache.db` before running `timecs scan`.
+## Offline SCA Database & `uv.lock` Support (v5.2.0+)
+- Supported dependency manifests: `requirements*.txt`, `pyproject.toml`, `poetry.lock`, `uv.lock`, `package.json`, and `package-lock.json`.
+- Offline by default: `timecs scan` never makes network calls. It uses the built-in curated advisory snapshot plus any optional local OSV cache.
+- `timecs update-db`: Opt-in command to download the latest PyPI advisories from OSV into `~/.timecs/cve_cache.json` (override directory with `TIMECS_DB_DIR`).
+- `timecs update-db --status`: Show local SCA DB date and package count without network access.
+- `timecs update-db --clear`: Remove the local cache and revert to the built-in offline snapshot.

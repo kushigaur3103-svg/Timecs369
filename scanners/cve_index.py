@@ -25,7 +25,8 @@ import re
 from typing import Dict, Optional, Tuple
 
 __all__ = ["normalize_package_name", "parse_version", "compare_versions",
-           "advisories_for", "matching_advisories", "VersionKey"]
+           "advisories_for", "matching_advisories", "VersionKey",
+           "update_local_db", "get_db_status", "clear_local_db"]
 
 # (release components, stage rank, stage number). Final releases rank 4, so a pre-release sorts
 # below its own release and a post-release above it.
@@ -480,11 +481,260 @@ def compare_versions(left: VersionKey, right: VersionKey) -> int:
     return (a > b) - (a < b)
 
 
+
+# ?? opt-in local OSV cache (offline-by-default) ???????????????????????????
+_OSV_PYPI_ZIP_URL = "https://osv-vulnerabilities.storage.googleapis.com/PyPI/all.zip"
+_LOCAL_CACHE_LOADED = False
+_LOCAL_PYPI_ADVISORIES: Dict[str, Tuple[Advisory, ...]] = {}
+_LOCAL_CACHE_META: Optional[Dict[str, object]] = None
+
+
+def _cache_file_path():
+    import os
+    from pathlib import Path
+    custom_dir = os.environ.get("TIMECS_DB_DIR", "").strip()
+    base = Path(custom_dir) if custom_dir else (Path.home() / ".timecs")
+    return base / "cve_cache.json"
+
+
+def _load_local_cache(force: bool = False) -> None:
+    global _LOCAL_CACHE_LOADED, _LOCAL_PYPI_ADVISORIES, _LOCAL_CACHE_META
+    if _LOCAL_CACHE_LOADED and not force:
+        return
+    _LOCAL_CACHE_LOADED = True
+    _LOCAL_PYPI_ADVISORIES = {}
+    _LOCAL_CACHE_META = None
+    path = _cache_file_path()
+    if not path.is_file():
+        return
+    try:
+        import json
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or not isinstance(raw.get("packages"), dict):
+            return
+        parsed: Dict[str, Tuple[Advisory, ...]] = {}
+        for pkg, entries in raw["packages"].items():
+            if not isinstance(entries, list):
+                continue
+            rows = []
+            for item in entries:
+                if isinstance(item, (list, tuple)) and len(item) == 6:
+                    rows.append((
+                        str(item[0]),
+                        str(item[1]),
+                        str(item[2]),
+                        str(item[3]),
+                        str(item[4]) if item[4] is not None else None,
+                        str(item[5]),
+                    ))
+            if rows:
+                parsed[normalize_package_name(pkg)] = tuple(rows)
+        _LOCAL_PYPI_ADVISORIES = parsed
+        _LOCAL_CACHE_META = {
+            "updated_at": str(raw.get("updated_at", "unknown")),
+            "packages": len(parsed),
+            "advisories": int(raw.get("advisories_count", sum(len(v) for v in parsed.values()))),
+            "path": str(path),
+        }
+    except Exception:
+        # Never break an offline scan if the optional local cache is unreadable.
+        _LOCAL_PYPI_ADVISORIES = {}
+        _LOCAL_CACHE_META = None
+
+
+def get_db_status() -> Dict[str, object]:
+    _load_local_cache()
+    builtin_pkgs = len(PYPI_ADVISORIES)
+    builtin_advs = sum(len(v) for v in PYPI_ADVISORIES.values())
+    if _LOCAL_CACHE_META:
+        return {
+            "mode": "hybrid",
+            "updated_at": _LOCAL_CACHE_META["updated_at"],
+            "cache_packages": _LOCAL_CACHE_META["packages"],
+            "cache_advisories": _LOCAL_CACHE_META["advisories"],
+            "builtin_packages": builtin_pkgs,
+            "builtin_advisories": builtin_advs,
+            "cache_path": _LOCAL_CACHE_META["path"],
+        }
+    return {
+        "mode": "builtin",
+        "updated_at": None,
+        "cache_packages": 0,
+        "cache_advisories": 0,
+        "builtin_packages": builtin_pkgs,
+        "builtin_advisories": builtin_advs,
+        "cache_path": str(_cache_file_path()),
+    }
+
+
+def clear_local_db() -> bool:
+    global _LOCAL_CACHE_LOADED, _LOCAL_PYPI_ADVISORIES, _LOCAL_CACHE_META
+    path = _cache_file_path()
+    removed = False
+    if path.is_file():
+        path.unlink()
+        removed = True
+    _LOCAL_CACHE_LOADED = False
+    _LOCAL_PYPI_ADVISORIES = {}
+    _LOCAL_CACHE_META = None
+    return removed
+
+
+def _extract_osv_severity(data: Dict[str, object]) -> str:
+    db_spec = data.get("database_specific")
+    if isinstance(db_spec, dict):
+        sev = str(db_spec.get("severity", "")).strip().upper()
+        if sev == "MODERATE":
+            return "MEDIUM"
+        if sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW"):
+            return sev
+    return "MEDIUM"
+
+
+def _extract_osv_cwe(data: Dict[str, object]) -> str:
+    db_spec = data.get("database_specific")
+    if isinstance(db_spec, dict):
+        cwes = db_spec.get("cwe_ids")
+        if isinstance(cwes, list):
+            for cwe in cwes:
+                s = str(cwe).strip().upper()
+                if s.startswith("CWE-"):
+                    return s
+    return "CWE-1395"
+
+
+def update_local_db(url: str = _OSV_PYPI_ZIP_URL, timeout: int = 90) -> Dict[str, object]:
+    """Download official OSV PyPI advisories and write compact local cache atomically."""
+    import datetime
+    import json
+    import os
+    import urllib.request
+    import zipfile
+
+    if not url.startswith("https://"):
+        raise ValueError("Refusing non-HTTPS advisory feed URL")
+
+    cache_path = _cache_file_path()
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    zip_tmp = cache_path.with_suffix(".zip.tmp")
+    json_tmp = cache_path.with_suffix(".json.tmp")
+
+    req = urllib.request.Request(url, headers={"User-Agent": "timecs-update-db"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp, open(zip_tmp, "wb") as out_f:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                out_f.write(chunk)
+
+        packages: Dict[str, list] = {}
+        seen: Dict[str, set] = {}
+        total_advs = 0
+
+        with zipfile.ZipFile(zip_tmp, "r") as zf:
+            for member in zf.namelist():
+                if not member.endswith(".json"):
+                    continue
+                try:
+                    data = json.loads(zf.read(member).decode("utf-8", errors="replace"))
+                except Exception:
+                    continue
+                if not isinstance(data, dict) or data.get("withdrawn"):
+                    continue
+
+                aliases = data.get("aliases") or []
+                cve_id = next(
+                    (str(a).strip() for a in aliases if isinstance(a, str) and a.startswith("CVE-")),
+                    str(data.get("id", "")).strip(),
+                )
+                if not cve_id:
+                    continue
+
+                cwe = _extract_osv_cwe(data)
+                severity = _extract_osv_severity(data)
+                raw_summary = str(data.get("summary") or data.get("details") or "Known vulnerability in dependency").strip()
+                summary = raw_summary.splitlines()[0][:180] if raw_summary else "Known vulnerability in dependency"
+
+                for aff in data.get("affected") or []:
+                    if not isinstance(aff, dict):
+                        continue
+                    pkg_info = aff.get("package") or {}
+                    if str(pkg_info.get("ecosystem", "")).strip().lower() != "pypi":
+                        continue
+                    pkg_name = normalize_package_name(str(pkg_info.get("name", "")))
+                    if not pkg_name:
+                        continue
+                    for rng in aff.get("ranges") or []:
+                        if not isinstance(rng, dict):
+                            continue
+                        if str(rng.get("type", "")).upper() not in ("ECOSYSTEM", "SEMVER"):
+                            continue
+                        introduced: Optional[str] = None
+                        for ev in rng.get("events") or []:
+                            if not isinstance(ev, dict):
+                                continue
+                            if "introduced" in ev:
+                                val = str(ev["introduced"]).strip()
+                                introduced = None if val in ("", "0") else val
+                            if "fixed" in ev:
+                                fixed_ver = str(ev["fixed"]).strip()
+                                if not fixed_ver or parse_version(fixed_ver) is None:
+                                    continue
+                                key = (cve_id, fixed_ver, introduced or "")
+                                pkg_seen = seen.setdefault(pkg_name, set())
+                                if key in pkg_seen:
+                                    continue
+                                pkg_seen.add(key)
+                                packages.setdefault(pkg_name, []).append(
+                                    [cve_id, cwe, severity, fixed_ver, introduced, summary]
+                                )
+                                total_advs += 1
+                                introduced = None
+
+        updated_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+        payload = {
+            "schema": 1,
+            "source": "OSV PyPI",
+            "updated_at": updated_at,
+            "advisories_count": total_advs,
+            "packages": packages,
+        }
+        json_tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        os.replace(json_tmp, cache_path)
+    finally:
+        for tmp in (zip_tmp, json_tmp):
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+
+    _load_local_cache(force=True)
+    return get_db_status()
+
+
 def advisories_for(ecosystem: str, package: str) -> Tuple[Advisory, ...]:
     index = _INDEXES.get(ecosystem)
     if not index:
         return ()
-    return index.get(normalize_package_name(package), ())
+    norm = normalize_package_name(package)
+    base = index.get(norm, ())
+    if ecosystem != "pypi":
+        return base
+    _load_local_cache()
+    extra = _LOCAL_PYPI_ADVISORIES.get(norm, ())
+    if not extra:
+        return base
+    if not base:
+        return extra
+    merged = list(base)
+    seen = {(a[0], a[3]) for a in base}
+    for adv in extra:
+        if (adv[0], adv[3]) not in seen:
+            merged.append(adv)
+            seen.add((adv[0], adv[3]))
+    return tuple(merged)
 
 
 def import_roots_for(package: str) -> Tuple[str, ...]:

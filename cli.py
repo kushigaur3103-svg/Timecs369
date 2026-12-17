@@ -2286,6 +2286,13 @@ def _print_summary(file_count, duration_ms, findings, file_counts=None,
                   f"({parse_governor.get('parallel_fallback_reason')}). All "
                   f"{file_count} scanned file(s) were re-parsed serially; coverage unchanged, "
                   f"scan slower.")
+    if file_counts and file_counts.get("sca", 0) > 0:
+        from scanners.cve_index import get_db_status
+        _db = get_db_status()
+        if _db["mode"] == "hybrid":
+            print(f"SCA DB: built-in + local OSV cache (updated {_db['updated_at']}, {_db['cache_packages']} packages)")
+        else:
+            print("SCA DB: built-in offline snapshot (run 'timecs update-db' for latest CVEs)")
     print(f"Scan duration: {duration_ms:.2f} ms")
     print("Findings by severity: " + ", ".join(f"{severity.title()}: {counts[severity]}" for severity in SEVERITIES))
     print("Findings by scope: " + ", ".join(
@@ -3956,6 +3963,12 @@ def main(argv=None):
     compare_parser.add_argument("--output-json", metavar="REPORT_PATH", help="Write detailed comparison report as JSON")
     guide_parser = commands.add_parser("guide", help="Print the TimeCodeSecurity CLI & policy guide")
     guide_parser.add_argument("--section", default=None, help="Filter guide by section keyword (e.g. baseline, gate, policy, flags, examples)")
+    update_db_parser = commands.add_parser(
+        "update-db",
+        help="Download latest PyPI CVE advisories from OSV into local offline cache",
+    )
+    update_db_parser.add_argument("--status", action="store_true", help="Show local CVE cache status without network access")
+    update_db_parser.add_argument("--clear", action="store_true", help="Remove local CVE cache and use built-in offline snapshot")
     args = parser.parse_args(argv)
     args._yaml_policy_keys = ()
     if getattr(args, "all", False):
@@ -3967,6 +3980,30 @@ def main(argv=None):
         args.include_unreachable = True
         args.min_severity = "low"
         args.min_confidence = "low"
+    if args.command == "update-db":
+        from scanners.cve_index import clear_local_db, get_db_status, update_local_db
+        if getattr(args, "clear", False):
+            removed = clear_local_db()
+            print("[SUC] Removed local CVE cache; reverted to built-in offline snapshot." if removed else "[INF] No local CVE cache to remove.")
+            return 0
+        if getattr(args, "status", False):
+            st = get_db_status()
+            if st["mode"] == "hybrid":
+                print(f"[INF] SCA DB: built-in ({st['builtin_advisories']} advisories) + local OSV cache ({st['cache_advisories']} advisories across {st['cache_packages']} packages, updated {st['updated_at']})")
+                print(f"[INF] Cache path: {st['cache_path']}")
+            else:
+                print(f"[INF] SCA DB: built-in offline snapshot ({st['builtin_advisories']} advisories across {st['builtin_packages']} packages)")
+                print("[INF] Run 'timecs update-db' to download latest OSV PyPI advisories.")
+            return 0
+        print("[INF] Downloading latest PyPI advisories from OSV (offline scan stays default)...")
+        try:
+            st = update_local_db()
+            print(f"[SUC] Local SCA DB updated ({st['updated_at']}): {st['cache_advisories']} advisories across {st['cache_packages']} PyPI packages.")
+            print(f"[INF] Saved to: {st['cache_path']}")
+            return 0
+        except Exception as exc:
+            print(f"[ERR] Failed to update local SCA DB: {exc}", file=sys.stderr)
+            return 1
     if args.command == "guide":
         import importlib.metadata as _im
         _gp = Path(__file__).resolve().parent / 'INSTRUCTIONS_OF_TIMECS.md'
