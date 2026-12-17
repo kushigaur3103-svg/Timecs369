@@ -2274,7 +2274,10 @@ def _print_summary(file_count, duration_ms, findings, file_counts=None,
         parse_mode = parse_governor.get("parse_mode")
         workers = parse_governor.get("workers_final", parse_governor.get("workers_used"))
         if not parse_mode or workers is None:
-            print("Parser: skipped (0 python files)")
+            if parse_governor.get("execution_mode") == "cached":
+                print("Parser: cached (0 python files re-parsed)")
+            else:
+                print("Parser: skipped (0 python files)")
         else:
             print(f"Parser: {parse_mode} mode, "
                   f"{workers} worker(s), "
