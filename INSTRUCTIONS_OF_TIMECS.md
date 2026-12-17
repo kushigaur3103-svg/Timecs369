@@ -95,3 +95,11 @@ Save policy options in the repository root `.tcs.yaml` under a `policy:` block (
 - `timecs update-db`: Opt-in command to download the latest PyPI advisories from OSV into `~/.timecs/cve_cache.json` (override directory with `TIMECS_DB_DIR`).
 - `timecs update-db --status`: Show local SCA DB date and package count without network access.
 - `timecs update-db --clear`: Remove the local cache and revert to the built-in offline snapshot.
+## Advanced Workflows: Diff, SBOM, Autofix, Ignore & Compare
+- **Git Diff Scan (`--diff [REF]`)**: Report findings only on added/modified lines vs `HEAD` (or any branch/commit) while keeping full cross-file analysis.
+- **CycloneDX SBOM (`--sbom out.json`)**: Export full dependency inventory and matched advisories in CycloneDX 1.5 JSON format.
+- **Deterministic Autofix (`--with-autofix`)**: Include safe fix suggestions for supported CWEs in `--format json` output.
+- **Inline Suppression (`# tcs: ignore[CWE-XXX]`)**: Silence a specific finding directly on its line in code (or use `exclude_paths` / `rules` in root `.tcs.yaml`).
+- **JS/TS Opt-In (`--include-js`)**: Enable tree-sitter XSS/eval scanning for `.js`, `.jsx`, `.ts`, and `.tsx` files.
+- **Competitor Benchmark (`timecs compare <path> --vs semgrep|bandit`)**: Compare `timecs` findings side-by-side against Semgrep or Bandit.
+- **Advisory Attribution**: Local OSV cache data is sourced from Google OSV / PyPA Advisory Database (CC-BY 4.0).
