@@ -1,4 +1,4 @@
-# TimeCodeSecurity (`timecs`) v5.0.3
+# TimeCodeSecurity (`timecs`) v5.2.0
 
 Deterministic Python SAST, Reachable SCA, Secrets, and Container/IaC Security Scanner.
 
@@ -6,7 +6,7 @@ Deterministic Python SAST, Reachable SCA, Secrets, and Container/IaC Security Sc
 
 ---
 
-## Upcoming in v5.2.0 (on `main`)
+## What's New in v5.2.0
 
 - **Opt-In Local OSV Advisory Cache (`timecs update-db`):** Download latest PyPI CVEs from Google OSV / PyPA Advisory DB (CC-BY 4.0) into a compact local cache (`~/.timecs/cve_cache.json`, ~1.7 MB) with `--status` and `--clear`. Regular `timecs scan` stays offline by default.
 - **Integrity Guards & Stale-DB Hint:** Verifies download `Content-Length`, rejects corrupted archives, guards against sudden >10% cache shrinkage, and hints when a local cache is older than 30 days.

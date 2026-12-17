@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "timecs"
-version = "5.1.0"
+version = "5.2.0"
 description = "Deterministic AST Security Scanner, Proof Graph Engine & Automated Remediation Framework"
 readme = "INSTRUCTIONS_OF_TIMECS.md"
 requires-python = ">=3.11"
