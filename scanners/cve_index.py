@@ -580,6 +580,53 @@ def clear_local_db() -> bool:
     return removed
 
 
+def _cvss_v3_base_score(vector: str) -> Optional[float]:
+    """Deterministic FIRST.org CVSS v3.0/v3.1 base score from vector string (stdlib only)."""
+    import math
+    s = vector.strip()
+    try:
+        val = float(s)
+        if 0.0 <= val <= 10.0:
+            return val
+    except ValueError:
+        pass
+    if not s.startswith("CVSS:3."):
+        return None
+    metrics: Dict[str, str] = {}
+    for part in s.split("/")[1:]:
+        if ":" in part:
+            k, v = part.split(":", 1)
+            metrics[k] = v
+    av = {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.20}.get(metrics.get("AV", ""))
+    ac = {"L": 0.77, "H": 0.44}.get(metrics.get("AC", ""))
+    scope = metrics.get("S", "")
+    ui = {"N": 0.85, "R": 0.62}.get(metrics.get("UI", ""))
+    cia_map = {"H": 0.56, "L": 0.22, "N": 0.0}
+    c = cia_map.get(metrics.get("C", ""))
+    i = cia_map.get(metrics.get("I", ""))
+    a = cia_map.get(metrics.get("A", ""))
+    if scope == "U":
+        pr = {"N": 0.85, "L": 0.62, "H": 0.27}.get(metrics.get("PR", ""))
+    elif scope == "C":
+        pr = {"N": 0.85, "L": 0.68, "H": 0.50}.get(metrics.get("PR", ""))
+    else:
+        return None
+    if None in (av, ac, pr, ui, c, i, a):
+        return None
+    iss = 1.0 - ((1.0 - c) * (1.0 - i) * (1.0 - a))
+    if iss <= 0.0:
+        return 0.0
+    if scope == "U":
+        impact = 6.42 * iss
+    else:
+        impact = 7.52 * (iss - 0.029) - 3.25 * ((iss - 0.02) ** 15)
+    if impact <= 0.0:
+        return 0.0
+    exploitability = 8.22 * av * ac * pr * ui
+    raw = min(impact + exploitability, 10.0) if scope == "U" else min(1.08 * (impact + exploitability), 10.0)
+    return math.ceil(round(raw * 100000) / 10000) / 10.0
+
+
 def _extract_osv_severity(data: Dict[str, object]) -> str:
     db_spec = data.get("database_specific")
     if isinstance(db_spec, dict):
@@ -588,6 +635,26 @@ def _extract_osv_severity(data: Dict[str, object]) -> str:
             return "MEDIUM"
         if sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW"):
             return sev
+    # Fallback: parse CVSS v3 vector/score so HIGH/CRITICAL advisories never silently drop to MEDIUM
+    best_score: Optional[float] = None
+    sev_list = data.get("severity")
+    if isinstance(sev_list, list):
+        for entry in sev_list:
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("type", "")).upper() != "CVSS_V3":
+                continue
+            sc = _cvss_v3_base_score(str(entry.get("score", "")))
+            if sc is not None and (best_score is None or sc > best_score):
+                best_score = sc
+    if best_score is not None:
+        if best_score >= 9.0:
+            return "CRITICAL"
+        if best_score >= 7.0:
+            return "HIGH"
+        if best_score >= 4.0:
+            return "MEDIUM"
+        return "LOW"
     return "MEDIUM"
 
 
@@ -621,24 +688,38 @@ def update_local_db(url: str = _OSV_PYPI_ZIP_URL, timeout: int = 90) -> Dict[str
 
     req = urllib.request.Request(url, headers={"User-Agent": "timecs-update-db"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp, open(zip_tmp, "wb") as out_f:
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                out_f.write(chunk)
+        bytes_written = 0
+        expected_len: Optional[int] = None
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            cl = resp.headers.get("Content-Length") if resp.headers else None
+            ce = (resp.headers.get("Content-Encoding") or "").strip() if resp.headers else ""
+            if cl and cl.strip().isdigit() and not ce:
+                expected_len = int(cl.strip())
+            with open(zip_tmp, "wb") as out_f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+                    bytes_written += len(chunk)
+        if expected_len is not None and bytes_written != expected_len:
+            raise IOError(f"Incomplete OSV download: received {bytes_written} bytes, expected {expected_len}")
 
         packages: Dict[str, list] = {}
         seen: Dict[str, set] = {}
         total_advs = 0
 
+        json_members = 0
+        bad_members = 0
         with zipfile.ZipFile(zip_tmp, "r") as zf:
             for member in zf.namelist():
                 if not member.endswith(".json"):
                     continue
+                json_members += 1
                 try:
                     data = json.loads(zf.read(member).decode("utf-8", errors="replace"))
                 except Exception:
+                    bad_members += 1
                     continue
                 if not isinstance(data, dict) or data.get("withdrawn"):
                     continue
@@ -692,6 +773,21 @@ def update_local_db(url: str = _OSV_PYPI_ZIP_URL, timeout: int = 90) -> Dict[str
                                 total_advs += 1
                                 introduced = None
 
+        if json_members == 0:
+            raise IOError("OSV archive contained no JSON advisory files")
+        if bad_members > max(5, int(json_members * 0.05)):
+            raise IOError(f"Too many unreadable OSV entries ({bad_members}/{json_members}); keeping existing cache")
+        if cache_path.is_file():
+            try:
+                prev_raw = json.loads(cache_path.read_text(encoding="utf-8"))
+                prev_count = int(prev_raw.get("advisories_count", 0)) if isinstance(prev_raw, dict) else 0
+            except Exception:
+                prev_count = 0
+            if prev_count >= 1000 and total_advs < int(prev_count * 0.90):
+                raise IOError(
+                    f"Refusing suspicious OSV cache shrink ({prev_count} -> {total_advs} advisories). "
+                    "Retry later, or run 'timecs update-db --clear' first if intentional."
+                )
         updated_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
         payload = {
             "schema": 1,
@@ -737,11 +833,69 @@ def advisories_for(ecosystem: str, package: str) -> Tuple[Advisory, ...]:
     return tuple(merged)
 
 
+_EXTRA_DIST_TO_IMPORTS: Dict[str, Tuple[str, ...]] = {
+    "tensorflow-gpu": ("tensorflow",),
+    "tensorflow-aarch64": ("tensorflow",),
+    "tensorflow-rocm": ("tensorflow",),
+    "tensorflow-macos": ("tensorflow",),
+    "apache-airflow": ("airflow",),
+    "apache-superset": ("superset",),
+    "opencv-python": ("cv2",),
+    "opencv-python-headless": ("cv2",),
+    "opencv-contrib-python": ("cv2",),
+    "opencv-contrib-python-headless": ("cv2",),
+    "psycopg2-binary": ("psycopg2",),
+    "mysqlclient": ("MySQLdb",),
+    "pycryptodomex": ("Cryptodome",),
+    "pyopenssl": ("OpenSSL",),
+    "python-ldap": ("ldap",),
+    "python-magic": ("magic",),
+    "python-multipart": ("multipart", "python_multipart"),
+    "python-socketio": ("socketio",),
+    "python-engineio": ("engineio",),
+    "python-gitlab": ("gitlab",),
+    "python-docx": ("docx",),
+    "python-pptx": ("pptx",),
+    "pymupdf": ("fitz", "pymupdf"),
+    "pypdf2": ("PyPDF2",),
+    "grpcio": ("grpc",),
+    "protobuf": ("google",),
+    "attrs": ("attr", "attrs"),
+    "scikit-image": ("skimage",),
+    "pynacl": ("nacl",),
+    "pyusb": ("usb",),
+    "pyserial": ("serial",),
+    "msgpack-python": ("msgpack",),
+    "gitpython": ("git",),
+    "pygithub": ("github",),
+    "websocket-client": ("websocket",),
+    "discord-py": ("discord",),
+    "pytelegrambotapi": ("telebot",),
+}
+
+_NAMESPACE_IMPORT_PREFIXES: Tuple[Tuple[str, str], ...] = (
+    ("apache-airflow-providers-", "airflow"),
+    ("opentelemetry-", "opentelemetry"),
+    ("jaraco-", "jaraco"),
+    ("zope-", "zope"),
+    ("azure-", "azure"),
+    ("google-cloud-", "google"),
+    ("google-auth", "google"),
+    ("google-api-", "google"),
+    ("backports-", "backports"),
+    ("sphinxcontrib-", "sphinxcontrib"),
+    ("ruamel-", "ruamel"),
+)
+
+
 def import_roots_for(package: str) -> Tuple[str, ...]:
     normalized = normalize_package_name(package)
-    curated = DIST_TO_IMPORTS.get(normalized)
+    curated = DIST_TO_IMPORTS.get(normalized) or _EXTRA_DIST_TO_IMPORTS.get(normalized)
     if curated:
         return curated
+    for prefix, root in _NAMESPACE_IMPORT_PREFIXES:
+        if normalized.startswith(prefix):
+            return (root,)
     return (normalized.replace("-", "_"),)
 
 

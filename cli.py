@@ -2290,7 +2290,15 @@ def _print_summary(file_count, duration_ms, findings, file_counts=None,
         from scanners.cve_index import get_db_status
         _db = get_db_status()
         if _db["mode"] == "hybrid":
-            print(f"SCA DB: built-in + local OSV cache (updated {_db['updated_at']}, {_db['cache_packages']} packages)")
+            _stale = ""
+            try:
+                import datetime as _dt
+                _age = (_dt.datetime.now(_dt.timezone.utc).date() - _dt.date.fromisoformat(str(_db["updated_at"]))).days
+                if _age > 30:
+                    _stale = f" [stale: {_age}d old, run 'timecs update-db']"
+            except Exception:
+                pass
+            print(f"SCA DB: built-in + local OSV cache (updated {_db['updated_at']}, {_db['cache_packages']} packages){_stale}")
         else:
             print("SCA DB: built-in offline snapshot (run 'timecs update-db' for latest CVEs)")
     print(f"Scan duration: {duration_ms:.2f} ms")

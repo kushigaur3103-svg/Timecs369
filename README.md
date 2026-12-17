@@ -1,9 +1,17 @@
-Markdown
 # TimeCodeSecurity (`timecs`) v5.0.3
 
 Deterministic Python SAST, Reachable SCA, Secrets, and Container/IaC Security Scanner.
 
 > **No `pip install` needed:** Run `timecs` directly inside your own **GitHub Actions runner** (zero code leaves your repo, native **OASIS SARIF 2.1.0** alerts in the GitHub Security tab) or try the **Zero-Login Live Demo** (`/dashboard`).
+
+---
+
+## Upcoming in v5.2.0 (on `main`)
+
+- **Opt-In Local OSV Advisory Cache (`timecs update-db`):** Download latest PyPI CVEs from Google OSV / PyPA Advisory DB (CC-BY 4.0) into a compact local cache (`~/.timecs/cve_cache.json`, ~1.7 MB) with `--status` and `--clear`. Regular `timecs scan` stays offline by default.
+- **Integrity Guards & Stale-DB Hint:** Verifies download `Content-Length`, rejects corrupted archives, guards against sudden >10% cache shrinkage, and hints when a local cache is older than 30 days.
+- **`uv.lock` SCA Support:** Added `uv.lock` lockfile parsing alongside `requirements*.txt`, `pyproject.toml`, `poetry.lock`, `package.json`, and `package-lock.json`.
+- **Higher SCA Recall & Accurate Gates:** Added deterministic CVSS v3.0/v3.1 base-score fallback parsing and expanded PyPI-to-import namespace mappings (`tensorflow-gpu`, `apache-airflow`, `apache-superset`, `opentelemetry-*`, `jaraco-*`, `opencv-python`, and more).
 
 ---
 
