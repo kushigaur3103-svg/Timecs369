@@ -2271,10 +2271,14 @@ def _print_summary(file_count, duration_ms, findings, file_counts=None,
                   f"({fast_path_skipped_files} fast-path skipped, "
                   f"{unparseable_files} unparseable)")
     if parse_governor:
+        parse_mode = parse_governor.get("parse_mode")
         workers = parse_governor.get("workers_final", parse_governor.get("workers_used"))
-        print(f"Parser: {parse_governor.get('parse_mode', 'unknown')} mode, "
-              f"{workers} worker(s), "
-              f"{parse_governor.get('governor_events', 0)} governor reduction(s)")
+        if not parse_mode or workers is None:
+            print("Parser: skipped (0 python files)")
+        else:
+            print(f"Parser: {parse_mode} mode, "
+                  f"{workers} worker(s), "
+                  f"{parse_governor.get('governor_events', 0)} governor reduction(s)")
         if parse_governor.get("execution_mode") == "serial_fallback":
             # A degraded run must announce itself on stdout: the reason, and the fact that
             # coverage did not shrink. Silent serial re-parsing would look like a normal scan.

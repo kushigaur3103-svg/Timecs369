@@ -815,7 +815,7 @@ def discover_python_files(
     Returns mapping of POSIX relative paths to text contents.
     """
     normalized_files: Dict[str, str] = {}
-    manifest_names = {"requirements.txt", "pipfile.lock", "poetry.lock", "pyproject.toml"}
+    manifest_names = {"requirements.txt", "pipfile.lock", "poetry.lock", "uv.lock", "pyproject.toml"}
 
     if target_path.is_file():
         if target_path.suffix.lower() != ".py":
@@ -969,7 +969,7 @@ def discover_manifest_files(
     Supported filenames: requirements.txt, Pipfile.lock, poetry.lock.
     Guards against symlink loops, giant files, binary blobs, and minified bundles.
     """
-    manifest_names = {"requirements.txt", "pipfile.lock", "poetry.lock", "pyproject.toml"}
+    manifest_names = {"requirements.txt", "pipfile.lock", "poetry.lock", "uv.lock", "pyproject.toml"}
     discovered: List[Path] = []
 
     if target_path.is_file():
@@ -2035,7 +2035,7 @@ def main(argv: Optional[List[str]] = None):
         cand_manifests = []
         cand_sources = []
         if target.is_dir():
-            for mf_name in ("poetry.lock", "requirements.txt"):
+            for mf_name in ("poetry.lock", "uv.lock", "requirements.txt"):
                 mf_candidate = target / mf_name
                 if mf_candidate.exists():
                     cand_manifests.append(mf_candidate)
@@ -2045,7 +2045,7 @@ def main(argv: Optional[List[str]] = None):
                     if f.endswith(".py") and f != "tcs_cli.py":
                         cand_sources.append(Path(root) / f)
         else:
-            if target.name in ("poetry.lock", "requirements.txt"):
+            if target.name in ("poetry.lock", "uv.lock", "requirements.txt"):
                 cand_manifests.append(target)
                 for root, dirs, files_in_dir in os.walk(target.parent, followlinks=False):
                     dirs[:] = [d for d in dirs if d not in IGNORED_DIRS and not d.startswith(".")]
@@ -2054,7 +2054,7 @@ def main(argv: Optional[List[str]] = None):
                             cand_sources.append(Path(root) / f)
             elif target.suffix == ".py":
                 cand_sources.append(target)
-                for mf_name in ("poetry.lock", "requirements.txt"):
+                for mf_name in ("poetry.lock", "uv.lock", "requirements.txt"):
                     mf_candidate = target.parent / mf_name
                     if mf_candidate.exists():
                         cand_manifests.append(mf_candidate)

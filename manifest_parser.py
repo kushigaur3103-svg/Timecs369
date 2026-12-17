@@ -485,6 +485,8 @@ def parse_poetry_lock(content_or_path: str, filename: str = "poetry.lock") -> Ma
 
         version = pkg.get("version")
         if not version:
+            if filename.lower() == "uv.lock":
+                continue
             result.issues.append(ParseIssue(
                 message=f"Package record '{name}' in poetry.lock missing required 'version' field",
                 issue_type="missing_field"
@@ -934,6 +936,8 @@ def detect_manifest_type(filename: str) -> Optional[str]:
         return "Pipfile.lock"
     if base == "poetry.lock":
         return "poetry.lock"
+    if base == "uv.lock":
+        return "uv.lock"
     if base == "pyproject.toml":
         return "pyproject.toml"
     return None
@@ -951,7 +955,7 @@ def parse_manifest(file_path_or_content: str, manifest_type: Optional[str] = Non
         return parse_requirements_txt(file_path_or_content, filename=effective_name)
     elif mtype == "Pipfile.lock":
         return parse_pipfile_lock(file_path_or_content, filename=effective_name)
-    elif mtype == "poetry.lock":
+    elif mtype in ("poetry.lock", "uv.lock"):
         return parse_poetry_lock(file_path_or_content, filename=effective_name)
     elif mtype == "pyproject.toml":
         return parse_pyproject_toml(file_path_or_content, filename=effective_name)

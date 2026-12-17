@@ -56,7 +56,7 @@ _NPM_PREFIXES = ("workspace:", "file:", "link:", "portal:", "git:", "git+", "git
 
 def is_manifest_path(path: str) -> bool:
     name = str(path).replace("\\", "/").rsplit("/", 1)[-1].lower()
-    if name in ("pyproject.toml", "poetry.lock", "package.json", "package-lock.json"):
+    if name in ("pyproject.toml", "poetry.lock", "uv.lock", "package.json", "package-lock.json"):
         return True
     return name.startswith("requirements") and name.endswith(".txt")
 
@@ -65,7 +65,7 @@ def _manifest_kind(path: str) -> Optional[str]:
     name = str(path).replace("\\", "/").rsplit("/", 1)[-1].lower()
     if name == "pyproject.toml":
         return "pyproject"
-    if name == "poetry.lock":
+    if name in ("poetry.lock", "uv.lock"):
         return "poetry_lock"
     if name == "package-lock.json":
         return "package_lock"
@@ -406,6 +406,7 @@ def _poetry_lock(source: str) -> List[Dependency]:
     name: Optional[str] = None
     version: Optional[str] = None
     lineno = 1
+    in_package = False
 
     def flush() -> None:
         if not name or not version:
@@ -419,6 +420,12 @@ def _poetry_lock(source: str) -> List[Dependency]:
             flush()
             name = version = None
             lineno = index
+            in_package = True
+            continue
+        if line.startswith("["):
+            in_package = False
+            continue
+        if not in_package:
             continue
         hit = _LOCK_NAME_RE.match(line)
         if hit:

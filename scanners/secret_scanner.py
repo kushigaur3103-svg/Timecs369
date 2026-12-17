@@ -47,7 +47,7 @@ CATEGORY = "HARDCODED_SECRET_CONFIG"
 CONFIG_SUFFIXES = (".ini", ".cfg", ".conf", ".toml", ".json", ".yaml", ".yml", ".sh")
 # A lockfile is a resolved dependency graph, not a credential store, and the SCA scanner owns it.
 LOCKFILE_NAMES = frozenset({
-    "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "poetry.lock", "pipfile.lock",
+    "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "poetry.lock", "pipfile.lock", "uv.lock",
     "cargo.lock", "gemfile.lock", "composer.lock", "pnpm-lock.yaml",
 })
 # These documents exist to carry fake values. Reading them would report the documentation.
