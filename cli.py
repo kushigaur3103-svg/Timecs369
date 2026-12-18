@@ -1231,7 +1231,54 @@ def consolidate_findings(findings):
             consolidated.append(single)
         else:
             consolidated.append(_merge_exact_site(group))
-    return sorted(consolidated, key=lambda item: (item["file"], item["line"], item["cwe"]))
+
+    # Collapse cross-file findings whose SINK (file, line, cwe/family) is already reported
+    # by single-file AST, enriching the sink row with the cross-file flow_trace.
+    def _cf_canon_path(path_text):
+        import os as _os
+        raw = _norm_dedup_path(path_text)
+        if not raw:
+            return ""
+        try:
+            return _os.path.normcase(_os.path.realpath(raw)).replace("\\", "/")
+        except OSError:
+            return raw
+
+    def _dedup_cross_file_sinks(rows):
+        _sink_index = {}
+        for _item in rows:
+            _cat = _item.get("category")
+            if _cat not in ("cross_file", "SCA") and _item.get("file") and _item.get("line"):
+                try:
+                    _ln = int(_item["line"])
+                except (TypeError, ValueError):
+                    continue
+                _fam = FAMILY_OF_CWE.get(_item.get("cwe")) or _item.get("cwe")
+                _sink_index[(_cf_canon_path(_item["file"]), _ln, _fam)] = _item
+        _deduped = []
+        for _item in rows:
+            if _item.get("category") == "cross_file":
+                _trace = _item.get("flow_trace") or []
+                _sink_hop = next((h for h in reversed(_trace) if isinstance(h, dict) and h.get("role") == "SINK"), None)
+                if _sink_hop and _sink_hop.get("file") and _sink_hop.get("line"):
+                    try:
+                        _sln = int(_sink_hop["line"])
+                    except (TypeError, ValueError):
+                        _sln = None
+                    if _sln is not None:
+                        _fam = FAMILY_OF_CWE.get(_item.get("cwe")) or _item.get("cwe")
+                        _target = _sink_index.get((_cf_canon_path(_sink_hop["file"]), _sln, _fam))
+                        if _target is not None:
+                            if not _target.get("flow_trace") and _trace:
+                                _target["flow_trace"] = _trace
+                            if SEVERITY_RANK.get(_item.get("severity", "LOW"), 0) > SEVERITY_RANK.get(_target.get("severity", "LOW"), 0):
+                                _target["severity"] = _item["severity"]
+                            if CONFIDENCE_ORDER.get(_item.get("confidence", "MEDIUM"), 0) > CONFIDENCE_ORDER.get(_target.get("confidence", "MEDIUM"), 0):
+                                _target["confidence"] = _item["confidence"]
+                            continue
+            _deduped.append(_item)
+        return _deduped
+    return _dedup_cross_file_sinks(sorted(consolidated, key=lambda item: (item["file"], item["line"], item["cwe"])))
 
 
 _GENERIC_SOURCE_SYMBOLS = {

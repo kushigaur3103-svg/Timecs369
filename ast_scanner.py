@@ -2389,6 +2389,9 @@ STAGE1_DEFERRED_SOURCE_KEYS = (
 )
 
 CWE798_TARGET_RE = re.compile(r"(?i).*(password|passwd|secret_key|api_key|access_token|auth_token).*")
+CWE798_VENDOR_LITERAL_RE = re.compile(
+    r"^(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk_live_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|glpat-[A-Za-z0-9_-]{20,})$"
+)
 # A module constant named after a credential is not always a credential. Home Assistant stores its
 # per-request data under string keys (`DATA_API_PASSWORD: Final = "api_password"`,
 # `DATA_SIGN_SECRET: Final = "http.auth.sign_secret"`) and the *key* is what the literal holds. Such a
@@ -29748,7 +29751,8 @@ class TaintTracker:
                             target_strs.append(t_str)
                             if not registry_target_name and t_str:
                                 registry_target_name = t_str
-                        if not any(t and CWE798_TARGET_RE.match(t) for t in target_strs):
+                        _is_vendor_literal_798 = bool(CWE798_VENDOR_LITERAL_RE.match(value_node.value.strip()))
+                        if not _is_vendor_literal_798 and not any(t and CWE798_TARGET_RE.match(t) for t in target_strs):
                             continue
                         # Suppress known test/dummy strings, non-credential UI constants, and regex/scanner definitions
                         if _is_cwe798_dummy_string(value_node.value, registry_target_name) \

@@ -1,10 +1,15 @@
-# TimeCodeSecurity (`timecs`) v5.2.0
+# TimeCodeSecurity (`timecs`) v5.2.1
 
 Deterministic Python SAST, Reachable SCA, Secrets, and Container/IaC Security Scanner.
 
 > **No `pip install` needed:** Run `timecs` directly inside your own **GitHub Actions runner** (zero code leaves your repo, native **OASIS SARIF 2.1.0** alerts in the GitHub Security tab) or try the **Zero-Login Live Demo** (`/dashboard`).
 
 ---
+
+## What's New in v5.2.1
+
+- **Python Vendor Secret Detection (`CWE-798`):** Strict vendor-prefixed tokens (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`, `sk_live_`, `AKIA`, `xox[baprs]-`, `glpat-`) are now detected in `.py` files regardless of variable name.
+- **Cross-File Sink Deduplication:** Collapses duplicate cross-file findings whose `SINK` matches an existing single-file finding on the same file, line, and CWE family, while keeping the cross-file `flow_trace`.
 
 ## What's New in v5.2.0
 
