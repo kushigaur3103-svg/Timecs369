@@ -53217,7 +53217,11 @@ class TaintTracker:
                         target_id=sink.id,
                         kind="CONFIRMED_DATA_FLOW",
                         confidence=1.0,
-                        transform=op or "dynamic_html_response",
+                        transform=op or (
+                            "dynamic_html_response"
+                            if getattr(sink, "cwe", "") in ("CWE-79", "CWE-1336")
+                            else (getattr(sink, "category", "") or "taint_flow").lower()
+                        ),
                     ))
                     continue
 

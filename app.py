@@ -2206,6 +2206,49 @@ def execute_tcs_ast_scan(
     sinks_by_id = {s.id: s for s in sinks}
     sources_by_id = {s.id: s for s in sources}
     
+    _cwe601_ast_funcs = {}
+    for _fp, _src in normalized_files.items():
+        try:
+            _t = ast.parse(_src, filename=_fp)
+            _cwe601_ast_funcs[_fp] = [
+                (n.lineno, getattr(n, "end_lineno", n.lineno), n.name)
+                for n in ast.walk(_t)
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+            ]
+        except SyntaxError:
+            _cwe601_ast_funcs[_fp] = []
+
+    def _cwe601_scope_key(_sink):
+        _sid = getattr(_sink, "scope_id", None)
+        if _sid:
+            return (_sink.location.file, "sid", _sid)
+        _fp = _sink.location.file
+        _ln = _sink.location.line_start
+        _cands = [
+            (end - start, start, name)
+            for start, end, name in _cwe601_ast_funcs.get(_fp, ())
+            if start <= _ln <= end
+        ]
+        if _cands:
+            _cands.sort()
+            _, _st, _nm = _cands[0]
+            return (_fp, "fn", _nm, _st)
+        return None
+
+    cwe601_sink_scopes = set()
+    for _e in edges:
+        _s = sinks_by_id.get(_e.target_id)
+        if not _s or _s.metadata.get("cwe") != "CWE-601":
+            continue
+        _is_redir_src = (
+            getattr(_s, "symbol", "") == "UNTRUSTED_REDIRECT_SOURCE"
+            or (_e.transform or "") == "UNTRUSTED_REDIRECT_SOURCE"
+        )
+        if not _is_redir_src:
+            _k = _cwe601_scope_key(_s)
+            if _k is not None:
+                cwe601_sink_scopes.add(_k)
+
     findings = []
     seen_vulns = set()
     vuln_idx = 1
@@ -2216,6 +2259,13 @@ def execute_tcs_ast_scan(
             continue
             
         cwe = sink.metadata.get("cwe", "UNKNOWN_CWE")
+        if cwe == "CWE-601" and (
+            getattr(sink, "symbol", "") == "UNTRUSTED_REDIRECT_SOURCE"
+            or (edge.transform or "") == "UNTRUSTED_REDIRECT_SOURCE"
+        ):
+            _k601 = _cwe601_scope_key(sink)
+            if _k601 is not None and _k601 in cwe601_sink_scopes:
+                continue
         category = sink.metadata.get("sink_type", "UNKNOWN_VULNERABILITY")
         confidence_val = float(edge.confidence)
         confidence_label = "CONFIRMED" if confidence_val >= 1.0 else "POTENTIAL"
