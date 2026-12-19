@@ -2249,6 +2249,16 @@ def execute_tcs_ast_scan(
             if _k is not None:
                 cwe601_sink_scopes.add(_k)
 
+    cwe611_sink_scopes = set()
+    for _e in edges:
+        _s = sinks_by_id.get(_e.target_id)
+        if not _s or _s.metadata.get("cwe") != "CWE-611":
+            continue
+        if getattr(_s, "symbol", "") != "XML_PARSING":
+            _k = _cwe601_scope_key(_s)
+            if _k is not None:
+                cwe611_sink_scopes.add(_k)
+
     findings = []
     seen_vulns = set()
     vuln_idx = 1
@@ -2265,6 +2275,10 @@ def execute_tcs_ast_scan(
         ):
             _k601 = _cwe601_scope_key(sink)
             if _k601 is not None and _k601 in cwe601_sink_scopes:
+                continue
+        if cwe == "CWE-611" and getattr(sink, "symbol", "") == "XML_PARSING":
+            _k611 = _cwe601_scope_key(sink)
+            if _k611 is not None and _k611 in cwe611_sink_scopes:
                 continue
         category = sink.metadata.get("sink_type", "UNKNOWN_VULNERABILITY")
         confidence_val = float(edge.confidence)
