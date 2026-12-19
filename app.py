@@ -2314,19 +2314,40 @@ def execute_tcs_ast_scan(
                 if clean_p.startswith('"') or clean_p.startswith("'") or clean_p.startswith("/"):
                     continue
 
+                # Skip internal engine/phase/category tags so they never leak as user variables
+                low_p = clean_p.lower()
+                if (
+                    low_p.startswith("cwe-")
+                    or "_phase" in low_p
+                    or low_p.endswith(("_violation", "_vulnerability"))
+                    or low_p in {
+                        "os_command_execution", "deserialization", "insecure_random_generator",
+                        "active_debug_code", "hardcoded_secret", "weak_cryptography",
+                        "weak_hash", "sql_injection", "command_injection", "path_traversal",
+                        "code_execution", "unsafe_deserialization", "insecure_randomness",
+                    }
+                ):
+                    continue
+
                 var_step = f"Variable / Flow: {clean_p}"
                 if clean_p and var_step not in trace_steps:
                     trace_steps.append(var_step)
 
-        trace_steps.append(
-            f"Sink: {sanitize_symbol_display(sink.symbol)} ({sink_loc.file}:{sink_loc.line_start})"
-        )
-
         snk_sym = sanitize_symbol_display(sink.symbol)
         snk_line = f"L{sink_loc.line_start}"
-        src_line_str = f"L{src_line_no}" if src_line_no is not None else "L?"
+        has_real_source = any(step.startswith("Source: ") for step in trace_steps)
+        if has_real_source or trace_steps:
+            trace_steps.append(f"Sink: {snk_sym} ({sink_loc.file}:{sink_loc.line_start})")
+        elif snk_sym.isupper() and "_" in snk_sym:
+            trace_steps.append(f"Static Pattern: {snk_sym} ({sink_loc.file}:{sink_loc.line_start})")
+        else:
+            trace_steps.append(f"Static Sink: {snk_sym} ({sink_loc.file}:{sink_loc.line_start})")
 
-        flow_summary = f"[{src_sym} ({src_line_str})] -> [Tainted Dataflow] -> [{snk_sym} ({snk_line})]"
+        src_line_str = f"L{src_line_no}" if src_line_no is not None else "L?"
+        if has_real_source:
+            flow_summary = f"[{src_sym} ({src_line_str})] -> [Tainted Dataflow] -> [{snk_sym} ({snk_line})]"
+        else:
+            flow_summary = f"[Static Pattern] -> [{snk_sym} ({snk_line})]"
         remediation = extract_remediation_advice(cwe, sink.symbol)
 
         findings.append({
