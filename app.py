@@ -2264,27 +2264,16 @@ def execute_tcs_ast_scan(
                 src_file = first_node.file_path or sink_loc.file
                 src_line_no = first_node.start_line or sink_loc.line_start
 
-        # If source is missing or generic "User Input", standardize to user_input ({func_name})
-        if not src_sym or src_sym in ("User Input", "USER_INPUT", "Untrusted Input Origin"):
-            func_name = "handler"
-            if getattr(edge, "proof_graph", None) and edge.proof_graph.nodes:
-                sc = edge.proof_graph.nodes[0].scope_id or ""
-                if ":" in sc:
-                    sc_cand = sc.split(":")[-1]
-                    if sc_cand and sc_cand not in ("global", "module"):
-                        func_name = sc_cand
-            if func_name == "handler" and hasattr(sink, "scope_id") and sink.scope_id:
-                if ":" in sink.scope_id:
-                    sc_cand = sink.scope_id.split(":")[-1]
-                    if sc_cand and sc_cand not in ("global", "module"):
-                        func_name = sc_cand
-            src_sym = f"user_input ({func_name})"
+        # Never fabricate a synthetic "user_input (handler)" taint source at sink_line - 1
+        _generic_sources = {"User Input", "USER_INPUT", "Untrusted Input Origin", "user_input (handler)"}
+        if not src_sym or src_sym in _generic_sources or str(src_sym).startswith("user_input ("):
+            trace_steps = []
+        else:
             if not src_file:
                 src_file = sink_loc.file
             if src_line_no is None:
-                src_line_no = max(1, sink_loc.line_start - 1)
-
-        trace_steps = [f"Source: {src_sym} ({src_file}:{src_line_no})"]
+                src_line_no = sink_loc.line_start
+            trace_steps = [f"Source: {src_sym} ({src_file}:{src_line_no})"]
 
         if transform_raw:
             parts = [p.strip() for p in transform_raw.split("->")]

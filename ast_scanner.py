@@ -53695,20 +53695,7 @@ class TaintTracker:
                     lineno=enc_func.lineno,
                     override_snippet=self.get_source_snippet(sink_file, enc_func.lineno, enc_func.lineno, enc_func) or f"def {enc_func.name}(..., {matched_param.arg}, ...)"
                 )
-            else:
-                func_name = enc_func.name if enc_func else (record.scope_id.split(":")[-1] if (record.scope_id and ":" in record.scope_id and record.scope_id.split(":")[-1] != "global") else "handler")
-                src_sym = f"user_input ({func_name})"
-                src_pn = self.create_proof_node(
-                    step_index=0,
-                    node_type=ProofNodeType.SOURCE,
-                    file_path=sink_file,
-                    node=None,
-                    symbol=src_sym,
-                    scope_id=record.scope_id,
-                    lineno=max(1, record.lineno - 1),
-                    override_snippet=src_sym
-                )
-            graph_nodes.insert(0, src_pn)
+                graph_nodes.insert(0, src_pn)
 
         all_candidate_nodes = [*graph_nodes, sink_pn]
         reindexed_nodes = []
@@ -53825,20 +53812,7 @@ class TaintTracker:
                     lineno=enc_func.lineno,
                     override_snippet=self.get_source_snippet(sink_file, enc_func.lineno, enc_func.lineno, enc_func) or f"def {enc_func.name}(..., {matched_param.arg}, ...)"
                 )
-            else:
-                func_name = enc_func.name if enc_func else (record.scope_id.split(":")[-1] if (record.scope_id and ":" in record.scope_id and record.scope_id.split(":")[-1] != "global") else "handler")
-                src_sym = f"user_input ({func_name})"
-                src_pn = self.create_proof_node(
-                    step_index=0,
-                    node_type=ProofNodeType.SOURCE,
-                    file_path=sink_file,
-                    node=None,
-                    symbol=src_sym,
-                    scope_id=record.scope_id,
-                    lineno=max(1, record.lineno - 1),
-                    override_snippet=src_sym
-                )
-            cwe22_nodes.insert(0, src_pn)
+                cwe22_nodes.insert(0, src_pn)
 
         sink_pn = self.create_proof_node(
             step_index=len(cwe22_nodes),
