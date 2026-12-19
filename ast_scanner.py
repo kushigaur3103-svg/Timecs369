@@ -27310,6 +27310,55 @@ class TaintTracker:
             function_name = canon_name or dotted_name(node.func) or "<unknown_function>"
             arg_values = [self.resolve_expression(arg, sink, scope_id, current_lineno, visited.copy(), call_context) for arg in node.args]
 
+            # Constant-value dict allowlist lookup: CONSTANT_MAP.get(user_key, clean_default)
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "get"
+                and not any(isinstance(a, ast.Starred) for a in node.args)
+            ):
+                _recv = node.func.value
+                _is_const_dict = False
+                if isinstance(_recv, ast.Dict):
+                    _is_const_dict = bool(_recv.values) and all(isinstance(v, ast.Constant) for v in _recv.values)
+                elif isinstance(_recv, ast.Name):
+                    _mod_prefix = scope_id.split(":", 1)[0] if scope_id else ""
+                    _cand_scopes = []
+                    _curr_s = scope_id
+                    while _curr_s and _curr_s not in _cand_scopes:
+                        _cand_scopes.append(_curr_s)
+                        if ":" in _curr_s:
+                            _curr_s = _curr_s.rsplit(":", 2)[0]
+                        else:
+                            break
+                    if _mod_prefix:
+                        _g_scope = f"{_mod_prefix}:global"
+                        if _g_scope not in _cand_scopes:
+                            _cand_scopes.append(_g_scope)
+                    _dict_recs = []
+                    for _cs in _cand_scopes:
+                        _r = self.assignments_by_scope.get((_cs, _recv.id), [])
+                        if _r:
+                            _dict_recs = _r
+                            break
+                    if _dict_recs and all(
+                        isinstance(r.value_node, ast.Dict)
+                        and bool(r.value_node.values)
+                        and all(isinstance(v, ast.Constant) for v in r.value_node.values)
+                        for r in _dict_recs
+                    ):
+                        _is_const_dict = True
+                if _is_const_dict:
+                    _default_clean = True
+                    if len(arg_values) >= 2 and arg_values[1].state != TaintState.CLEAN:
+                        _default_clean = False
+                    for _kw in getattr(node, "keywords", []):
+                        if _kw.arg == "default":
+                            _kw_tv = self.resolve_expression(_kw.value, sink, scope_id, current_lineno, visited.copy(), call_context)
+                            if _kw_tv.state != TaintState.CLEAN:
+                                _default_clean = False
+                    if _default_clean:
+                        return TaintValue(state=TaintState.CLEAN, confidence=1.0, last_operation="const_dict_lookup")
+
             fn_base = function_name.replace("builtins.", "")
             d_base = (dotted_name(node.func) or "").replace("builtins.", "")
             if fn_base in PRIMITIVE_NUMERIC_CASTS or d_base in PRIMITIVE_NUMERIC_CASTS \
@@ -43704,6 +43753,8 @@ class TaintTracker:
                 leaf = dname.rsplit(".", 1)[-1]
                 leaf_norm = leaf.lstrip("_")
                 if leaf in ("uuid4", "uuid1", "token_hex", "token_urlsafe"):
+                    return True
+                if dname in ("int", "float", "bool", "builtins.int", "builtins.float", "builtins.bool"):
                     return True
                 if leaf == "str" and len(part.args) == 1 and not part.keywords:
                     return _hole_is_safe(part.args[0], h_depth + 1)
