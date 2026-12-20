@@ -3622,6 +3622,12 @@ def _c79_markup_is_escaped_only(expr, neutralizers=None, resolve=None, depth=6,
                 and not expr.keywords
                 and all(isinstance(a, ast.Constant) for a in expr.args)):
             return _c79_markup_is_escaped_only(expr.func.value, table, resolve, depth - 1, local_call_safe, extra_numeric_names)
+        if (segment == "replace" and isinstance(expr.func, ast.Attribute)
+                and len(expr.args) == 2 and not expr.keywords
+                and _c79_markup_is_escaped_only(expr.func.value, table, resolve, depth - 1, local_call_safe, extra_numeric_names)
+                and _c79_markup_is_escaped_only(expr.args[0], table, resolve, depth - 1, local_call_safe, extra_numeric_names)
+                and _c79_markup_is_escaped_only(expr.args[1], table, resolve, depth - 1, local_call_safe, extra_numeric_names)):
+            return True
         if (segment == "format" and isinstance(expr.func, ast.Attribute)
                 and _c79_markup_is_escaped_only(expr.func.value, table, resolve, depth - 1, local_call_safe, extra_numeric_names)):
             if all(
@@ -3653,6 +3659,9 @@ def _c79_markup_is_escaped_only(expr, neutralizers=None, resolve=None, depth=6,
                     or _c79_expr_is_numeric_only(elt, resolve, depth - 1, extra_numeric_names)
                     for elt in join_arg.elts
                 )
+        if (segment == "str" and len(expr.args) == 1 and not expr.keywords):
+            return _c79_markup_is_escaped_only(
+                expr.args[0], table, resolve, depth - 1, local_call_safe, extra_numeric_names)
         if segment.lower() in CWE79_MARKUP_TRANSPARENT_WRAPPERS:
             inner = expr.args[0] if expr.args else next(
                 (kw.value for kw in expr.keywords
@@ -6117,7 +6126,7 @@ def _literal_text(node, assignments_by_scope, scope_id="", lineno=0, seen=None):
     return None
 
 
-def _c89_statement_is_literal_only(node, assignments_by_scope, scope_id="", lineno=0, seen=None):
+def _c89_statement_is_literal_only(node, assignments_by_scope, scope_id="", lineno=0, seen=None, literal_env=None):
     """True when every character of this SQL text was typed by the author.
 
     This asks about CONSTRUCTION, not about taint. `col = "id" if flag else "name"` puts `flag` into
@@ -6137,19 +6146,21 @@ def _c89_statement_is_literal_only(node, assignments_by_scope, scope_id="", line
     if isinstance(node, ast.Constant):
         return isinstance(node.value, (str, bytes))
     if isinstance(node, ast.IfExp):
-        return (_c89_statement_is_literal_only(node.body, assignments_by_scope, scope_id, lineno, seen)
-                and _c89_statement_is_literal_only(node.orelse, assignments_by_scope, scope_id, lineno, seen))
+        return (_c89_statement_is_literal_only(node.body, assignments_by_scope, scope_id, lineno, seen, literal_env)
+                and _c89_statement_is_literal_only(node.orelse, assignments_by_scope, scope_id, lineno, seen, literal_env))
     if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
-        return (_c89_statement_is_literal_only(node.left, assignments_by_scope, scope_id, lineno, seen)
-                and _c89_statement_is_literal_only(node.right, assignments_by_scope, scope_id, lineno, seen))
+        return (_c89_statement_is_literal_only(node.left, assignments_by_scope, scope_id, lineno, seen, literal_env)
+                and _c89_statement_is_literal_only(node.right, assignments_by_scope, scope_id, lineno, seen, literal_env))
     if isinstance(node, ast.JoinedStr):
         return all(_c89_statement_is_literal_only(
             value.value if isinstance(value, ast.FormattedValue) else value,
-            assignments_by_scope, scope_id, lineno, seen) for value in node.values)
+            assignments_by_scope, scope_id, lineno, seen, literal_env) for value in node.values)
     if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
-        return all(_c89_statement_is_literal_only(element, assignments_by_scope, scope_id, lineno, seen)
+        return all(_c89_statement_is_literal_only(element, assignments_by_scope, scope_id, lineno, seen, literal_env)
                    for element in node.elts)
     if isinstance(node, ast.Name):
+        if literal_env and literal_env.get(node.id):
+            return True
         key = (scope_id, node.id)
         if key in seen:
             return False
@@ -6158,7 +6169,7 @@ def _c89_statement_is_literal_only(node, assignments_by_scope, scope_id="", line
         if not records:
             return False
         return all(_c89_statement_is_literal_only(record.value_node, assignments_by_scope,
-                                                 record.scope_id, record.lineno, seen)
+                                                 record.scope_id, record.lineno, seen, literal_env)
                    for record in records)
     if isinstance(node, ast.Call):
         # The two raw-SQL wrappers are transparent: `text(t)` and `RawSQL(t, params)` give the driver
@@ -6171,8 +6182,40 @@ def _c89_statement_is_literal_only(node, assignments_by_scope, scope_id="", line
             inner = node.args[0] if node.args else None
         elif leaf == "SQL":
             inner = node.args[0] if node.args else None
+        elif leaf == "dedent" and len(node.args) == 1 and not node.keywords:
+            d_name = dotted_name(node.func) or ""
+            if d_name in ("dedent", "textwrap.dedent"):
+                return _c89_statement_is_literal_only(node.args[0], assignments_by_scope, scope_id, lineno, seen, literal_env)
+            return False
+        elif leaf == "join" and isinstance(node.func, ast.Attribute) and len(node.args) == 1 and not node.keywords:
+            if not _c89_statement_is_literal_only(node.func.value, assignments_by_scope, scope_id, lineno, seen, literal_env):
+                return False
+            join_arg = node.args[0]
+            if isinstance(join_arg, (ast.List, ast.Tuple, ast.Set)):
+                return _c89_statement_is_literal_only(join_arg, assignments_by_scope, scope_id, lineno, seen, literal_env)
+            if (isinstance(join_arg, (ast.ListComp, ast.GeneratorExp))
+                    and len(join_arg.generators) == 1
+                    and not join_arg.generators[0].ifs
+                    and not join_arg.generators[0].is_async):
+                gen = join_arg.generators[0]
+                if not _c89_statement_is_literal_only(gen.iter, assignments_by_scope, scope_id, lineno, seen, literal_env):
+                    return False
+                bound_names: list[str] = []
+                def _collect_target_names(tgt):
+                    if isinstance(tgt, ast.Name):
+                        bound_names.append(tgt.id)
+                        return True
+                    if isinstance(tgt, (ast.Tuple, ast.List)) and tgt.elts:
+                        return all(_collect_target_names(el) for el in tgt.elts)
+                    return False
+                if _collect_target_names(gen.target) and bound_names:
+                    inner_env = dict(literal_env or {})
+                    for nm in bound_names:
+                        inner_env[nm] = True
+                    return _c89_statement_is_literal_only(join_arg.elt, assignments_by_scope, scope_id, lineno, seen, inner_env)
+            return False
         elif leaf == "bindparams" and isinstance(node.func, ast.Attribute):
-            return _c89_statement_is_literal_only(node.func.value, assignments_by_scope, scope_id, lineno, seen)
+            return _c89_statement_is_literal_only(node.func.value, assignments_by_scope, scope_id, lineno, seen, literal_env)
         elif leaf == "text":
             parts = (dotted_name(node.func) or "").split(".")
             if parts[:-1] and not set(parts[:-1]) & SQLALCHEMY_TEXT_ALIASES:
@@ -6181,8 +6224,58 @@ def _c89_statement_is_literal_only(node, assignments_by_scope, scope_id="", line
                 (kw.value for kw in node.keywords if kw.arg in {"sql", "text", "statement"}), None)
         else:
             return False
-        return _c89_statement_is_literal_only(inner, assignments_by_scope, scope_id, lineno, seen)
+        return _c89_statement_is_literal_only(inner, assignments_by_scope, scope_id, lineno, seen, literal_env)
     return False
+
+
+_C22_TRAVERSAL_PROBES = ("..", "../a", "..\\a", "a/../b", "a/b", "a\\b", "a\x00b", "....//", ".\\a", "./a", "a\n../b")
+
+
+def _c22_regex_blocks_traversal(pattern: Optional[str], is_fullmatch: bool) -> bool:
+    """True only when a regex strictly anchors full input and rejects path traversal probes."""
+    if not isinstance(pattern, str) or not pattern:
+        return False
+    if not is_fullmatch:
+        if not pattern.startswith("^") or not (pattern.endswith("$") or pattern.endswith("\\Z")):
+            return False
+    try:
+        compiled = re.compile(pattern)
+    except re.error:
+        return False
+    matcher = compiled.fullmatch if is_fullmatch else compiled.match
+    for probe in _C22_TRAVERSAL_PROBES:
+        if matcher(probe) is not None:
+            return False
+    return True
+
+
+def _c22_resolve_regex_call(call_node: ast.Call, assignments_by_scope=None, scope_id: str = "", lineno: int = 0):
+    """Return (pattern_str_or_None, is_fullmatch, target_node) for re/compiled match/fullmatch."""
+    if not isinstance(call_node, ast.Call) or not isinstance(call_node.func, ast.Attribute):
+        return None, False, None
+    leaf = call_node.func.attr
+    if leaf not in ("match", "fullmatch"):
+        return None, False, None
+    is_full = (leaf == "fullmatch")
+    recv_name = dotted_name(call_node.func.value) or ""
+    pat_node = None
+    target_node = None
+    if recv_name in ("re", "regex"):
+        if len(call_node.args) >= 2:
+            pat_node, target_node = call_node.args[0], call_node.args[1]
+        else:
+            pat_node = call_node.args[0] if call_node.args else next((kw.value for kw in call_node.keywords if kw.arg == "pattern"), None)
+            target_node = next((kw.value for kw in call_node.keywords if kw.arg == "string"), None)
+    else:
+        target_node = call_node.args[0] if call_node.args else next((kw.value for kw in call_node.keywords if kw.arg == "string"), None)
+        if assignments_by_scope is not None and recv_name:
+            recs = _assignment_records(assignments_by_scope, recv_name.split(".")[-1], scope_id, lineno)
+            if recs:
+                last_val = recs[-1].value_node
+                if isinstance(last_val, ast.Call) and (dotted_name(last_val.func) or "").rsplit(".", 1)[-1] == "compile":
+                    pat_node = last_val.args[0] if last_val.args else next((kw.value for kw in last_val.keywords if kw.arg == "pattern"), None)
+    pat_val = pat_node.value if isinstance(pat_node, ast.Constant) and isinstance(pat_node.value, str) else None
+    return pat_val, is_full, target_node
 
 
 def _c89_argument_is_a_statement_object(node, assignments_by_scope, scope_id="", lineno=0, seen=None):
@@ -25138,12 +25231,12 @@ class TaintTracker:
                     pairs.append((target_name, base_arg))
             elif isinstance(test_node.func, ast.Attribute) and test_node.func.attr == "fullmatch":
                 # re.fullmatch(pattern, var) or compiled_pattern.fullmatch(var):
-                # a full-match anchor constrains var to a safe character class.
-                base_name = dotted_name(test_node.func.value)
-                if base_name == "re" and len(test_node.args) >= 2 and isinstance(test_node.args[1], ast.Name):
-                    pairs.append((test_node.args[1].id, None))
-                elif base_name != "re" and len(test_node.args) >= 1 and isinstance(test_node.args[0], ast.Name):
-                    pairs.append((test_node.args[0].id, None))
+                # only trust the pattern as a CWE-22 containment guard if it strictly blocks traversal.
+                pat_val, is_full, target_node = _c22_resolve_regex_call(
+                    test_node, getattr(self, "assignments_by_scope", None), "", getattr(test_node, "lineno", 0)
+                )
+                if isinstance(target_node, ast.Name) and _c22_regex_blocks_traversal(pat_val, is_full):
+                    pairs.append((target_node.id, None))
             elif isinstance(test_node.func, ast.Attribute) and test_node.func.attr == "startswith":
                 # Static prefix guard: unwrap str(x) / os.fspath(x); path prefixes starting with "/"
                 # must end with a directory separator ("/" or "\") to block sibling-dir bypasses.
@@ -25849,22 +25942,18 @@ class TaintTracker:
             return [(target_name, EARLY_EXIT_ALL_INJECTION_CWES)] if target_name else []
 
         if leaf in ("match", "fullmatch") and isinstance(expr.func, ast.Attribute):
-            recv_name = dotted_name(expr.func.value) or ""
-            pat_node = None
-            target_node = None
-            if recv_name in ("re", "regex"):
-                if len(expr.args) >= 2:
-                    pat_node, target_node = expr.args[0], expr.args[1]
-                else:
-                    pat_node = expr.args[0] if expr.args else next((kw.value for kw in expr.keywords if kw.arg == "pattern"), None)
-                    target_node = next((kw.value for kw in expr.keywords if kw.arg == "string"), None)
-            else:
-                target_node = expr.args[0] if expr.args else next((kw.value for kw in expr.keywords if kw.arg == "string"), None)
-            if isinstance(pat_node, ast.Constant) and isinstance(pat_node.value, str):
-                if pat_node.value.strip("^$") in ("", ".*", ".+", "[\\s\\S]*", "[\\s\\S]+"):
-                    return []
+            pat_val, is_full, target_node = _c22_resolve_regex_call(
+                expr, getattr(self, "assignments_by_scope", None), "", getattr(expr, "lineno", 0)
+            )
+            if isinstance(pat_val, str) and pat_val.strip("^$") in ("", ".*", ".+", "[\\s\\S]*", "[\\s\\S]+"):
+                return []
             target_name = dotted_name(target_node) if isinstance(target_node, (ast.Name, ast.Attribute)) else None
-            return [(target_name, EARLY_EXIT_ALL_INJECTION_CWES)] if target_name else []
+            if not target_name:
+                return []
+            if _c22_regex_blocks_traversal(pat_val, is_full):
+                return [(target_name, EARLY_EXIT_ALL_INJECTION_CWES)]
+            safe_non_c22 = tuple(c for c in EARLY_EXIT_ALL_INJECTION_CWES if c != "CWE-22")
+            return [(target_name, safe_non_c22)] if safe_non_c22 else []
 
         url_validators = (
             "is_safe_url", "validate_url", "check_domain_allowlist", "is_allowed_domain",
@@ -32892,6 +32981,7 @@ class TaintTracker:
             _c79_resolve = lambda nm: self._c22_path_expression(ast.Name(id=nm), table, node.lineno) if nm in table else None
             _c79_local_safe = lambda c: self._c79_local_helper_escapes_items(c, tree)
             if (self._c79_django_safe_markup_expr(raw_arg, node.lineno, tree)
+                    or self._c79_var_escaped_with_static_replaces(raw_arg, node.lineno, tree)
                     or _c79_markup_is_escaped_only(raw_arg, resolve=_c79_resolve, local_call_safe=_c79_local_safe)
                     or _c79_markup_is_escaped_only(value, resolve=_c79_resolve, local_call_safe=_c79_local_safe)):
                 continue
@@ -32902,6 +32992,89 @@ class TaintTracker:
                 "CWE-79: Unescaped dynamic content marked safe or rendered directly in HTTP "
                 "response",
                 "XSS_HTML_RESPONSE", reuse_existing=True)
+
+    @staticmethod
+    def _c79_var_escaped_with_static_replaces(expr: Optional[ast.AST], lineno: int, tree: Optional[ast.AST]) -> bool:
+        """True when `mark_safe(var)` receives a variable initialized via HTML escape() and
+        only transformed with `.replace(old, new)` using string literals or loop vars drawn
+        from constant literal collections (no concatenation/re-injection after escape)."""
+        if not isinstance(expr, ast.Name) or tree is None:
+            return False
+        name = expr.id
+        encl_fn = None
+        cur = getattr(expr, "parent", None)
+        while cur is not None:
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                encl_fn = cur
+                break
+            cur = getattr(cur, "parent", None)
+        if encl_fn is None:
+            return False
+        # Map loop variables bound by `for v in (lit1, lit2, ...)` inside encl_fn.
+        const_for_vars: set[str] = set()
+        for sub in ast.walk(encl_fn):
+            if isinstance(sub, ast.For) and isinstance(sub.target, ast.Name):
+                if isinstance(sub.iter, (ast.Tuple, ast.List, ast.Set)) and sub.iter.elts and all(
+                    isinstance(e, ast.Constant) and isinstance(e.value, str) for e in sub.iter.elts
+                ):
+                    const_for_vars.add(sub.target.id)
+
+        def _is_static_or_const_for_expr(node: ast.AST) -> bool:
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                return True
+            if isinstance(node, ast.Name) and node.id in const_for_vars:
+                return True
+            if isinstance(node, ast.JoinedStr):
+                return all(
+                    _is_static_or_const_for_expr(v.value) if isinstance(v, ast.FormattedValue)
+                    else (isinstance(v, ast.Constant) and isinstance(v.value, str))
+                    for v in node.values
+                )
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+                return _is_static_or_const_for_expr(node.left) and _is_static_or_const_for_expr(node.right)
+            return False
+
+        def _is_escape_init(node: ast.AST) -> bool:
+            cur_n = node
+            if (isinstance(cur_n, ast.Call) and isinstance(cur_n.func, ast.Name)
+                    and cur_n.func.id == "str" and len(cur_n.args) == 1 and not cur_n.keywords):
+                cur_n = cur_n.args[0]
+            if isinstance(cur_n, ast.Call):
+                seg = _c79_markup_segment(cur_n.func)
+                if seg in {"escape", "escapejs", "conditional_escape"}:
+                    return True
+            return False
+
+        writes: list[tuple[int, str, Optional[ast.AST]]] = []
+        for sub in ast.walk(encl_fn):
+            if isinstance(sub, ast.Assign):
+                if any(isinstance(t, ast.Name) and t.id == name for t in sub.targets):
+                    writes.append((getattr(sub, "lineno", 0), "assign", sub.value))
+            elif isinstance(sub, ast.AnnAssign):
+                if isinstance(sub.target, ast.Name) and sub.target.id == name and sub.value is not None:
+                    writes.append((getattr(sub, "lineno", 0), "assign", sub.value))
+            elif isinstance(sub, ast.AugAssign):
+                if isinstance(sub.target, ast.Name) and sub.target.id == name:
+                    writes.append((getattr(sub, "lineno", 0), "augassign", sub.value))
+        prior = sorted((w for w in writes if w[0] < lineno), key=lambda w: w[0])
+        if not prior:
+            return False
+        if prior[0][1] != "assign" or prior[0][2] is None or not _is_escape_init(prior[0][2]):
+            return False
+        for _, kind, val in prior[1:]:
+            if kind != "assign" or val is None:
+                return False
+            if (isinstance(val, ast.Call)
+                    and isinstance(val.func, ast.Attribute)
+                    and val.func.attr == "replace"
+                    and isinstance(val.func.value, ast.Name)
+                    and val.func.value.id == name
+                    and len(val.args) == 2 and not val.keywords
+                    and _is_static_or_const_for_expr(val.args[0])
+                    and _is_static_or_const_for_expr(val.args[1])):
+                continue
+            return False
+        return True
 
     def _c79_django_safe_markup_expr(self, expr: Optional[ast.AST], lineno: int, tree: Optional[ast.AST] = None) -> bool:
         """True in clean-default for Django-internal safe markup passed to `mark_safe` / `SafeString`:
@@ -35469,6 +35642,7 @@ class TaintTracker:
                 continue
             _hk_scope = self._node_enclosing_scope(node)
             if all(self._c89_is_safe_internal_ddl_or_metadata(part, tree, node.lineno, table)
+                   or self._c89_is_db_internal_state_restore(part, tree, _hk_scope, node.lineno)
                    or self._c89_interpolated_holes_are_safe_quoted_or_orm(part, _hk_scope, node.lineno)
                    or self._cwe89_is_sqlalchemy_orm_or_helper_call(node, part, _hk_scope, node.lineno)
                    for part in candidates):
@@ -35705,6 +35879,8 @@ class TaintTracker:
                 continue
             if self._c89_text_is_internal_ddl_no_http(statement, _st_scope, node.lineno):
                 continue
+            if self._c89_is_db_internal_state_restore(statement, tree, _st_scope, node.lineno):
+                continue
             if self._c89_is_internal_db_or_sdk_query_builder(statement, _st_scope, node.lineno):
                 continue
             if self._blindspot_line_suppressed(source_lines, node):
@@ -35864,6 +36040,194 @@ class TaintTracker:
             ):
                 return True
         return False
+
+    def _c89_is_db_internal_state_restore(self, statement: ast.AST, tree: Optional[ast.AST],
+                                          scope_id: str, lineno: int) -> bool:
+        """True for restoring DB-internal session/pragma state (e.g. session_replication_role,
+        foreign_keys) solely from `self._attr` populated by a constant SHOW/PRAGMA scalar query."""
+        if self.audit_all or statement is None or tree is None:
+            return False
+        if isinstance(statement, ast.Call) and self._c89_is_sqlalchemy_text(statement.func):
+            inner = statement.args[0] if statement.args else next(
+                (kw.value for kw in statement.keywords if kw.arg in ("sql", "text", "statement")), None
+            )
+            if inner is None:
+                return False
+            statement = inner
+        template_parts: list[str] = []
+        holes: list[ast.AST] = []
+        if isinstance(statement, ast.JoinedStr):
+            for p in statement.values:
+                if isinstance(p, ast.Constant) and isinstance(p.value, str):
+                    template_parts.append(p.value)
+                elif isinstance(p, ast.FormattedValue):
+                    template_parts.append("{}")
+                    holes.append(p.value)
+        elif isinstance(statement, ast.BinOp) and isinstance(statement.op, ast.Mod):
+            if isinstance(statement.left, ast.Constant) and isinstance(statement.left.value, str):
+                template_parts.append(statement.left.value.replace("%s", "{}"))
+            holes.append(statement.right)
+        elif (isinstance(statement, ast.Call) and isinstance(statement.func, ast.Attribute)
+                and statement.func.attr == "format"
+                and isinstance(statement.func.value, ast.Constant)
+                and isinstance(statement.func.value.value, str)):
+            template_parts.append(statement.func.value.value)
+            holes.extend(statement.args)
+        else:
+            return False
+        if len(holes) != 1:
+            return False
+        tpl = "".join(template_parts).strip()
+        m_set = re.match(r"^SET\s+(session_replication_role)\s*=\s*'\{\}'\s*;?$", tpl, re.IGNORECASE)
+        m_pragma = re.match(r"^PRAGMA\s+(foreign_keys)\s*=\s*\{\}\s*;?$", tpl, re.IGNORECASE)
+        if not (m_set or m_pragma):
+            return False
+        expected_param = (m_set or m_pragma).group(1).lower()
+        hole = holes[0]
+        if self._expr_has_untrusted_http_cli_taint(hole, scope_id, lineno) or self._c78_expr_has_request_taint(hole):
+            return False
+        # Resolve one local variable step: `initial_state = self._initial_fk_state or "origin"`.
+        if isinstance(hole, ast.Name):
+            local_val = None
+            if scope_id:
+                recs = _assignment_records(self.assignments_by_scope, hole.id, scope_id, lineno)
+                prior = [r for r in recs if r.lineno < lineno and r.value_node is not None]
+                if prior:
+                    local_val = prior[-1].value_node
+            if local_val is None:
+                best_ln = -1
+                for node_fn in ast.walk(tree):
+                    if isinstance(node_fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        s_fn = getattr(node_fn, "lineno", 0)
+                        e_fn = getattr(node_fn, "end_lineno", s_fn)
+                        if s_fn <= lineno <= e_fn:
+                            for st in ast.walk(node_fn):
+                                if isinstance(st, ast.Assign) and st.lineno < lineno and st.lineno >= best_ln:
+                                    if any(isinstance(t, ast.Name) and t.id == hole.id for t in st.targets):
+                                        local_val = st.value
+                                        best_ln = st.lineno
+                            break
+            if local_val is None:
+                return False
+            hole = local_val
+        attr_name = None
+        if isinstance(hole, ast.BoolOp) and isinstance(hole.op, ast.Or) and len(hole.values) == 2:
+            left, right = hole.values
+            if (isinstance(right, ast.Constant) and isinstance(right.value, str)
+                    and isinstance(left, ast.Attribute) and isinstance(left.value, ast.Name)
+                    and left.value.id == "self"):
+                attr_name = left.attr
+        elif isinstance(hole, ast.Attribute) and isinstance(hole.value, ast.Name) and hole.value.id == "self":
+            attr_name = hole.attr
+        if not attr_name:
+            return False
+        # Find enclosing class node and verify EVERY assignment to `self.<attr_name>` is None/const or SHOW/PRAGMA scalar.
+        encl_cls = None
+        for node_c in ast.walk(tree):
+            if isinstance(node_c, ast.ClassDef):
+                s = getattr(node_c, "lineno", 0)
+                e = getattr(node_c, "end_lineno", s)
+                if s <= lineno <= e:
+                    encl_cls = node_c
+                    break
+        if encl_cls is None:
+            return False
+        saw_show_pragma = False
+        expected_show_re = re.compile(rf"^\s*(?:SHOW|PRAGMA)\s+{re.escape(expected_param)}\s*;?\s*$", re.IGNORECASE)
+        for sub in ast.walk(encl_cls):
+            val = None
+            if isinstance(sub, ast.Assign):
+                if any(isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name)
+                       and t.value.id == "self" and t.attr == attr_name for t in sub.targets):
+                    val = sub.value
+            elif isinstance(sub, ast.AnnAssign):
+                if (isinstance(sub.target, ast.Attribute) and isinstance(sub.target.value, ast.Name)
+                        and sub.target.value.id == "self" and sub.target.attr == attr_name and sub.value is not None):
+                    val = sub.value
+            if val is None:
+                continue
+            if isinstance(val, ast.Constant) and (val.value is None or isinstance(val.value, str)):
+                continue
+            if (isinstance(val, ast.Call) and isinstance(val.func, ast.Attribute)
+                    and val.func.attr == "scalar"
+                    and isinstance(val.func.value, ast.Call)
+                    and isinstance(val.func.value.func, ast.Attribute)
+                    and val.func.value.func.attr == "execute"
+                    and val.func.value.args):
+                exec_arg = val.func.value.args[0]
+                if (isinstance(exec_arg, ast.Call) and self._c89_is_sqlalchemy_text(exec_arg.func)
+                        and exec_arg.args and isinstance(exec_arg.args[0], ast.Constant)
+                        and isinstance(exec_arg.args[0].value, str)
+                        and expected_show_re.match(exec_arg.args[0].value)):
+                    saw_show_pragma = True
+                    continue
+            return False
+        return saw_show_pragma
+
+    def _c79_xml_template_is_auto_escaped_safe(self, call_node: ast.Call, template_name: str,
+                                               mod_name: str, scope_id: str, lineno: int) -> bool:
+        """True when a `.xml` template exists on disk, does not disable autoescape, and every
+        `|safe` / `Markup(...)` variable in it receives a strictly hardcoded literal kwarg."""
+        if not template_name or not template_name.lower().endswith(".xml"):
+            return False
+        py_path = (self.file_paths.get(mod_name, "") or "").strip()
+        if not py_path:
+            return False
+        cur_dir = os.path.dirname(os.path.abspath(py_path))
+        tpl_path = None
+        for _ in range(4):
+            cand = os.path.join(cur_dir, "templates", template_name)
+            if os.path.isfile(cand):
+                tpl_path = cand
+                break
+            parent = os.path.dirname(cur_dir)
+            if parent == cur_dir:
+                break
+            cur_dir = parent
+        if tpl_path is None:
+            return False
+        try:
+            with open(tpl_path, "r", encoding="utf-8", errors="replace") as fh:
+                tpl_text = fh.read(262144)
+        except OSError:
+            return False
+        if re.search(r"\{%-?\s*autoescape\s+false\b", tpl_text, re.IGNORECASE):
+            return False
+        kw_map = {kw.arg: kw.value for kw in call_node.keywords if kw.arg}
+        # Reject **kwargs unpacking because an unknown variable could bypass |safe check.
+        if any(kw.arg is None for kw in call_node.keywords):
+            return False
+
+        def _expr_is_hardcoded_str(node: ast.AST, seen: Optional[set] = None) -> bool:
+            if node is None:
+                return False
+            seen = seen if seen is not None else set()
+            if isinstance(node, ast.Constant):
+                return isinstance(node.value, (str, int, float, bool)) or node.value is None
+            if isinstance(node, ast.IfExp):
+                return _expr_is_hardcoded_str(node.body, seen) and _expr_is_hardcoded_str(node.orelse, seen)
+            if isinstance(node, ast.Name):
+                if node.id in seen:
+                    return False
+                recs = _assignment_records(self.assignments_by_scope, node.id, scope_id, lineno)
+                prior = [r for r in recs if r.lineno < lineno and r.value_node is not None]
+                if not prior:
+                    return False
+                nxt_seen = seen | {node.id}
+                return all(_expr_is_hardcoded_str(r.value_node, nxt_seen) for r in prior)
+            return False
+
+        for expr_txt in re.findall(r"\{\{(.*?)\}\}", tpl_text, re.DOTALL):
+            if re.search(r"\|\s*safe\b|\bMarkup\s*\(", expr_txt):
+                m_id = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)", expr_txt)
+                if not m_id:
+                    return False
+                var_name = m_id.group(1)
+                if var_name not in kw_map:
+                    return False
+                if not _expr_is_hardcoded_str(kw_map[var_name]):
+                    return False
+        return True
 
     def _c89_text_is_internal_ddl_no_http(self, statement: ast.AST, scope_id: str, lineno: int) -> bool:
         """True for DDL / schema-migration `text(...)` whose interpolated holes carry no HTTP
@@ -46371,7 +46735,15 @@ class TaintTracker:
                                 flagged = True
                                 break
                         if flagged:
-                            _emit79(node, mod_name, scope_id, "UNESCAPED_TEMPLATE_EXTENSION")
+                            _xml_safe = False
+                            _cands79 = list(_template_candidates(t_arg, scope_id, lineno))
+                            if _cands79 and all(
+                                self._c79_xml_template_is_auto_escaped_safe(node, c, mod_name, scope_id, lineno)
+                                for c in _cands79
+                            ):
+                                _xml_safe = True
+                            if not _xml_safe:
+                                _emit79(node, mod_name, scope_id, "UNESCAPED_TEMPLATE_EXTENSION")
 
     def _c22_is_static_repo_literal_join(self, expr: ast.AST, scope_id: str = "", lineno: int = 0) -> bool:
         """True when the path derives from os.path.join(...) or Path(...) / ... where:
@@ -48469,7 +48841,8 @@ class TaintTracker:
                         # every value leaving as a bound parameter.
                         or _statement_object7(query_arg, scope_id, lineno)
                         or self._cwe89_dynamic_parts_are_trusted_self_attrs(query_arg, scope_id, lineno)
-                        or self._cwe89_is_sqlalchemy_orm_or_helper_call(node, query_arg, scope_id, lineno))
+                        or self._cwe89_is_sqlalchemy_orm_or_helper_call(node, query_arg, scope_id, lineno)
+                        or self._c89_is_db_internal_state_restore(query_arg, tree, scope_id, lineno))
 
                 # CWE-502: a payload that is a literal, or bytes read from a literal
                 # path, cannot carry attacker-controlled pickle/yaml structure.
@@ -50861,7 +51234,8 @@ class TaintTracker:
                             has_context = len(node.args) > 1 or any(kw.arg not in {"template_name_or_list", "template"} for kw in node.keywords)
                             _allow_dynamic_tpl = bool(self.audit_all or _tpl_lit79 is not None)
                             if _allow_dynamic_tpl and not is_html and not _is_plain_txt79 and has_context:
-                                _add_finding(node, mod_name, scope_id, "UNESCAPED_TEMPLATE_EXTENSION", cwe="CWE-79", category="CROSS_SITE_SCRIPTING")
+                                if not (_tpl_lit79 and self._c79_xml_template_is_auto_escaped_safe(node, _tpl_lit79, mod_name, scope_id, lineno)):
+                                    _add_finding(node, mod_name, scope_id, "UNESCAPED_TEMPLATE_EXTENSION", cwe="CWE-79", category="CROSS_SITE_SCRIPTING")
 
                 if call_names & {"format_html", "django.utils.html.format_html"} or any(name.endswith(".format_html") for name in call_names):
                     fmt_arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg in {"format_string", "format_str"}), None)

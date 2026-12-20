@@ -377,7 +377,7 @@ class _Translator:
                 return _pos(node, ast.AnnAssign(
                     target=target, annotation=self._unwrap_type(annotation),
                     value=self._expression(right, _LOAD) if right is not None else None,
-                    simple=1))
+                    simple=1 if isinstance(target, ast.Name) else 0))
         if left is None or right is None:
             return self._pass(node)
         # `a = b = value` nests: tree-sitter puts the rest of the chain in `right`.
@@ -616,7 +616,7 @@ class _Translator:
         return _pos(node, ast.Continue())
 
     def _pass_stmt(self, node):
-        return self._pass(node)
+        return _pos(node, ast.Pass())
 
     def _raise(self, node):
         cause_node = node.child_by_field_name("cause")
@@ -741,7 +741,8 @@ class _Translator:
         if alias is None and len(parts) > 1:
             alias = parts[-1]
         name = _text(alias).strip() if alias is not None else ""
-        return _pos(node, ast.MatchAs(pattern=self._pattern(inner), name=name or None))
+        return _pos(node, ast.MatchAs(pattern=self._pattern(inner),
+                                      name=None if not name or name == "_" else name))
 
     def _pattern_mapping(self, node) -> ast.AST:
         keys: List[ast.AST] = []
@@ -791,7 +792,8 @@ class _Translator:
                                          kwd_attrs=kwd_attrs, kwd_patterns=kwd_patterns))
 
     def _pattern_capture(self, node) -> ast.AST:
-        return _pos(node, ast.MatchAs(name=_text(node).strip() or None))
+        name = _text(node).strip()
+        return _pos(node, ast.MatchAs(name=None if not name or name == "_" else name))
 
     def _pattern_wildcard(self, node) -> ast.AST:
         return _pos(node, ast.MatchAs())
@@ -1076,6 +1078,9 @@ class _Translator:
         else:
             op = _UNOP.get(self._operator_token(node), ast.USub)()
         return _pos(node, ast.UnaryOp(op=op, operand=self._expression(argument, _LOAD)))
+
+    def _ellipsis(self, node, ctx):
+        return _pos(node, ast.Constant(value=Ellipsis))
 
     def _constant(self, node, ctx):
         try:
@@ -1380,6 +1385,7 @@ class _Translator:
         "false": _constant,
         "none": _constant,
         "imaginary": _constant,
+        "ellipsis": _ellipsis,
         "list": _list,
         "tuple": _tuple,
         "set": _set,

@@ -139,6 +139,7 @@ HYGIENE_AUDIT_CWES = frozenset({
     "CWE-352", "CWE-353", "CWE-829",
     "CWE-614", "CWE-1004", "CWE-1275",
     "CWE-770", "CWE-200", "CWE-328", "CWE-276", "CWE-330", "CWE-1188",
+    "CWE-668",
 })
 # Exploitable findings that survive every default floor: open redirect, XML entity expansion, disabled
 # template autoescape, insecure cipher mode, and any REACHABLE dependency advisory.
@@ -156,7 +157,8 @@ EXTRA_NON_PRODUCTION_DIRS = frozenset({"cookbook", "docs", "doc", "demos", "demo
                                        "api-docs", "api_docs", "swagger", "openapi",
                                        "docs_src", "hacking", "dev", "devscripts",
                                        "contributing-docs", ".github", "conformance",
-                                       "ci", "release", "releases"})
+                                       "ci", "release", "releases",
+                                       ".semgrep", ".codeql", ".bandit"})
 _NON_PROD_ENV_FILENAMES = frozenset({".env.test", ".env.example", ".env.sample", ".env.template", ".env.dist"})
 _NON_PROD_ENV_SUFFIXES = (".test", ".example", ".sample", ".template", ".dist")
 # Third-party vendored / auto-generated trees, opt back in with --include-vendor.
@@ -1754,7 +1756,8 @@ def _is_reachable_sca(finding):
 
 def _clean_default_keep(finding, hold_hygiene=True, hold_unreachable=True,
                         min_severity=CLEAN_DEFAULT_MIN_SEVERITY,
-                        min_confidence=CLEAN_DEFAULT_MIN_CONFIDENCE):
+                        min_confidence=CLEAN_DEFAULT_MIN_CONFIDENCE,
+                        lift_sca_reachability_floor=False):
     """True when a finding survives the clean-default report floor. Detection is never consulted.
 
     The four dimensions are parameterised so one composable opt-in flag lifts only its own block
@@ -1768,6 +1771,8 @@ def _clean_default_keep(finding, hold_hygiene=True, hold_unreachable=True,
     sev_floor = SEVERITY_ORDER[str(min_severity).upper()]
     conf_floor = CONFIDENCE_ORDER[str(min_confidence).upper()]
     conf_ok = CONFIDENCE_ORDER.get(confidence, 2) >= conf_floor
+    if lift_sca_reachability_floor and _is_sca_finding(finding):
+        return SEVERITY_ORDER.get(severity, 0) >= sev_floor
     if hold_unreachable and _is_unreachable_sca(finding):
         return False
     if conf_ok and sev_floor <= SEVERITY_ORDER["HIGH"] and (
@@ -1788,16 +1793,20 @@ def _apply_clean_default(findings, args=None):
     Composable opt-in flags lift only their own dimension: --include-hygiene shows hygiene rows,
     --include-unreachable shows dormant SCA, --min-severity moves the severity floor. The HIGH
     confidence floor stays put unless a full-lift flag (--min-confidence/--all/...) switched mode.
+    When `--scope sca` is explicitly requested (so full Python scanning is off), lift the
+    unreachable/LOW-confidence SCA block so manifest advisories are not silently hidden.
     """
     hold_hygiene = not bool(getattr(args, "include_hygiene", False))
-    hold_unreachable = not bool(getattr(args, "include_unreachable", False))
+    sca_scope_only = getattr(args, "scope", "all") == "sca"
+    hold_unreachable = not bool(getattr(args, "include_unreachable", False)) and not sca_scope_only
     min_severity = getattr(args, "min_severity", None) or CLEAN_DEFAULT_MIN_SEVERITY
     kept, held = [], []
     for finding in findings:
         (kept if _clean_default_keep(finding, hold_hygiene=hold_hygiene,
                                      hold_unreachable=hold_unreachable,
                                      min_severity=min_severity,
-                                     min_confidence=CLEAN_DEFAULT_MIN_CONFIDENCE) else held).append(finding)
+                                     min_confidence=CLEAN_DEFAULT_MIN_CONFIDENCE,
+                                     lift_sca_reachability_floor=sca_scope_only) else held).append(finding)
     return kept, held
 
 
@@ -3244,11 +3253,30 @@ def _scan(args):
             audit_secret_files,
         )
         sca_findings = audit_sca_files(manifests)
+        sca_reachability_mode = "full_scan"
         if sca_findings:
-            # The import walk is paid for only when a vulnerable pin exists, so a Python-only tree
-            # -- every latency gate's workload -- does no extra work at all.
-            sca_roots, sca_root_hits = _imported_root_index(tracker, files=files)
-            tag_reachability(sca_findings, sca_roots, root_hits=sca_root_hits)
+            if scope == "sca" and tracker is None and not files:
+                # Lightweight import-only reachability when --scope sca skips full Python analysis.
+                sca_reachability_mode = "import_only_sca_scope"
+                sca_py_files = {}
+                try:
+                    sca_py_files = _collect_files(
+                        args.path, exclude_patterns=exclude_patterns,
+                        config_excludes=config_excludes,
+                        skip_non_production=skip_non_production,
+                        skip_vendor=skip_vendor,
+                    )
+                except (OSError, ValueError):
+                    sca_py_files = {}
+                sca_roots, sca_root_hits = _imported_root_index(None, files=sca_py_files)
+                tag_reachability(sca_findings, sca_roots, root_hits=sca_root_hits)
+                print("Note: --scope sca used import-only reachability; manifest advisories are shown "
+                      "without clean-default unreachable suppression.", file=sys.stderr)
+            else:
+                # The import walk is paid for only when a vulnerable pin exists, so a Python-only tree
+                # -- every latency gate's workload -- does no extra work at all.
+                sca_roots, sca_root_hits = _imported_root_index(tracker, files=files)
+                tag_reachability(sca_findings, sca_roots, root_hits=sca_root_hits)
         findings = _merge_findings(
             ast_findings,
             template_findings,
@@ -3472,6 +3500,7 @@ def _scan(args):
             "duration_ms": round(duration_ms, 2),
             "findings_by_scope": _scope_breakdown(findings, aux_scopes),
             "findings": findings,
+            "sca_reachability_mode": sca_reachability_mode,
             "sca_fix_plan": _sca_fix_plan(findings),
         }, indent=2) + "\n"
         out_path = getattr(args, "output_path", None)
