@@ -9229,7 +9229,7 @@ class TaintTracker:
                 or "get_data" in _cl
                 or bool(set(_bs_file.replace("\\", "/").lower().split("/")[:-1]) & self.CWE117_PARAM_SOURCE_PACKAGES)
             )
-            _run_c601 = bool(_cl & _BS_REDIRECT_LEAVES_LOWER)
+            _run_c601 = bool(_cl & _BS_REDIRECT_LEAVES_LOWER) or any("headers" in _ln and "location" in _ln.lower() for _ln in _bs_lines)
             _run_c319 = _bs_facts.has_http_scheme_str and (bool(_cl & _BS_TRANSPORT_LEAVES_LOWER) or "urllib" in _cr)
             _run_c79j = bool(_cl & _BS_JINJA_LEAVES_LOWER)
             _run_c89h = bool(_cl & _BS_HOOK_QUERY_LEAVES)
@@ -25145,17 +25145,32 @@ class TaintTracker:
                 elif base_name != "re" and len(test_node.args) >= 1 and isinstance(test_node.args[0], ast.Name):
                     pairs.append((test_node.args[0].id, None))
             elif isinstance(test_node.func, ast.Attribute) and test_node.func.attr == "startswith":
-                # Static prefix guard: if url.startswith("https://trusted.domain.com/")
-                target_name = dotted_name(test_node.func.value) or (test_node.func.value.id if isinstance(test_node.func.value, ast.Name) else None)
+                # Static prefix guard: unwrap str(x) / os.fspath(x); path prefixes starting with "/"
+                # must end with a directory separator ("/" or "\") to block sibling-dir bypasses.
+                _sw_recv = test_node.func.value
+                if (
+                    isinstance(_sw_recv, ast.Call)
+                    and len(_sw_recv.args) == 1
+                    and dotted_name(_sw_recv.func) in ("str", "os.fspath")
+                ):
+                    _sw_recv = _sw_recv.args[0]
+                target_name = dotted_name(_sw_recv) or (_sw_recv.id if isinstance(_sw_recv, ast.Name) else None)
                 if target_name and test_node.args:
+                    def _is_safe_static_prefix(_val: str) -> bool:
+                        if _val.startswith(("http://", "https://")):
+                            return True
+                        if _val.startswith("/") and _val.endswith(("/", "\\")):
+                            return True
+                        return False
                     prefix_arg = test_node.args[0]
                     is_safe_prefix = False
                     if isinstance(prefix_arg, ast.Constant) and isinstance(prefix_arg.value, str):
-                        if prefix_arg.value.startswith(("http://", "https://", "/")):
-                            is_safe_prefix = True
-                    elif isinstance(prefix_arg, (ast.Tuple, ast.List)):
-                        if any(isinstance(e, ast.Constant) and isinstance(e.value, str) and e.value.startswith(("http://", "https://", "/")) for e in prefix_arg.elts):
-                            is_safe_prefix = True
+                        is_safe_prefix = _is_safe_static_prefix(prefix_arg.value)
+                    elif isinstance(prefix_arg, (ast.Tuple, ast.List)) and prefix_arg.elts:
+                        is_safe_prefix = all(
+                            isinstance(e, ast.Constant) and isinstance(e.value, str) and _is_safe_static_prefix(e.value)
+                            for e in prefix_arg.elts
+                        )
                     if is_safe_prefix:
                         pairs.append((target_name, None))
             else:
@@ -27631,16 +27646,32 @@ class TaintTracker:
                     return TaintValue(state=TaintState.UNKNOWN, source_id=first_u.source_id, confidence=0.50, path=[*first_u.path, f"{file_name}:format()"], last_operation="format")
                 return TaintValue(state=TaintState.CLEAN, confidence=1.0, last_operation="format")
 
-            # Path constructor (Path or pathlib.Path)
-            if function_name in ("Path", "pathlib.Path"):
+            # Path constructor (Path or pathlib.Path) ? check ALL positional segments
+            if function_name in ("Path", "pathlib.Path", "PosixPath", "pathlib.PosixPath", "WindowsPath", "pathlib.WindowsPath", "PurePath", "pathlib.PurePath"):
                 if node.args:
-                    arg_taint = self.resolve_expression(node.args[0], sink, scope_id, current_lineno, visited.copy(), call_context)
-                    if arg_taint.state == TaintState.TAINTED:
-                        return TaintValue(state=TaintState.TAINTED, source_id=arg_taint.source_id, confidence=arg_taint.confidence, path=[*arg_taint.path, f"{file_name}:Path()"], last_operation="path_construct")
-                    elif arg_taint.state == TaintState.UNKNOWN:
-                        return TaintValue(state=TaintState.UNKNOWN, source_id=arg_taint.source_id, confidence=0.50, path=[*arg_taint.path, f"{file_name}:Path()"], last_operation="path_construct")
-                    else:
-                        return TaintValue(state=TaintState.CLEAN, confidence=1.0, last_operation="path_construct")
+                    _p_tainted = [a for a in arg_values if a.state == TaintState.TAINTED]
+                    if _p_tainted:
+                        _best = max(_p_tainted, key=lambda a: a.confidence)
+                        return TaintValue(
+                            state=TaintState.TAINTED,
+                            source_id=_best.source_id,
+                            confidence=_best.confidence,
+                            path=[*_best.path, f"{file_name}:Path()"],
+                            last_operation="path_construct",
+                            proof_nodes=list(_best.proof_nodes),
+                            proof_edges=list(_best.proof_edges),
+                        )
+                    _p_unknown = [a for a in arg_values if a.state == TaintState.UNKNOWN]
+                    if _p_unknown:
+                        _first_u = _p_unknown[0]
+                        return TaintValue(
+                            state=TaintState.UNKNOWN,
+                            source_id=_first_u.source_id,
+                            confidence=0.50,
+                            path=[*_first_u.path, f"{file_name}:Path()"],
+                            last_operation="path_construct",
+                        )
+                    return TaintValue(state=TaintState.CLEAN, confidence=1.0, last_operation="path_construct")
                 return TaintValue(state=TaintState.CLEAN, confidence=1.0, last_operation="path_construct")
 
             # Path.cwd() or Path.home()
@@ -28688,9 +28719,20 @@ class TaintTracker:
                         origin_node=node
                     )
 
-            if canon_name in ("Path", "pathlib.Path") or d_name in ("Path", "pathlib.Path"):
+            if canon_name in ("Path", "pathlib.Path", "PosixPath", "pathlib.PosixPath", "WindowsPath", "pathlib.WindowsPath", "PurePath", "pathlib.PurePath") or \
+               d_name in ("Path", "pathlib.Path", "PosixPath", "pathlib.PosixPath", "WindowsPath", "pathlib.WindowsPath", "PurePath", "pathlib.PurePath"):
                 if node.args:
-                    arg_prov = self.resolve_path_provenance(node.args[0], sink, scope_id, current_lineno, visited.copy(), call_context, depth=depth + 1, max_depth=max_depth)
+                    # Check ALL positional segments so Path("/base", user_input) stays TAINTED
+                    arg_provs = [
+                        self.resolve_path_provenance(a, sink, scope_id, current_lineno, visited.copy(), call_context, depth=depth + 1, max_depth=max_depth)
+                        for a in node.args
+                    ]
+                    tainted_provs = [pv for pv in arg_provs if pv.state == ProvenanceState.TAINTED]
+                    if tainted_provs:
+                        arg_prov = max(tainted_provs, key=lambda a: a.confidence)
+                    else:
+                        unknown_provs = [pv for pv in arg_provs if pv.state == ProvenanceState.UNKNOWN]
+                        arg_prov = unknown_provs[0] if unknown_provs else arg_provs[0]
                     return ProvenanceValue(
                         state=arg_prov.state,
                         confidence=arg_prov.confidence,
@@ -34746,6 +34788,38 @@ class TaintTracker:
         """
         table = self._memo_assignment_map(tree)
         for node in self._module_nodes(tree):
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Subscript)
+                and isinstance(node.targets[0].value, ast.Attribute)
+                and node.targets[0].value.attr == "headers"
+            ):
+                _hk = extract_subscript_key(node.targets[0].slice)
+                if isinstance(_hk, str) and _hk.lower() == "location":
+                    _val = node.value
+                    _val_res = self._blindspot_latest_assignment(table, _val.id, node.lineno) if isinstance(_val, ast.Name) else None
+                    _is_client = (
+                        self._c117_request_read(_val)
+                        or self._blindspot_reads_client_input(_val, table, node.lineno)
+                        or (
+                            _val_res is not None
+                            and (
+                                self._c117_request_read(_val_res)
+                                or self._blindspot_reads_client_input(_val_res, table, node.lineno)
+                            )
+                        )
+                    )
+                    if (
+                        _is_client
+                        and not self._c601_validated(_val, table, node.lineno, call_node=node, filename=filename)
+                        and not self._blindspot_line_suppressed(source_lines, node)
+                    ):
+                        self._add_blindspot_sink(
+                            node, filename, "CWE-601", "OPEN_REDIRECT", "OPEN_REDIRECT",
+                            "CWE-601: Potential open redirect via unvalidated Location header",
+                            "OPEN_REDIRECT", reuse_existing=True)
+                continue
             # `_c601_redirect_target` opens with `if not isinstance(node, ast.Call): return None`, so
             # this is the callee's own first test lifted to the loop head: the same nodes reach the
             # same rules in the same BFS order, and nothing that used to survive the callee is now
