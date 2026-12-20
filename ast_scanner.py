@@ -34827,10 +34827,26 @@ class TaintTracker:
                         and not self._c601_validated(_val, table, node.lineno, call_node=node, filename=filename)
                         and not self._blindspot_line_suppressed(source_lines, node)
                     ):
+                        _hdr_base = dotted_name(node.targets[0].value) or "headers"
+                        _sink_op = f'{_hdr_base}["Location"]'
+                        _src_line = getattr(_val_res, "lineno", None) if _val_res is not None else getattr(_val, "lineno", node.lineno)
+                        _real_src = next(
+                            (
+                                s.id for s in self.sources
+                                if s.location.file == filename and s.location.line_start == _src_line
+                            ),
+                            None,
+                        )
+                        _p4_src = _real_src or "OPEN_REDIRECT"
+                        _p4_flow = f"{_p4_src} -> {filename}:{_val.id}" if (_real_src and isinstance(_val, ast.Name)) else None
                         self._add_blindspot_sink(
-                            node, filename, "CWE-601", "OPEN_REDIRECT", "OPEN_REDIRECT",
+                            node, filename, "CWE-601", _sink_op, "OPEN_REDIRECT",
                             "CWE-601: Potential open redirect via unvalidated Location header",
-                            "OPEN_REDIRECT", reuse_existing=True)
+                            _p4_src, reuse_existing=True)
+                        if _p4_flow and self.sinks:
+                            _added = self._sink_index_find(filename, node.lineno, "CWE-601")
+                            if _added is not None:
+                                _added.metadata["p4_transform"] = _p4_flow
                 continue
             # `_c601_redirect_target` opens with `if not isinstance(node, ast.Call): return None`, so
             # this is the callee's own first test lifted to the loop head: the same nodes reach the
@@ -53504,7 +53520,7 @@ class TaintTracker:
                         target_id=sink.id,
                         kind=sink.metadata.get("p4_edge_kind") or "CONFIRMED_DATA_FLOW",
                         confidence=float(sink.metadata.get("p4_confidence", 1.0)),
-                        transform=op or f"{cwe.lower()}_phase4_violation",
+                        transform=sink.metadata.get("p4_transform") or op or f"{cwe.lower()}_phase4_violation",
                     ))
                     continue
 
