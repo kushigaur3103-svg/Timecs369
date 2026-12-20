@@ -25307,6 +25307,16 @@ class TaintTracker:
                 if trans: return trans
 
         base_name = parts[0]
+        # Resolve self.<method>() / cls.<method>() inside a class method scope
+        if len(parts) > 1 and base_name in ("self", "cls") and ":function:" in current_scope:
+            _self_method = ".".join(parts[1:])
+            _func_part = current_scope.split(":function:", 1)[1]
+            _scope_segs = _func_part.split(".")
+            for _cut in range(len(_scope_segs) - 1, 0, -1):
+                _cls_prefix = ".".join(_scope_segs[:_cut])
+                _cand = f"{mod_name}:function:{_cls_prefix}.{_self_method}"
+                if _cand in self.functions:
+                    return _cand
         # Check if base_name is a variable holding a class instance (e.g. loader = Loader(); loader.method)
         if len(parts) > 1:
             method_attr = ".".join(parts[1:])
@@ -27841,6 +27851,8 @@ class TaintTracker:
 
                 func_node = self.functions[func_scope]
                 param_names = [arg.arg for arg in func_node.args.args]
+                if isinstance(node.func, ast.Attribute) and param_names and param_names[0] in ("self", "cls") and len(arg_values) < len(param_names):
+                    param_names = param_names[1:]
                 new_call_context = {}
                 for i, p_name in enumerate(param_names):
                     if i < len(arg_values): new_call_context[p_name] = arg_values[i]
