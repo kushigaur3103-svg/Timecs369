@@ -36,11 +36,11 @@ except ImportError:
 
 # ─── Worker RAM Budget for Analysis ──────────────────────────────────────────
 
-ANALYSIS_WORKER_RAM_BUDGET_MB = 600  # Budget 600 MB per analysis worker
-HARD_SAFETY_THRESHOLD_MB = 900       # Drop to 1 worker if RAM < 900 MB
-LOW_RAM_CAP_1000_MB = 1000           # Cap to 2 workers when free RAM < 1000 MB
-CRITICAL_RAM_CAP_450_MB = 450        # Cap to 1 worker when free RAM < 450 MB
-CI_TWO_CORE_RAM_MB = 1600            # Minimum free RAM before any second worker is opened
+ANALYSIS_WORKER_RAM_BUDGET_MB = 250  # Budget 250 MB per analysis worker (Option A)
+HARD_SAFETY_THRESHOLD_MB = 420       # Drop to 1 worker if RAM < 420 MB
+RAM_TIER_2_UPPER_MB = 800            # 420 <= free RAM < 800 MB -> 2 workers
+RAM_TIER_3_UPPER_MB = 1100           # 800 <= free RAM < 1100 MB -> 3 workers
+CI_TWO_CORE_RAM_MB = 1600            # Legacy 2-core CI threshold (Option A governs RAM tiers)
 MAX_PHASE2_WORKERS = 4               # Phase 2 caps here; the parent holds every parsed tree
 
 
@@ -93,17 +93,33 @@ def available_ram_mb():
     return None
 
 
+def compute_ram_worker_capacity(free_ram_mb: Optional[float]) -> int:
+    """Compute Option A RAM-to-worker capacity from available memory in MB.
+
+    - free_ram_mb is None or < 420  -> 1 worker
+    - 420 <= free_ram_mb < 800      -> 2 workers
+    - 800 <= free_ram_mb < 1100     -> 3 workers
+    - free_ram_mb >= 1100           -> 4 + int((free_ram_mb - 1100) // 250)
+    """
+    if free_ram_mb is None or free_ram_mb < HARD_SAFETY_THRESHOLD_MB:
+        return 1
+    if free_ram_mb < RAM_TIER_2_UPPER_MB:
+        return 2
+    if free_ram_mb < RAM_TIER_3_UPPER_MB:
+        return 3
+    return 4 + int((free_ram_mb - RAM_TIER_3_UPPER_MB) // ANALYSIS_WORKER_RAM_BUDGET_MB)
+
+
 def cap_workers_for_ram(requested_workers: int, free_ram_mb: Optional[float] = None) -> int:
-    """Enforce low-RAM worker caps: <=1 below 450 MB, <=2 below 1000 MB."""
+    """Enforce Option A low-RAM worker caps on *requested_workers*."""
     ram = available_ram_mb() if free_ram_mb is None else free_ram_mb
     if ram is None:
         return 1
-    if ram < CRITICAL_RAM_CAP_450_MB:
+    ram_cap = compute_ram_worker_capacity(ram)
+    if ram_cap <= 1:
         return 1
     workers = max(1, int(requested_workers))
-    if ram < LOW_RAM_CAP_1000_MB:
-        return min(workers, 2)
-    return workers
+    return min(workers, ram_cap)
 
 
 def compute_analysis_workers() -> int:
@@ -116,14 +132,11 @@ def compute_analysis_workers() -> int:
         return 1
 
     cpu_count = os.cpu_count() or 4
-    # The old rule kept 2 cores free (`cpu_count - 2`), which collapses a 2-vCPU GitHub runner to
-    # zero and then to one worker, so the runner never used the machine it was given. `cpu_count`
-    # capped at 4 keeps a core for the parent, and the RAM terms below still bound the pool:
-    # every worker needs ANALYSIS_WORKER_RAM_BUDGET_MB of its own, and multi-worker only starts
-    # once free RAM clears CI_TWO_CORE_RAM_MB.
-    cpu_capacity = min(cpu_count, MAX_PHASE2_WORKERS) if free_ram_mb >= CI_TWO_CORE_RAM_MB else 1
-    ram_capacity = max(1, int(free_ram_mb // ANALYSIS_WORKER_RAM_BUDGET_MB))
-    workers = max(1, min(cpu_capacity, ram_capacity))
+    # `cpu_count` capped at MAX_PHASE2_WORKERS keeps multi-worker available on >=2-core machines;
+    # Option A RAM tiers bound the pool cleanly between 420-1599 MB instead of forcing 1 worker.
+    cpu_capacity = min(cpu_count, MAX_PHASE2_WORKERS)
+    ram_capacity = compute_ram_worker_capacity(free_ram_mb)
+    workers = max(1, min(cpu_capacity, ram_capacity, MAX_PHASE2_WORKERS))
     return cap_workers_for_ram(workers, free_ram_mb=free_ram_mb)
 
 

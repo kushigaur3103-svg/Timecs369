@@ -104,7 +104,7 @@ class TestAutoWorkerRamScaling:
 
     def test_scaling_is_the_real_arithmetic_not_a_stub(self, monkeypatch):
         # The three machines in the release brief, run through `compute_safe_workers` itself: free
-        # RAM is measured, the 900 MB floor decides the laptop, `WORKER_RAM_BUDGET_MB` divides what
+        # RAM is measured, the 420 MB floor decides critical pressure, Option A RAM tiers divide what
         # is left, cores are held back by the platform's reservation, and `MAX_WORKERS_CEILING` is
         # the ceiling. The reservation is the one variable: Windows keeps `MIN_FREE_CORES` free for
         # DWM whatever the RAM says, a POSIX runner keeps one core once free RAM clears
@@ -128,6 +128,32 @@ class TestAutoWorkerRamScaling:
         assert answer(6, big, "posix") == 5, "one reserved core, four workers on a 6-vCPU runner"
         assert answer(6, 3_300, "posix") == answer(6, 3_300, "nt"), \
             "below the large-machine line POSIX pays the Windows reservation too"
+
+    @pytest.mark.parametrize(
+        "free_mb,expected",
+        [
+            (419, 1),
+            (420, 2),
+            (799, 2),
+            (800, 3),
+            (1099, 3),
+            (1100, 4),
+            (1350, 5),
+        ],
+    )
+    def test_option_a_ram_tier_boundaries_and_cpu_cap(self, monkeypatch, free_mb, expected):
+        import types
+
+        import tcs.parallel_analyzer
+        import tcs.parallel_scanner as scanner
+
+        monkeypatch.setattr(tcs.parallel_analyzer, "available_ram_mb", lambda: float(free_mb))
+        monkeypatch.setattr(scanner, "os", types.SimpleNamespace(cpu_count=lambda: 16, name="nt"))
+        assert scanner.compute_safe_workers() == expected
+
+        # CPU cap must still bound Option A RAM tiers (Windows reserves MIN_FREE_CORES=2).
+        monkeypatch.setattr(scanner, "os", types.SimpleNamespace(cpu_count=lambda: 4, name="nt"))
+        assert scanner.compute_safe_workers() == min(expected, 4 - scanner.MIN_FREE_CORES)
 
     def test_the_small_machine_cap_is_gone(self, monkeypatch):
         assert not hasattr(cli, "AUTO_POOL_SMALL_MACHINE_WORKERS")

@@ -34,8 +34,8 @@ MIN_FREE_CORES = 2                    # Keep at least 2 cores free for Windows O
 # not the scan runs. Linux and macOS runners do not carry that tax, and CI pays for the vCPUs it is
 # given, so on a POSIX machine with real RAM to spare one core is enough cover for whatever else runs.
 LARGE_MACHINE_FREE_RAM_MB = 4096      # Above this much free RAM a POSIX runner sheds the Windows tax
-WORKER_RAM_BUDGET_MB = 550            # Budget 550 MB RAM per active worker process
-HARD_SAFETY_THRESHOLD_MB = 900        # If available RAM < 900 MB, drop to 1 worker immediately
+WORKER_RAM_BUDGET_MB = 250            # Budget 250 MB RAM per active worker process (Option A)
+HARD_SAFETY_THRESHOLD_MB = 420        # If available RAM < 420 MB, drop to 1 worker immediately
 PER_FILE_TIMEOUT_S = 4.0              # Strict per-file watchdog timeout (seconds)
 # Extra head-room on top of the queue-aware deadline below. The parent itself does work between
 # collections (merging results, reading files), so a deadline measured exactly to the millisecond
@@ -55,30 +55,23 @@ def compute_safe_workers() -> int:
     
     Safety guarantees:
     - Never freezes OS by keeping cores free: 2 on Windows, 1 on a POSIX runner with 4 GB+ to spare
-    - Hard safety threshold at 900 MB available RAM
-    - Budgets 550 MB per worker to prevent OOM
+    - Hard safety threshold at 420 MB available RAM
+    - Option A tiered RAM budgeting (250 MB per additional worker above 1100 MB) to prevent OOM
     """
     try:
-        from tcs.parallel_analyzer import available_ram_mb, cap_workers_for_ram
+        from tcs.parallel_analyzer import (
+            available_ram_mb,
+            cap_workers_for_ram,
+            compute_ram_worker_capacity,
+        )
         free_ram_mb = available_ram_mb()
         if free_ram_mb is None:
-            # No measurable free RAM means no evidence the pool fits, so the 900 MB floor is
+            # No measurable free RAM means no evidence the pool fits, so the 420 MB floor is
             # honoured by default rather than assumed.
             print("TimeCodeSecurity [GOVERNOR] free RAM unmeasurable: staying on 1 worker.",
                   file=sys.stderr)
             return 1
-        
-        # Calculate capacity based on both CPU and RAM
-        cpu_count = os.cpu_count() or 4
-        # Windows keeps two cores free for DWM and the shell no matter how much RAM is idle; a POSIX
-        # runner with 4 GB+ free is spending its idle cores on nothing, so it reserves one.
-        core_reserve = MIN_FREE_CORES if os.name == "nt" or free_ram_mb < LARGE_MACHINE_FREE_RAM_MB else 1
-        cpu_capacity = max(1, cpu_count - core_reserve)
-        ram_capacity = max(1, int(free_ram_mb // WORKER_RAM_BUDGET_MB))
-        
-        # Dynamic worker calculation with hard ceiling
-        max_workers = max(1, min(cpu_capacity, ram_capacity, MAX_WORKERS_CEILING))
-        
+
         # Hard safety threshold: if RAM critically low, force single-worker mode
         if free_ram_mb < HARD_SAFETY_THRESHOLD_MB:
             print(
@@ -87,10 +80,21 @@ def compute_safe_workers() -> int:
                 file=sys.stderr,
             )
             return 1
+        
+        # Calculate capacity based on both CPU and RAM
+        cpu_count = os.cpu_count() or 4
+        # Windows keeps two cores free for DWM and the shell no matter how much RAM is idle; a POSIX
+        # runner with 4 GB+ free is spending its idle cores on nothing, so it reserves one.
+        core_reserve = MIN_FREE_CORES if os.name == "nt" or free_ram_mb < LARGE_MACHINE_FREE_RAM_MB else 1
+        cpu_capacity = max(1, cpu_count - core_reserve)
+        ram_capacity = compute_ram_worker_capacity(free_ram_mb)
+        
+        # Dynamic worker calculation with hard ceiling
+        max_workers = max(1, min(cpu_capacity, ram_capacity, MAX_WORKERS_CEILING))
 
         # Same carve-out as `tcs/parallel_analyzer.compute_analysis_workers`: a 2-core runner would
         # otherwise collapse to 1 worker through `cpu_count - MIN_FREE_CORES` and never use the
-        # machine CI gave it. The 900 MB floor above still wins whenever free RAM drops.
+        # machine CI gave it. The 420 MB floor above still wins whenever free RAM drops.
         if cpu_count == 2 and max_workers == 1 and free_ram_mb >= CI_TWO_CORE_RAM_MB:
             return cap_workers_for_ram(2, free_ram_mb=free_ram_mb)
 

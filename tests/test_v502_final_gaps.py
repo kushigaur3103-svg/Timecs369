@@ -143,16 +143,32 @@ def test_scan_cache_includes_tcs_config_digest(tmp_path, monkeypatch):
 
 
 def test_upgrade42_low_ram_watchdog_worker_caps(monkeypatch):
-    monkeypatch.setattr(parallel_analyzer, "available_ram_mb", lambda: 950.0)
     monkeypatch.setattr(os, "cpu_count", lambda: 16)
-    assert parallel_analyzer.cap_workers_for_ram(8) == 2
-    assert parallel_analyzer.compute_analysis_workers() <= 2
-    assert parallel_scanner.compute_safe_workers() <= 2
+    expected_tiers = [
+        (419.0, 1),
+        (420.0, 2),
+        (799.0, 2),
+        (800.0, 3),
+        (1099.0, 3),
+        (1100.0, 4),
+        (1350.0, 5),
+    ]
+    for free_mb, expected in expected_tiers:
+        monkeypatch.setattr(parallel_analyzer, "available_ram_mb", lambda v=free_mb: v)
+        assert parallel_analyzer.cap_workers_for_ram(8) == expected
+        assert parallel_analyzer.compute_analysis_workers() == min(
+            expected, parallel_analyzer.MAX_PHASE2_WORKERS
+        )
+        assert parallel_scanner.compute_safe_workers() == min(
+            expected, parallel_scanner.MAX_WORKERS_CEILING
+        )
 
-    monkeypatch.setattr(parallel_analyzer, "available_ram_mb", lambda: 400.0)
-    assert parallel_analyzer.cap_workers_for_ram(8) == 1
-    assert parallel_analyzer.compute_analysis_workers() == 1
-    assert parallel_scanner.compute_safe_workers() == 1
+    # CPU cap enforcement
+    monkeypatch.setattr(os, "cpu_count", lambda: 4)
+    monkeypatch.setattr(parallel_analyzer, "available_ram_mb", lambda: 1350.0)
+    assert parallel_analyzer.compute_analysis_workers() == 4
+    expected_scanner_4core = max(1, 4 - parallel_scanner.MIN_FREE_CORES)
+    assert parallel_scanner.compute_safe_workers() == min(5, expected_scanner_4core)
 
     monkeypatch.setattr(parallel_analyzer, "psutil", None)
     reading = parallel_analyzer.available_ram_mb()

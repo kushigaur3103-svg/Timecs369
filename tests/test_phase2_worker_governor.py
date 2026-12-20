@@ -33,16 +33,42 @@ def test_worker_count_scales_with_cores_then_caps_at_four(machine):
 
 
 def test_ram_budget_still_bounds_the_pool(machine):
-    # 4 vCPU but only 2 per-worker budgets of headroom above the floor.
-    assert machine(1_900, 4) == 3
+    # Option A RAM tiers bound the pool independently of core count.
+    assert machine(799, 4) == 2
+    assert machine(800, 4) == 3
+    assert machine(1_099, 4) == 3
+    assert machine(1_100, 4) == 4
 
 
-def test_below_the_two_core_threshold_stays_serial(machine):
-    assert machine(1_500, 4) == 1
+def test_option_a_ram_tiers_do_not_force_serial_above_floor(machine):
+    assert machine(1_500, 4) == 4
+    assert machine(950, 4) == 3
+    assert machine(420, 4) == 2
 
 
 def test_hard_safety_floor_wins_over_cores(machine):
-    assert machine(899, 8) == 1
+    assert machine(419, 8) == 1
+
+
+@pytest.mark.parametrize(
+    "free_mb,expected",
+    [
+        (419, 1),
+        (420, 2),
+        (799, 2),
+        (800, 3),
+        (1099, 3),
+        (1100, 4),
+        (1350, 4),  # Phase 2 capped at MAX_PHASE2_WORKERS=4
+    ],
+)
+def test_option_a_phase2_boundary_tiers(machine, free_mb, expected):
+    assert machine(free_mb, 8) == expected
+
+
+def test_option_a_phase2_cpu_cap_enforced(machine):
+    assert machine(1350, 2) == 2
+    assert machine(1350, 3) == 3
 
 
 def test_unmeasurable_ram_stays_serial(machine):

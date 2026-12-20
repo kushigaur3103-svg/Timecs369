@@ -64,9 +64,9 @@ def test_low_ram_wave_output_exactly_matches_single_pass():
 def test_cli_selects_wave_only_below_safety_floor():
     from cli import _low_ram_wave_size
 
-    assert _low_ram_wave_size(351, 899) == 350
-    assert _low_ram_wave_size(351, 900) is None
-    assert _low_ram_wave_size(350, 899) is None
+    assert _low_ram_wave_size(351, 419) == 350
+    assert _low_ram_wave_size(351, 420) is None
+    assert _low_ram_wave_size(350, 419) is None
 
 
 @pytest.mark.parametrize("wave_size", [1, 5, 28])
