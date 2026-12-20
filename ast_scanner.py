@@ -863,6 +863,8 @@ SANITIZER_REGISTRY = {
     "basename": {"protected_cwes": {"CWE-22"}, "protected_sinks": {"PATH_TRAVERSAL", "FILE_ACCESS"}},
     "werkzeug.utils.secure_filename": {"protected_cwes": {"CWE-22", "CWE-434"}, "protected_sinks": {"PATH_TRAVERSAL", "FILE_ACCESS", "UNRESTRICTED_FILE_UPLOAD", "FILE_UPLOAD"}},
     "secure_filename": {"protected_cwes": {"CWE-22", "CWE-434"}, "protected_sinks": {"PATH_TRAVERSAL", "FILE_ACCESS", "UNRESTRICTED_FILE_UPLOAD", "FILE_UPLOAD"}},
+    "django.utils._os.safe_join": {"protected_cwes": {"CWE-22"}, "protected_sinks": {"PATH_TRAVERSAL", "FILE_ACCESS"}},
+    "werkzeug.security.safe_join": {"protected_cwes": {"CWE-22"}, "protected_sinks": {"PATH_TRAVERSAL", "FILE_ACCESS"}},
     "pathlib.Path.name": {"protected_cwes": {"CWE-22"}, "protected_sinks": {"PATH_TRAVERSAL", "FILE_ACCESS"}},
     "Path.name": {"protected_cwes": {"CWE-22"}, "protected_sinks": {"PATH_TRAVERSAL", "FILE_ACCESS"}},
     "uuid.UUID": {"protected_cwes": {"CWE-22"}, "protected_sinks": {"PATH_TRAVERSAL", "FILE_ACCESS"}},
@@ -6191,11 +6193,43 @@ def _c89_statement_is_literal_only(node, assignments_by_scope, scope_id="", line
             if not _c89_statement_is_literal_only(node.func.value, assignments_by_scope, scope_id, lineno, seen, literal_env):
                 return False
             join_arg = node.args[0]
+            if isinstance(join_arg, ast.Name):
+                _j_recs = _assignment_records(assignments_by_scope, join_arg.id, scope_id, lineno)
+                # Fail closed if the list variable is mutated via .append/.extend/+= or subscript assign.
+                if _j_recs:
+                    _j_prefix = f"{join_arg.id}["
+                    if any(
+                        isinstance(k, tuple) and len(k) == 2 and k[0] == scope_id and k[1].startswith(_j_prefix)
+                        for k in assignments_by_scope
+                    ):
+                        return False
+                    _j_fn = None
+                    _j_cur = getattr(_j_recs[0].value_node, "parent", None)
+                    while _j_cur is not None:
+                        if isinstance(_j_cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
+                            _j_fn = _j_cur
+                            break
+                        _j_cur = getattr(_j_cur, "parent", None)
+                    if _j_fn is not None:
+                        for _sub in ast.walk(_j_fn):
+                            if (isinstance(_sub, ast.Call) and isinstance(_sub.func, ast.Attribute)
+                                    and isinstance(_sub.func.value, ast.Name)
+                                    and _sub.func.value.id == join_arg.id
+                                    and _sub.func.attr in ("append", "extend", "insert", "pop", "sort")):
+                                return False
+                            if (isinstance(_sub, ast.AugAssign)
+                                    and isinstance(_sub.target, ast.Name)
+                                    and _sub.target.id == join_arg.id):
+                                return False
+                    if all(
+                        _c89_statement_is_literal_only(r.value_node, assignments_by_scope, r.scope_id, r.lineno, seen, literal_env)
+                        for r in _j_recs
+                    ):
+                        return True
             if isinstance(join_arg, (ast.List, ast.Tuple, ast.Set)):
                 return _c89_statement_is_literal_only(join_arg, assignments_by_scope, scope_id, lineno, seen, literal_env)
             if (isinstance(join_arg, (ast.ListComp, ast.GeneratorExp))
                     and len(join_arg.generators) == 1
-                    and not join_arg.generators[0].ifs
                     and not join_arg.generators[0].is_async):
                 gen = join_arg.generators[0]
                 if not _c89_statement_is_literal_only(gen.iter, assignments_by_scope, scope_id, lineno, seen, literal_env):
@@ -6225,6 +6259,25 @@ def _c89_statement_is_literal_only(node, assignments_by_scope, scope_id="", line
         else:
             return False
         return _c89_statement_is_literal_only(inner, assignments_by_scope, scope_id, lineno, seen, literal_env)
+    if (isinstance(node, (ast.ListComp, ast.GeneratorExp))
+            and len(node.generators) == 1
+            and not node.generators[0].is_async):
+        gen = node.generators[0]
+        if _c89_statement_is_literal_only(gen.iter, assignments_by_scope, scope_id, lineno, seen, literal_env):
+            _lc_names: list[str] = []
+            def _lc_targets(tgt):
+                if isinstance(tgt, ast.Name):
+                    _lc_names.append(tgt.id)
+                    return True
+                if isinstance(tgt, (ast.Tuple, ast.List)) and tgt.elts:
+                    return all(_lc_targets(el) for el in tgt.elts)
+                return False
+            if _lc_targets(gen.target) and _lc_names:
+                _lc_env = dict(literal_env or {})
+                for _nm in _lc_names:
+                    _lc_env[_nm] = True
+                return _c89_statement_is_literal_only(node.elt, assignments_by_scope, scope_id, lineno, seen, _lc_env)
+        return False
     return False
 
 
@@ -21785,7 +21838,7 @@ class TaintTracker:
             if not candidate:
                 continue
             leaf = candidate.rsplit(".", 1)[-1]
-            if leaf == "Request":
+            if leaf in ("Request", "URL", "copy_with"):
                 continue
             if candidate in ("urlopen", "urlretrieve"):
                 return True
@@ -25987,7 +26040,40 @@ class TaintTracker:
         """Extract `(var_name, allowed_cwes)` barriers from an early-exit `if <cond>: exit` test.
         Weak checks (`x is not None`, `len(x) > 0`, `not x`) are never accepted."""
         if isinstance(test_node, ast.BoolOp) and isinstance(test_node.op, ast.Or):
-            out: list[tuple[str, tuple[str, ...]]] = []
+            # PurePosixPath traversal guard: require BOTH `<p>.is_absolute()` AND
+            # `any(part in (..., "..") for part in <p>.parts)` in the same `if`.
+            abs_vars: set[str] = set()
+            dotdot_parts_vars: set[str] = set()
+            for val in test_node.values:
+                if (isinstance(val, ast.Call) and isinstance(val.func, ast.Attribute)
+                        and val.func.attr == "is_absolute" and not val.args and not val.keywords
+                        and isinstance(val.func.value, (ast.Name, ast.Attribute))):
+                    dn_abs = dotted_name(val.func.value)
+                    if dn_abs:
+                        abs_vars.add(dn_abs)
+                elif (isinstance(val, ast.Call) and isinstance(val.func, ast.Name) and val.func.id == "any"
+                        and len(val.args) == 1 and isinstance(val.args[0], (ast.GeneratorExp, ast.ListComp))
+                        and len(val.args[0].generators) == 1):
+                    gen_node = val.args[0]
+                    g0 = gen_node.generators[0]
+                    if (isinstance(g0.target, ast.Name)
+                            and isinstance(g0.iter, ast.Attribute)
+                            and g0.iter.attr == "parts"
+                            and isinstance(gen_node.elt, ast.Compare)
+                            and len(gen_node.elt.ops) == 1
+                            and isinstance(gen_node.elt.ops[0], ast.In)
+                            and isinstance(gen_node.elt.left, ast.Name)
+                            and gen_node.elt.left.id == g0.target.id):
+                        comp0 = gen_node.elt.comparators[0]
+                        if isinstance(comp0, (ast.Tuple, ast.List, ast.Set)) and any(
+                            isinstance(e, ast.Constant) and e.value == ".." for e in comp0.elts
+                        ):
+                            dn_p = dotted_name(g0.iter.value) if isinstance(g0.iter.value, (ast.Name, ast.Attribute)) else None
+                            if dn_p:
+                                dotdot_parts_vars.add(dn_p)
+            out: list[tuple[str, tuple[str, ...]]] = [
+                (pv, ("CWE-22",)) for pv in sorted(abs_vars & dotdot_parts_vars)
+            ]
             for val in test_node.values:
                 out.extend(self._extract_early_exit_guards(val))
             return out
@@ -31844,6 +31930,8 @@ class TaintTracker:
             ]
             sensitive = []
             for sname in raw_sensitive:
+                if self._c532_var_guarded_by_const_equality(sname, node):
+                    continue
                 assigned_val = self._blindspot_latest_assignment(table, sname, node.lineno)
                 if assigned_val is not None and (
                     self._c532_value_redacted(assigned_val)
@@ -31894,6 +31982,25 @@ class TaintTracker:
                 report_node, filename, "CWE-532", "SENSITIVE_DATA_LOGGING", "SENSITIVE_DATA_LOGGING",
                 "CWE-532: Insertion of sensitive data into log entry",
                 "SENSITIVE_DATA_LOGGING")
+
+    @staticmethod
+    def _c532_var_guarded_by_const_equality(var_name: str, call_node: ast.AST) -> bool:
+        """True when *call_node* executes inside the true branch of `if var == '<literal>':`."""
+        cur = call_node
+        child = None
+        while cur is not None:
+            if isinstance(cur, ast.If) and child is not None and any(child is st for st in cur.body):
+                tests = cur.test.values if (isinstance(cur.test, ast.BoolOp) and isinstance(cur.test.op, ast.And)) else [cur.test]
+                for t in tests:
+                    if isinstance(t, ast.Compare) and len(t.ops) == 1 and isinstance(t.ops[0], ast.Eq) and len(t.comparators) == 1:
+                        lhs, rhs = t.left, t.comparators[0]
+                        if isinstance(lhs, ast.Name) and lhs.id == var_name and isinstance(rhs, ast.Constant) and isinstance(rhs.value, str):
+                            return True
+                        if isinstance(rhs, ast.Name) and rhs.id == var_name and isinstance(lhs, ast.Constant) and isinstance(lhs.value, str):
+                            return True
+            child = cur
+            cur = getattr(cur, "parent", None)
+        return False
 
     def _c532_names_are_added_tokens(self, names, call, tree):
         """True when every credential name on the log line resolves to a vocabulary entry being built.
@@ -31984,7 +32091,10 @@ class TaintTracker:
         for arg in list(call.args) + [
                 keyword.value for keyword in call.keywords
                 if keyword.arg in ("msg", "message", "extra")]:
-            if self._c532_live_compound_token_nodes(arg, table, call.lineno):
+            if any(
+                not (isinstance(n, ast.Name) and self._c532_var_guarded_by_const_equality(n.id, call))
+                for n in self._c532_live_compound_token_nodes(arg, table, call.lineno)
+            ):
                 return True
             redacted = self._c532_redacted_subtrees(arg)
             for sub in ast.walk(arg):
@@ -32792,6 +32902,18 @@ class TaintTracker:
                     tree, self._c22_enclosing_def_name(tree, node.lineno), filename, node.lineno):
                 continue
             _c22_scope = self._node_enclosing_scope(node, f"{mod_name}:global" if mod_name else "")
+            if _c22_scope:
+                _unw_c22 = expr
+                if (isinstance(_unw_c22, ast.Call) and isinstance(_unw_c22.func, ast.Name)
+                        and _unw_c22.func.id == "str" and len(_unw_c22.args) == 1 and not _unw_c22.keywords):
+                    _unw_c22 = _unw_c22.args[0]
+                if isinstance(_unw_c22, ast.BinOp) and isinstance(_unw_c22.op, ast.Div):
+                    if isinstance(_unw_c22.right, ast.Name) and self._matching_containment_guard(
+                        _unw_c22.right.id, _c22_scope, node.lineno,
+                        SecurityNode(id="_c22_chk", node_type=NodeType.SINK, symbol="open", operation="FILE_ACCESS",
+                                     location=location(node, filename), metadata={"cwe": "CWE-22"}),
+                    ) is not None:
+                        continue
             if _c22_scope and self._cwe22_is_local_cli_open_non_web_node(node, _c22_scope, node.lineno):
                 continue
             self._add_blindspot_sink(
@@ -36726,6 +36848,21 @@ class TaintTracker:
                 for comparator in child.comparators:
                     if isinstance(comparator, ast.Attribute) and comparator.attr in DJANGO_RAW_POST_ATTRS:
                         membership_reads.add(id(comparator))
+            elif (isinstance(child, ast.Compare) and len(child.ops) == 1
+                    and isinstance(child.ops[0], (ast.Eq, ast.NotEq))
+                    and len(child.comparators) == 1):
+                lhs, rhs = child.left, child.comparators[0]
+                for side, other in ((lhs, rhs), (rhs, lhs)):
+                    if isinstance(other, ast.Constant):
+                        if (isinstance(side, ast.Call) and isinstance(side.func, ast.Attribute)
+                                and side.func.attr == "get"
+                                and isinstance(side.func.value, ast.Attribute)
+                                and side.func.value.attr in DJANGO_RAW_POST_ATTRS):
+                            membership_reads.add(id(side.func.value))
+                        elif (isinstance(side, ast.Subscript)
+                                and isinstance(side.value, ast.Attribute)
+                                and side.value.attr in DJANGO_RAW_POST_ATTRS):
+                            membership_reads.add(id(side.value))
         for node in nodes:
             if not isinstance(node, ast.Attribute):
                 continue
@@ -38272,6 +38409,7 @@ class TaintTracker:
                         _add(assign_node, "UNTRUSTED_REDIRECT_SOURCE", "OPEN_REDIRECT", "CWE-601")
                     if name in consumed_ssrf.get(scope, set()) and \
                             "ssrf" not in scope_validators and \
+                            not (isinstance(value_node, ast.Call) and isinstance(value_node.func, ast.Attribute) and value_node.func.attr == "copy_with") and \
                             not any(g.get("var_name") == name for g in self.containment_guards):
                         _add(assign_node, "SSRF_UNTRUSTED_URL_SOURCE",
                              "SERVER_SIDE_REQUEST_FORGERY", "CWE-918")
@@ -38405,6 +38543,8 @@ class TaintTracker:
                                         ):
                                             _k915_const = True
                                         break
+                        if not _k915_const and self._c915_setattr_is_drf_allowlisted(node, _ef915, tree, mod_name):
+                            _k915_const = True
                         if not _k915_const and (_expr_is_tainted(node.args[1], _sc) or _expr_is_tainted(node.args[2], _sc) or any(isinstance(x, ast.Name) and x.id in _tv for x in list(ast.walk(node.args[1])) + list(ast.walk(node.args[2])))):
                             _add(node, "UNSAFE_SETATTR", "MASS_ASSIGNMENT", "CWE-915")
                     if isinstance(node, ast.Return) and isinstance(node.value, ast.Tuple) and len(node.value.elts) >= 2:
@@ -38428,6 +38568,14 @@ class TaintTracker:
                                 if ret_name in {"JsonResponse", "django.http.JsonResponse", "jsonify", "flask.jsonify"}:
                                     continue  # JsonResponse returns JSON, doesn't make HTTP requests
                         
+                            # Suppress non-request dict/subscript assignments (e.g. initial["url"] = ...)
+                            # and non-network URL builder calls (e.g. httpx.URL.copy_with(...)).
+                            if isinstance(node, ast.Assign) and node.targets and all(
+                                isinstance(t, ast.Subscript) for t in node.targets
+                            ):
+                                continue
+                            if isinstance(val, ast.Call) and isinstance(val.func, ast.Attribute) and val.func.attr == "copy_with":
+                                continue
                             # Check if this URL variable actually reaches a network sink in the same module.
                             url_var_name = ""
                             if isinstance(node, ast.Assign) and node.targets:
@@ -39508,7 +39656,8 @@ class TaintTracker:
                             if isinstance(arg, ast.Name) and \
                                     CLUSTER3_SENSITIVE_LOG_NAME_RE.match(arg.id) and \
                                     not SENSITIVE_NAME_EXEMPT_RE.search(arg.id) and \
-                                    not self._c532_is_constant_event_name(arg.id, None, 0):
+                                    not self._c532_is_constant_event_name(arg.id, None, 0) and \
+                                    not self._c532_var_guarded_by_const_equality(arg.id, node):
                                 leaked = True
                                 break
                             if isinstance(arg, (ast.JoinedStr, ast.BinOp)):
@@ -39518,7 +39667,8 @@ class TaintTracker:
                                     if isinstance(sub, ast.Name) and \
                                             CLUSTER3_SENSITIVE_LOG_NAME_RE.match(sub.id) and \
                                             not SENSITIVE_NAME_EXEMPT_RE.search(sub.id) and \
-                                            not self._c532_is_constant_event_name(sub.id, None, 0):
+                                            not self._c532_is_constant_event_name(sub.id, None, 0) and \
+                                            not self._c532_var_guarded_by_const_equality(sub.id, node):
                                         leaked = True
                                         break
                             if leaked:
@@ -40510,6 +40660,11 @@ class TaintTracker:
                                                     break
                                         func_explicit_guard_cache[id(enclosing_func)] = cached_guard
                                     is_guarded = cached_guard
+                            if (not is_guarded and self._c862_ninja_endpoint_is_authed(enclosing_func, tree)):
+                                is_guarded = True
+                            elif (not is_guarded and self._module_has_router_auth(tree)
+                                    and not self._c862_decorator_disables_ninja_auth(enclosing_func)):
+                                is_guarded = True
                         
                         if not is_guarded and function_auth_guards.get(scope_id):
                             is_guarded = True
@@ -41716,7 +41871,10 @@ class TaintTracker:
 
                     # ─── CWE-776: XML Bomb / Billion Laughs ───
                     elif not has_defusedxml and (fn_name in ("fromstring", "parseString") or (fn_name == "parse" and not name.startswith("urllib"))):
-                        if any(name.startswith(p) for p in ("xml.etree", "xml.dom", "xml.sax", "ET.", "md.", "minidom.", "sax.")) or name in ("fromstring", "parseString", "ET.parse", "ET.fromstring", "md.parse"):
+                        _canon776 = self.resolve_canonical_name(node.func, scope_id) or name
+                        if _canon776.startswith(XML_NON_ENTITY_PARSER_ROOTS) or name.startswith(XML_NON_ENTITY_PARSER_ROOTS):
+                            cwe_meta = None
+                        elif any(name.startswith(p) for p in ("xml.etree", "xml.dom", "xml.sax", "ET.", "md.", "minidom.", "sax.")) or name in ("fromstring", "parseString", "ET.parse", "ET.fromstring", "md.parse"):
                             _fp776_l = file_path.replace("\\", "/").lower()
                             if (self._cwe611_func_has_expat_doctype_guard(node, scope_id)
                                     or (not self.audit_all
@@ -41837,7 +41995,7 @@ class TaintTracker:
                                     is_dynamic_query = True
 
                         has_param_kwargs = len(node.keywords) > 0
-                        if is_dynamic_query and not has_param_kwargs:
+                        if is_dynamic_query and not has_param_kwargs and not self._c652_query_is_literal_or_const_for(query_arg, tree, lineno):
                             cwe_meta = {"operation": "XQUERY_INJECTION", "category": "XPATH_INJECTION", "cwe": "CWE-652"}
 
                     # ─── CWE-522: Cleartext Basic Auth Transmission ───
@@ -52685,8 +52843,68 @@ class TaintTracker:
         return wired
 
     @staticmethod
+    def _c862_is_falsy_auth_expr(expr: Optional[ast.AST]) -> bool:
+        """True for `None`, `False`, `[]`, `()`, `{}`, `''` — never treated as authenticated."""
+        if expr is None:
+            return True
+        if isinstance(expr, ast.Constant):
+            return not bool(expr.value)
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            return len(expr.elts) == 0
+        if isinstance(expr, ast.Dict):
+            return len(expr.keys) == 0
+        return False
+
+    @classmethod
+    def _c862_ninja_router_auth_map(cls, tree: Optional[ast.AST]) -> tuple[set[str], set[str]]:
+        """Return `(authed_router_vars, unauthed_router_vars)` for `NinjaAPI` / `Router` bindings."""
+        authed: set[str] = set()
+        unauthed: set[str] = set()
+        if tree is None:
+            return authed, unauthed
+        for node in _cached_module_nodes(tree):
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+                leaf = (dotted_name(node.value.func) or "").rsplit(".", 1)[-1]
+                if leaf in ("NinjaAPI", "Router"):
+                    auth_kw = next((kw.value for kw in node.value.keywords if kw.arg == "auth"), None)
+                    has_auth = auth_kw is not None and not cls._c862_is_falsy_auth_expr(auth_kw)
+                    for t in node.targets:
+                        if isinstance(t, ast.Name):
+                            if has_auth:
+                                authed.add(t.id)
+                            else:
+                                unauthed.add(t.id)
+        return authed, unauthed
+
+    @classmethod
+    def _c862_ninja_endpoint_is_authed(cls, fn: Optional[ast.AST], tree: Optional[ast.AST]) -> bool:
+        """True only when a Ninja endpoint inherits non-empty `auth=...` from its own router/API
+        (or specifies non-empty `auth=...` on its decorator) and does not override with falsy auth."""
+        if fn is None or tree is None or not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return False
+        if cls._c862_decorator_disables_ninja_auth(fn):
+            return False
+        authed_routers, unauthed_routers = cls._c862_ninja_router_auth_map(tree)
+        for dec in fn.decorator_list:
+            if not isinstance(dec, ast.Call):
+                continue
+            auth_kw = next((kw.value for kw in dec.keywords if kw.arg == "auth"), None)
+            if auth_kw is not None:
+                if not cls._c862_is_falsy_auth_expr(auth_kw):
+                    return True
+                return False
+            if isinstance(dec.func, ast.Attribute) and isinstance(dec.func.value, ast.Name):
+                rvar = dec.func.value.id
+                if rvar in authed_routers and rvar not in unauthed_routers:
+                    return True
+                if rvar in unauthed_routers:
+                    return False
+        return False
+
+    @staticmethod
     def _module_has_router_auth(tree: Optional[ast.AST]) -> bool:
-        """True when module configures `APIRouter(dependencies=...)` or auth middleware."""
+        """True when module configures `APIRouter(dependencies=...)` or auth middleware.
+        Django Ninja `NinjaAPI` / `Router` auth is checked per-router variable instead."""
         if tree is None:
             return False
         cached = tree.__dict__.get("_tcs_has_router_auth")
@@ -52707,6 +52925,134 @@ class TaintTracker:
                     break
         tree.__dict__["_tcs_has_router_auth"] = found
         return found
+
+    @classmethod
+    def _c862_decorator_disables_ninja_auth(cls, fn: Optional[ast.AST]) -> bool:
+        """True if any endpoint decorator explicitly overrides `auth` to a falsy/empty value."""
+        if fn is None or not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return False
+        for dec in fn.decorator_list:
+            if isinstance(dec, ast.Call):
+                for kw in dec.keywords:
+                    if kw.arg == "auth" and cls._c862_is_falsy_auth_expr(kw.value):
+                        return True
+        return False
+
+    @staticmethod
+    def _c652_query_is_literal_or_const_for(query_arg: ast.AST, tree: Optional[ast.AST], lineno: int) -> bool:
+        """True when an XPath f-string / `%` / `.format` interpolates only string literals or
+        enclosing `for x in ('A', 'B'):` loop vars over constant string collections."""
+        if tree is None:
+            return False
+        const_for_vars: set[str] = set()
+        for sub in ast.walk(tree):
+            if isinstance(sub, ast.For) and isinstance(sub.target, ast.Name):
+                s = getattr(sub, "lineno", 0)
+                e = getattr(sub, "end_lineno", s)
+                if s <= lineno <= e and isinstance(sub.iter, (ast.Tuple, ast.List, ast.Set)) and sub.iter.elts and all(
+                    isinstance(el, ast.Constant) and isinstance(el.value, str) for el in sub.iter.elts
+                ):
+                    const_for_vars.add(sub.target.id)
+        if not const_for_vars:
+            return False
+
+        def _safe_expr(n: ast.AST) -> bool:
+            if isinstance(n, ast.Constant) and isinstance(n.value, (str, int, float, bool)):
+                return True
+            if isinstance(n, ast.Name) and n.id in const_for_vars:
+                return True
+            if isinstance(n, ast.JoinedStr):
+                return all(_safe_expr(v.value) if isinstance(v, ast.FormattedValue) else _safe_expr(v) for v in n.values)
+            if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Add):
+                return _safe_expr(n.left) and _safe_expr(n.right)
+            if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Mod):
+                if isinstance(n.right, ast.Tuple):
+                    return _safe_expr(n.left) and all(_safe_expr(el) for el in n.right.elts)
+                return _safe_expr(n.left) and _safe_expr(n.right)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "format":
+                return _safe_expr(n.func.value) and all(_safe_expr(a) for a in n.args) and all(_safe_expr(kw.value) for kw in n.keywords)
+            return False
+
+        return _safe_expr(query_arg)
+
+    def _c915_setattr_is_drf_allowlisted(self, setattr_node: ast.Call, enclosing_func: Optional[ast.AST],
+                                         tree: Optional[ast.AST], mod_name: str = "") -> bool:
+        """True only when `setattr(obj, k, v)` loops over `<ser>.validated_data.items()` and
+        `<ser>`'s `ModelSerializer.Meta.fields` (local or imported across `self.modules`, including
+        via `self.get_serializer(...)` -> `serializer_class = X`) is an explicit literal tuple/list
+        with zero privilege fields."""
+        if enclosing_func is None or tree is None or len(setattr_node.args) < 3:
+            return False
+        k_arg, v_arg = setattr_node.args[1], setattr_node.args[2]
+        if not (isinstance(k_arg, ast.Name) and isinstance(v_arg, ast.Name)):
+            return False
+        priv_fields = {"is_superuser", "is_staff", "groups", "user_permissions", "role", "is_admin", "__all__"}
+        ser_var = None
+        for sub in ast.walk(enclosing_func):
+            if (isinstance(sub, ast.For)
+                    and isinstance(sub.target, ast.Tuple) and len(sub.target.elts) == 2
+                    and isinstance(sub.target.elts[0], ast.Name) and sub.target.elts[0].id == k_arg.id
+                    and isinstance(sub.target.elts[1], ast.Name) and sub.target.elts[1].id == v_arg.id
+                    and isinstance(sub.iter, ast.Call) and isinstance(sub.iter.func, ast.Attribute)
+                    and sub.iter.func.attr == "items"
+                    and isinstance(sub.iter.func.value, ast.Attribute)
+                    and sub.iter.func.value.attr == "validated_data"
+                    and isinstance(sub.iter.func.value.value, ast.Name)):
+                if any(st_n is setattr_node for st in sub.body for st_n in ast.walk(st)):
+                    ser_var = sub.iter.func.value.value.id
+                    break
+        if not ser_var:
+            return False
+        ser_cls_name = None
+        for sub in ast.walk(enclosing_func):
+            if (isinstance(sub, ast.Assign)
+                    and any(isinstance(t, ast.Name) and t.id == ser_var for t in sub.targets)
+                    and isinstance(sub.value, ast.Call)):
+                callee = sub.value.func
+                if (isinstance(callee, ast.Attribute) and callee.attr == "get_serializer"
+                        and isinstance(callee.value, ast.Name) and callee.value.id == "self"):
+                    encl_cls = getattr(enclosing_func, "parent", None)
+                    if isinstance(encl_cls, ast.ClassDef):
+                        for c_st in encl_cls.body:
+                            if (isinstance(c_st, ast.Assign)
+                                    and any(isinstance(t, ast.Name) and t.id == "serializer_class" for t in c_st.targets)
+                                    and isinstance(c_st.value, (ast.Name, ast.Attribute))):
+                                ser_cls_name = (dotted_name(c_st.value) or "").rsplit(".", 1)[-1]
+                                break
+                else:
+                    ser_cls_name = (dotted_name(callee) or "").rsplit(".", 1)[-1]
+                break
+        if not ser_cls_name:
+            return False
+
+        candidate_trees = [tree]
+        if mod_name:
+            mod_imps = self.imports.get(mod_name, {}) if isinstance(getattr(self, "imports", None), dict) else {}
+            imp_target = mod_imps.get(ser_cls_name, "") if isinstance(mod_imps, dict) else ""
+            if imp_target and "." in imp_target:
+                imp_mod = imp_target.rsplit(".", 1)[0]
+                for m_key, m_tree in self.modules.items():
+                    if m_key == imp_mod or m_key.endswith(f".{imp_mod}"):
+                        candidate_trees.append(m_tree)
+        for c_tree in candidate_trees:
+            for cls in ast.walk(c_tree):
+                if isinstance(cls, ast.ClassDef) and cls.name == ser_cls_name:
+                    if not any("ModelSerializer" in (dotted_name(b.value if isinstance(b, ast.Subscript) else b) or "") for b in cls.bases):
+                        return False
+                    for item in cls.body:
+                        if isinstance(item, ast.ClassDef) and item.name == "Meta":
+                            for m_st in item.body:
+                                if isinstance(m_st, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "fields" for t in m_st.targets):
+                                    if not isinstance(m_st.value, (ast.List, ast.Tuple)) or not m_st.value.elts:
+                                        return False
+                                    vals = []
+                                    for el in m_st.value.elts:
+                                        if not (isinstance(el, ast.Constant) and isinstance(el.value, str)):
+                                            return False
+                                        vals.append(el.value)
+                                    return not (set(vals) & priv_fields)
+                    return False
+        return False
 
     def _enclosing_func_and_classes(
         self, sink: SecurityNode, record: Optional[SinkRecord] = None
@@ -52854,6 +53200,10 @@ class TaintTracker:
                              "PermissionDenied", "AuthenticationFailed"):
                     return True
 
+        if self._c862_ninja_endpoint_is_authed(fn, tree):
+            return True
+        if self._c862_decorator_disables_ninja_auth(fn):
+            return False
         return self._module_has_router_auth(tree)
 
     def _c862_module_protected_by_before_request_auth(self, mod_name: str, fn: Optional[ast.AST]) -> bool:
@@ -53078,7 +53428,16 @@ class TaintTracker:
             if fname:
                 func_scope = self._resolve_function_scope(fname, caller_scope)
                 if func_scope:
-                    self.call_sites_by_target.setdefault(func_scope, []).append((call_node, caller_scope, lineno))
+                    if self.low_ram_wave_size is not None:
+                        _cs_owner = scope_module(caller_scope)
+                        _prev_wave_mod = self._wave_store.current_module
+                        self._wave_store.current_module = _cs_owner
+                        try:
+                            self.call_sites_by_target.setdefault(func_scope, []).append((call_node, caller_scope, lineno))
+                        finally:
+                            self._wave_store.current_module = _prev_wave_mod
+                    else:
+                        self.call_sites_by_target.setdefault(func_scope, []).append((call_node, caller_scope, lineno))
         _t1 = _time.perf_counter()
         print(f"TimeCodeSecurity [PROFILE] Call site indexing: {_t1 - _t0:.2f}s ({len(self.raw_calls)} calls)", file=_sys.stderr)
 
