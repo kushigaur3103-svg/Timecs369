@@ -1,10 +1,16 @@
-# TimeCodeSecurity (`timecs`) v5.2.1
+# TimeCodeSecurity (`timecs`) v5.2.2
 
 Deterministic Python SAST, Reachable SCA, Secrets, and Container/IaC Security Scanner.
 
 > **No `pip install` needed:** Run `timecs` directly inside your own **GitHub Actions runner** (zero code leaves your repo, native **OASIS SARIF 2.1.0** alerts in the GitHub Security tab) or try the **Zero-Login Live Demo** (`/dashboard`).
 
 ---
+
+## What's New in v5.2.2
+
+- **Open Redirect (`CWE-601`):** Detects unvalidated `headers["Location"]` assignments and links findings to the real taint source and variable flow.
+- **Path Traversal (`CWE-22`):** Supports multi-argument `Path()` resolution and requires a trailing directory separator on `startswith` path prefix guards (including `str()` and `os.fspath()` wrappers).
+- **Class-State Taint (`CWE-89`):** Resolves `self.<method>()` and `cls.<method>()` calls and aligns bound receiver parameters for inter-method SQL injection tracking.
 
 ## What's New in v5.2.1
 
