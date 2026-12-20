@@ -7750,6 +7750,8 @@ _PHASE2_PARENT_OWNED = frozenset({
     "_source_id_index", "_source_id_index_len",
     "_file_to_mod_cache", "_file_to_mod_lower_cache", "_file_to_mod_len",
     "_c89_owner_index_cache", "_taint_reachable_modules", "_cascade_node_memo",
+    "_resolve_expr_local_memo", "_resolve_expr_active", "_resolve_expr_dirty",
+    "_resolve_expr_cycle_memo", "_resolve_expr_dep_stack",
     # Checkpoint telemetry. A child is a fresh tracker, so its `_checkpoint_t0` is still None and
     # `_phase2_grant`'s scalar branch would stamp that over the parent's real start time, which
     # `_analyze_pipeline` never writes again. Nothing in the engine reads these three back.
@@ -26800,26 +26802,120 @@ class TaintTracker:
 
         return False
 
+    def _mark_resolve_expr_dirty(self, dep_key=None) -> None:
+        active = getattr(self, "_resolve_expr_active", None)
+        dirty = getattr(self, "_resolve_expr_dirty", None)
+        if active and dirty is not None:
+            dirty.update(active)
+        if dep_key is not None:
+            dep_stack = getattr(self, "_resolve_expr_dep_stack", None)
+            if dep_stack:
+                dep_stack[-1].add(dep_key)
+
     def resolve_expression(self, node: ast.AST, sink: SecurityNode, scope_id: str, current_lineno: int, visited: Optional[set[str]] = None, call_context: Optional[dict[str, TaintValue]] = None) -> TaintValue:
         if isinstance(node, ast.Constant):
             return TaintValue(state=TaintState.CLEAN, confidence=1.0, last_operation="constant")
+        if node is None:
+            return self._resolve_expression_impl(node, sink, scope_id, current_lineno, visited, call_context)
         _memo = getattr(self, "_cascade_node_memo", None)
-        if _memo is not None and not call_context and node is not None:
+        _owns_local_memo = False
+        if _memo is None:
+            _memo = getattr(self, "_resolve_expr_local_memo", None)
+            if _memo is None:
+                _memo = {}
+                self._resolve_expr_local_memo = _memo
+                _owns_local_memo = True
+        _active = getattr(self, "_resolve_expr_active", None)
+        _owns_active = False
+        if _active is None:
+            _active = set()
+            _dirty = set()
+            _cycle_memo = {}
+            _dep_stack = []
+            self._resolve_expr_active = _active
+            self._resolve_expr_dirty = _dirty
+            self._resolve_expr_cycle_memo = _cycle_memo
+            self._resolve_expr_dep_stack = _dep_stack
+            _owns_active = True
+        else:
+            _dirty = self._resolve_expr_dirty
+            _cycle_memo = self._resolve_expr_cycle_memo
+            _dep_stack = self._resolve_expr_dep_stack
+        try:
             _smeta = getattr(sink, "metadata", None) if sink is not None else None
             _sloc = getattr(sink, "location", None) if sink is not None else None
             _sink_ctx = (
-                (_smeta.get("cwe"), _smeta.get("sink_type"), _smeta.get("category"), getattr(_sloc, "line", 0))
-                if _smeta is not None else None
+                (
+                    _smeta.get("cwe") if _smeta is not None else None,
+                    _smeta.get("sink_type") if _smeta is not None else None,
+                    _smeta.get("category") if _smeta is not None else None,
+                    getattr(_sloc, "file", None),
+                    getattr(_sloc, "line_start", 0),
+                )
+                if (_smeta is not None or _sloc is not None) else None
             )
-            _v_key = frozenset(visited) if visited else frozenset()
-            _mkey = ("resolve_expr", id(node), scope_id, current_lineno, _sink_ctx, _v_key)
+            _ctx_key = (
+                tuple(sorted(
+                    (
+                        k,
+                        (
+                            v.state,
+                            v.source_id,
+                            v.confidence,
+                            v.last_operation,
+                            tuple(v.path),
+                            v.proof_nodes[-1].node_id if v.proof_nodes else None,
+                        ),
+                    )
+                    for k, v in call_context.items()
+                ))
+                if call_context else None
+            )
+            _mkey = ("resolve_expr", id(node), scope_id, current_lineno, _sink_ctx, _ctx_key)
+            if _mkey in _active:
+                self._mark_resolve_expr_dirty(_mkey)
+                return self._resolve_expression_impl(node, sink, scope_id, current_lineno, visited, call_context)
             _ment = _memo.get(_mkey)
             if _ment is not None and _ment[0] is node:
                 return _ment[1]
-            _res = self._resolve_expression_impl(node, sink, scope_id, current_lineno, visited, call_context)
-            _memo[_mkey] = (node, _res)
+            _entry_visited = frozenset(visited) if visited else frozenset()
+            _cent = _cycle_memo.get(_mkey)
+            if _cent is not None and _cent[0] is node:
+                _c_res, _c_ext = _cent[1], _cent[2]
+                if not _c_ext or all((d in _active or d in _entry_visited) for d in _c_ext):
+                    if _active:
+                        _dirty.update(_active)
+                    if _dep_stack and _c_ext:
+                        _dep_stack[-1].update(_c_ext)
+                    return _c_res
+            _entry_active = frozenset(_active)
+            _my_deps: set = set()
+            _active.add(_mkey)
+            _dep_stack.append(_my_deps)
+            try:
+                _res = self._resolve_expression_impl(node, sink, scope_id, current_lineno, visited, call_context)
+                _is_dirty = _mkey in _dirty
+            finally:
+                _dep_stack.pop()
+                _active.discard(_mkey)
+                _dirty.discard(_mkey)
+            if _dep_stack and _my_deps:
+                _dep_stack[-1].update(_my_deps)
+            if not _is_dirty and not _my_deps:
+                if len(_memo) < 50000:
+                    _memo[_mkey] = (node, _res)
+            elif len(_cycle_memo) < 50000:
+                _ext_deps = frozenset(d for d in _my_deps if (d in _entry_active or d in _entry_visited))
+                _cycle_memo[_mkey] = (node, _res, _ext_deps)
             return _res
-        return self._resolve_expression_impl(node, sink, scope_id, current_lineno, visited, call_context)
+        finally:
+            if _owns_local_memo:
+                self._resolve_expr_local_memo = None
+            if _owns_active:
+                self._resolve_expr_active = None
+                self._resolve_expr_dirty = None
+                self._resolve_expr_cycle_memo = None
+                self._resolve_expr_dep_stack = None
 
     def _resolve_expression_impl(self, node: ast.AST, sink: SecurityNode, scope_id: str, current_lineno: int, visited: Optional[set[str]] = None, call_context: Optional[dict[str, TaintValue]] = None) -> TaintValue:
         if visited is None: visited = set()
@@ -26958,6 +27054,7 @@ class TaintTracker:
             if target_cls_scope:
                 attr_key = f"class_attr:{target_cls_scope}:{node.attr}"
                 if attr_key in visited:
+                    self._mark_resolve_expr_dirty(attr_key)
                     return TaintValue(state=TaintState.UNKNOWN, confidence=0.50, path=[f"{file_name}:self.{node.attr}"], last_operation="circular_attribute")
                 v_copy = visited.copy()
                 v_copy.add(attr_key)
@@ -27075,8 +27172,10 @@ class TaintTracker:
                           else "path_containment_proven")
                 return TaintValue(state=TaintState.CLEAN, confidence=1.0, path=[f"{file_name}:{node.id}", op_tag], last_operation=op_tag)
 
-            var_key = f"{scope_id}:{node.id}"
-            if var_key in visited: return TaintValue(state=TaintState.UNKNOWN, confidence=0.50, path=[f"{file_name}:{node.id}"], last_operation="circular_reference")
+            var_key = f"{scope_id}:{node.id}:{current_lineno}"
+            if var_key in visited:
+                self._mark_resolve_expr_dirty(var_key)
+                return TaintValue(state=TaintState.UNKNOWN, confidence=0.50, path=[f"{file_name}:{node.id}"], last_operation="circular_reference")
             visited.add(var_key)
             current_scope = scope_id
             records_before = []
@@ -27231,6 +27330,8 @@ class TaintTracker:
                                     v_copy.add(call_site_key)
                                     caller_taint = self.resolve_expression(arg_expr, sink, caller_scope, call_lineno, v_copy)
                                     caller_matches.append((caller_taint, call_node, caller_scope, call_lineno))
+                                else:
+                                    self._mark_resolve_expr_dirty(call_site_key)
 
                         # If any caller is confirmed tainted, preserve confirmed taint
                         tainted_matches = [m for m in caller_matches if m[0].state == TaintState.TAINTED]
@@ -27600,7 +27701,9 @@ class TaintTracker:
                                 break
                         if found_record:
                             comp_v_key = f"{scope_id}:{comp_key}:{found_record.lineno}"
-                            if comp_v_key not in visited:
+                            if comp_v_key in visited:
+                                self._mark_resolve_expr_dirty(comp_v_key)
+                            else:
                                 v_copy = visited.copy()
                                 v_copy.add(comp_v_key)
                                 res = self.resolve_expression(found_record.value_node, sink, found_record.scope_id, found_record.lineno, v_copy, call_context)
@@ -27663,7 +27766,9 @@ class TaintTracker:
                                         break
                                 if matched_key_val is not None:
                                     key_v_key = f"{found_base_record.scope_id}:{base_var}[{key}]:{found_base_record.lineno}"
-                                    if key_v_key not in visited:
+                                    if key_v_key in visited:
+                                        self._mark_resolve_expr_dirty(key_v_key)
+                                    else:
                                         v_copy = visited.copy()
                                         v_copy.add(key_v_key)
                                         return self.resolve_expression(matched_key_val, sink, found_base_record.scope_id, found_base_record.lineno, v_copy, call_context)
@@ -27935,7 +28040,9 @@ class TaintTracker:
             func_scope = self._resolve_function_scope(function_name, scope_id)
             if func_scope:
                 call_sig = f"call:{func_scope}:{current_lineno}"
-                if call_sig in visited: return TaintValue(state=TaintState.UNKNOWN, confidence=0.50, path=[f"recursive_call:{function_name}"], last_operation="recursion")
+                if call_sig in visited:
+                    self._mark_resolve_expr_dirty(call_sig)
+                    return TaintValue(state=TaintState.UNKNOWN, confidence=0.50, path=[f"recursive_call:{function_name}"], last_operation="recursion")
                 visited.add(call_sig)
 
                 func_node = self.functions[func_scope]
@@ -28112,7 +28219,9 @@ class TaintTracker:
                         break
                 if found_record:
                     comp_v_key = f"{scope_id}:{comp_key}:{found_record.lineno}"
-                    if comp_v_key not in visited:
+                    if comp_v_key in visited:
+                        self._mark_resolve_expr_dirty(comp_v_key)
+                    else:
                         v_copy = visited.copy()
                         v_copy.add(comp_v_key)
                         res = self.resolve_expression(found_record.value_node, sink, found_record.scope_id, found_record.lineno, v_copy, call_context)
@@ -28175,7 +28284,9 @@ class TaintTracker:
                                 break
                         if matched_key_val is not None:
                             key_v_key = f"{found_base_record.scope_id}:{base_var}[{key}]:{found_base_record.lineno}"
-                            if key_v_key not in visited:
+                            if key_v_key in visited:
+                                self._mark_resolve_expr_dirty(key_v_key)
+                            else:
                                 v_copy = visited.copy()
                                 v_copy.add(key_v_key)
                                 res = self.resolve_expression(matched_key_val, sink, found_base_record.scope_id, found_base_record.lineno, v_copy, call_context)
@@ -28193,13 +28304,17 @@ class TaintTracker:
                         if -len(val_node.elts) <= key < len(val_node.elts):
                             matched_elt = val_node.elts[key]
                             elt_v_key = f"{found_base_record.scope_id}:{base_var}[{key}]:{found_base_record.lineno}"
-                            if elt_v_key not in visited:
+                            if elt_v_key in visited:
+                                self._mark_resolve_expr_dirty(elt_v_key)
+                            else:
                                 v_copy = visited.copy()
                                 v_copy.add(elt_v_key)
                                 return self.resolve_expression(matched_elt, sink, found_base_record.scope_id, found_base_record.lineno, v_copy, call_context)
                     elif isinstance(val_node, (ast.ListComp, ast.GeneratorExp)):
                         elt_v_key = f"{found_base_record.scope_id}:{base_var}[*]:{found_base_record.lineno}"
-                        if elt_v_key not in visited:
+                        if elt_v_key in visited:
+                            self._mark_resolve_expr_dirty(elt_v_key)
+                        else:
                             v_copy = visited.copy()
                             v_copy.add(elt_v_key)
                             return self.resolve_expression(val_node.elt, sink, found_base_record.scope_id, found_base_record.lineno, v_copy, call_context)
