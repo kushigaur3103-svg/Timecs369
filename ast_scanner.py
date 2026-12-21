@@ -8868,6 +8868,10 @@ def _normalize_future_py_syntax(source: str) -> str:
     _fstr_end = getattr(tokenize, "FSTRING_END", None)
     _fstr_depth = 0
     _fstr_start_line: int | None = None
+    _tstr_start = getattr(tokenize, "TSTRING_START", None)
+    _tstr_end = getattr(tokenize, "TSTRING_END", None)
+    _tstr_depth = 0
+    _tstr_start_line: int | None = None
     string_interior_lines: set[int] = set()
     tstring_edits: list[tuple[int, int, int, str]] = []
     prev_tok = None
@@ -8883,6 +8887,24 @@ def _normalize_future_py_syntax(source: str) -> str:
                     for ln in range(_fstr_start_line + 1, tok.end[0] + 1):
                         string_interior_lines.add(ln)
                     _fstr_start_line = None
+        elif _tstr_start is not None and tok.type == _tstr_start:
+            if _tstr_depth == 0:
+                _tstr_start_line = tok.start[0]
+            _tstr_depth += 1
+            qpos = [idx for idx in (tok.string.find('"'), tok.string.find("'")) if idx >= 0]
+            if qpos:
+                plen = min(qpos)
+                prefix = tok.string[:plen]
+                if prefix in ("t", "T", "rt", "rT", "Rt", "RT", "tr", "tR", "Tr", "TR"):
+                    repl = ("rf" if "r" in prefix.lower() else "f")
+                    tstring_edits.append((tok.start[0], tok.start[1], tok.start[1] + plen, repl))
+        elif _tstr_end is not None and tok.type == _tstr_end:
+            if _tstr_depth > 0:
+                _tstr_depth -= 1
+                if _tstr_depth == 0 and _tstr_start_line is not None and tok.end[0] > _tstr_start_line:
+                    for ln in range(_tstr_start_line + 1, tok.end[0] + 1):
+                        string_interior_lines.add(ln)
+                    _tstr_start_line = None
         if tok.type == tokenize.STRING:
             if tok.end[0] > tok.start[0]:
                 for ln in range(tok.start[0] + 1, tok.end[0] + 1):
