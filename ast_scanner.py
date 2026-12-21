@@ -9219,6 +9219,9 @@ class TaintTracker:
             for fpath, code in self.files.items():
                 mod_name = fpath.replace("\\\\", "/").replace(".py", "").replace("/", ".")
                 if mod_name.endswith(".__init__"): mod_name = mod_name[:-9]
+                if isinstance(code, str) and "\x00" in code:
+                    self.skipped_files[fpath] = "ValueError: source code string cannot contain null bytes"
+                    continue
                 try:
                     tree, _nat_reader = _native_parse_with_provenance(code, filename=fpath)
                     if tree is None:
@@ -9266,7 +9269,7 @@ class TaintTracker:
             if not _reason.startswith("SyntaxError"):
                 continue
             _src = self.files.get(_fpath)
-            if not isinstance(_src, str):
+            if not isinstance(_src, str) or "\x00" in _src:
                 continue
             _tree, _bypassed, _reader = parse_source_tolerant_with_provenance(
                 _src, _fpath, parser_mode=self.parser_mode
