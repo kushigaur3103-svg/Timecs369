@@ -781,6 +781,7 @@ SOURCE_REGISTRY = {
     # "request.session.get": {"operation": "SESSION_ACCESS", "source_type": "USER_CONTROLLED"},  # REMOVED - FP source
     # "request.session": {"operation": "SESSION_ACCESS", "source_type": "USER_CONTROLLED"},      # REMOVED - FP source
     "sys.argv": {"operation": "CLI_ARGUMENT_ACCESS", "source_type": "USER_CONTROLLED"},
+    "os.sys.argv": {"operation": "CLI_ARGUMENT_ACCESS", "source_type": "USER_CONTROLLED"},
     "os.environ.get": {"operation": "ENVIRONMENT_VARIABLE_ACCESS", "source_type": "USER_CONTROLLED"},
     "os.environ": {"operation": "ENVIRONMENT_VARIABLE_ACCESS", "source_type": "USER_CONTROLLED"},
     "input": {"operation": "STDIN_READ", "source_type": "USER_CONTROLLED"},
@@ -9157,6 +9158,7 @@ class TaintTracker:
                 print(f"TimeCodeSecurity [GOVERNOR] parallel parsing disabled "
                       f"({self.parallel_fallback_reason}); serial re-parse of all "
                       f"{len(self.files)} file(s)", file=sys.stderr)
+        _inline_compat_rescued: dict[str, str] = {}
         if self.parser_mode == "treesitter":
             # Opt-in CST path: the packer reads every file, so PEP 695 / PEP 701 source never has to
             # fail natively first to be analysed. A file the packer will not vouch for is still handed
@@ -9218,7 +9220,13 @@ class TaintTracker:
                 mod_name = fpath.replace("\\\\", "/").replace(".py", "").replace("/", ".")
                 if mod_name.endswith(".__init__"): mod_name = mod_name[:-9]
                 try:
-                    tree = _ast_parse_compat(code, filename=fpath)
+                    tree, _nat_reader = _native_parse_with_provenance(code, filename=fpath)
+                    if tree is None:
+                        tree = _ast_parse_compat(code, filename=fpath)
+                    if _nat_reader == "compat":
+                        _inline_compat_rescued[fpath] = "compat"
+                        print(f"TimeCodeSecurity [RESCUED-SYNTAX-COMPAT] {fpath}: recovered complete AST "
+                              f"via future-syntax compatibility normalization", file=sys.stderr)
                     _fast_link_ast_parents(tree)
                     self.modules[mod_name] = tree
                     self.file_paths[mod_name] = fpath
@@ -9253,7 +9261,7 @@ class TaintTracker:
         # `recovered_files` stays the block-substitution ledger and `rescued_files` the tree-sitter one,
         # so a report can always say which mechanism produced which module.
         self.recovered_files: dict[str, list] = {}
-        self.rescued_files: dict[str, str] = {}
+        self.rescued_files: dict[str, str] = dict(_inline_compat_rescued)
         for _fpath, _reason in list(self.skipped_files.items()):
             if not _reason.startswith("SyntaxError"):
                 continue
@@ -22782,7 +22790,7 @@ class TaintTracker:
                     return True
             elif isinstance(sub, ast.Attribute):
                 d = dotted_name(sub) or ""
-                if d == "sys.argv" or d.startswith("sys.argv."):
+                if d in ("sys.argv", "os.sys.argv") or d.startswith(("sys.argv.", "os.sys.argv.")):
                     return True
                 root = d.split(".")[0]
                 if root in self._HTTP_CLI_UNTRUSTED_ROOTS:
@@ -28378,13 +28386,14 @@ class TaintTracker:
             dname_val = dotted_name(node.value)
             framework_sources = (
                 "request.args", "request.form", "request.values", "request.headers",
-                "request.cookies", "request.GET", "request.POST", "request.query_params", "sys.argv",
+                "request.cookies", "request.GET", "request.POST", "request.query_params",
+                "sys.argv", "os.sys.argv",
                 "os.environ", "request.META", "request.FILES", "request.data"
             )
             if norm_val in framework_sources or dname_val in framework_sources:
                 loc = location(node, file_name)
                 is_env = (norm_val == "os.environ" or dname_val == "os.environ")
-                is_sys_argv = (norm_val == "sys.argv" or dname_val == "sys.argv")
+                is_sys_argv = (norm_val in ("sys.argv", "os.sys.argv") or dname_val in ("sys.argv", "os.sys.argv"))
                 is_req_data = (norm_val == "request.data" or dname_val == "request.data")
                 target_state = TaintState.UNKNOWN if (is_sys_argv or is_env) else TaintState.TAINTED
                 target_conf = 0.50 if (is_sys_argv or is_env) else 1.0
@@ -52009,7 +52018,7 @@ class TaintTracker:
                         return True
             elif isinstance(sub, ast.Attribute):
                 d = dotted_name(sub) or ""
-                if d == "sys.argv" or d.startswith("sys.argv.") or d == "sys.stdin" or d.startswith("sys.stdin."):
+                if d in ("sys.argv", "os.sys.argv", "sys.stdin") or d.startswith(("sys.argv.", "os.sys.argv.", "sys.stdin.")):
                     return True
                 if d == "os.environ" or d.startswith("os.environ."):
                     if allow_env:

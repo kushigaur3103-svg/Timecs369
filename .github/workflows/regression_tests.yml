@@ -46,11 +46,11 @@ jobs:
         run: |
           python -m unittest -v tests/test_v524_regressions.py
 
-      - name: Run verified parser, determinism, and hunt regression tests
+      - name: Run verified parser, baseline, SCA, determinism, and hunt regression tests
         run: |
-          python -m pytest -q tests/test_treesitter_rescue.py tests/test_perf_determinism.py tests/test_v522_hunt_bugfixes.py
+          python -m pytest -q tests/test_treesitter_rescue.py tests/test_resilient_parser.py tests/test_v333_quality_gates_baseline_sca.py tests/test_perf_determinism.py tests/test_v522_hunt_bugfixes.py
 
-      - name: Report pre-existing main drift (non-blocking until v5.2.5 audit)
+      - name: Report pre-existing v3.11 policy-drift clusters (pending approval)
         continue-on-error: true
         run: |
-          python -m pytest -q --tb=short tests/test_resilient_parser.py tests/test_v333_quality_gates_baseline_sca.py tests/test_v311_ram_and_fps.py
+          python -m pytest -q --tb=short tests/test_v311_ram_and_fps.py
