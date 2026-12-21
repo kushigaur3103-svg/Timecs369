@@ -293,9 +293,9 @@ class TestWheelWorkflow:
             matrix = (job.get("strategy") or {}).get("matrix") or {}
             if "python-version" in matrix:
                 versions = matrix["python-version"]
-        assert versions == ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        assert versions == ["3.11", "3.12", "3.13", "3.14", "3.15", "3.16"]
         assert "cython>=3.3.0" in text
         assert '"cython>=3.0"' not in text
-        assert "Verify exact 15 wheels before Official PyPI publish" in text
-        assert 'test "$COUNT" -eq 15' in text
+        assert "Verify exact 18 wheels before Official PyPI publish" in text
+        assert 'test "$COUNT" -eq 18' in text
         assert "-eq 12" not in text

@@ -85,11 +85,36 @@ def is_non_production_path(path: Path, root: Path) -> bool:
 
 
 def _read_and_parse_one(path: str) -> dict:
-    """Read + parse one file into the worker entry shape; never raises."""
+    """Read + parse one file into the worker entry shape; never raises.
+
+    Falls back to future-syntax compatibility normalization and complete verified
+    tree-sitter ``clean_parse`` so low-RAM wave and fallback cross-file indexing
+    cover the same Python 3.14 and PEP 695 files as the main scanner.
+    """
     try:
         source = Path(path).read_text(encoding="utf-8", errors="replace")
-        return {"path": path, "source": source,
-                "tree": ast.parse(source, filename=path), "error": None}
+        try:
+            tree = ast.parse(source, filename=path)
+            return {"path": path, "source": source, "tree": tree, "error": None}
+        except SyntaxError as orig_exc:
+            # 1) Try future-syntax compatibility normalization (e.g. Python 3.14 `except A, B:`).
+            try:
+                from ast_scanner import _ast_parse_compat
+                tree = _ast_parse_compat(source, filename=path)
+                return {"path": path, "source": source, "tree": tree, "error": None}
+            except SyntaxError:
+                pass
+            except Exception:
+                pass
+            # 2) Try verified complete tree-sitter rescue (e.g. PEP 695 on Python 3.11).
+            try:
+                from tcs.treesitter_packer import clean_parse
+                tree = clean_parse(source, filename=path)
+                if tree is not None:
+                    return {"path": path, "source": source, "tree": tree, "error": None}
+            except Exception:
+                pass
+            raise orig_exc
     except Exception as exc:
         return {"path": path, "source": None, "tree": None,
                 "error": f"{type(exc).__name__}: {exc}"[:200]}

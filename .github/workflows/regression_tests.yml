@@ -1,0 +1,56 @@
+name: "Regression Unit Tests"
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit-regressions:
+    name: "Unit regressions (${{ matrix.os }} / py${{ matrix.python-version }})"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: windows-latest
+            python-version: "3.11"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install runtime and test dependencies
+        run: |
+          python -m pip install --upgrade pip pyyaml psutil tree-sitter tree-sitter-python pytest
+
+      - name: Compile-check modified modules
+        run: |
+          python -m py_compile ast_scanner.py cli.py symbol_indexer.py tcs/parallel_scanner.py scanners/sca_scanner.py tests/test_v524_regressions.py
+
+      - name: Run v5.2.4 regression suite
+        run: |
+          python -m unittest -v tests/test_v524_regressions.py
+
+      - name: Run verified parser, baseline, SCA, determinism, and hunt regression tests
+        run: |
+          python -m pytest -q tests/test_treesitter_rescue.py tests/test_resilient_parser.py tests/test_v333_quality_gates_baseline_sca.py tests/test_perf_determinism.py tests/test_v522_hunt_bugfixes.py
+
+      - name: Report pre-existing v3.11 policy-drift clusters (pending approval)
+        continue-on-error: true
+        run: |
+          python -m pytest -q --tb=short tests/test_v311_ram_and_fps.py

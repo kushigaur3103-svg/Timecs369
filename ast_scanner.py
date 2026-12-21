@@ -29,9 +29,14 @@ from tcs.analysis.function_contracts import FunctionContractExtractor, FunctionS
 
 # TimeCodeSecurity: Safe parallel parsing with hardware governance
 try:
-    from tcs.parallel_scanner import _parse_single_file, parse_files_parallel
+    from tcs.parallel_scanner import (
+        PARALLEL_PARSE_MIN_FILES,
+        _parse_single_file,
+        parse_files_parallel,
+    )
     PARALLEL_PARSING_AVAILABLE = True
 except ImportError:
+    PARALLEL_PARSE_MIN_FILES = 10
     PARALLEL_PARSING_AVAILABLE = False
 
 # TimeCodeSecurity: Phase 2 syntax-rescue shield. `tcs.treesitter_packer` reads a *tolerant*
@@ -776,6 +781,7 @@ SOURCE_REGISTRY = {
     # "request.session.get": {"operation": "SESSION_ACCESS", "source_type": "USER_CONTROLLED"},  # REMOVED - FP source
     # "request.session": {"operation": "SESSION_ACCESS", "source_type": "USER_CONTROLLED"},      # REMOVED - FP source
     "sys.argv": {"operation": "CLI_ARGUMENT_ACCESS", "source_type": "USER_CONTROLLED"},
+    "os.sys.argv": {"operation": "CLI_ARGUMENT_ACCESS", "source_type": "USER_CONTROLLED"},
     "os.environ.get": {"operation": "ENVIRONMENT_VARIABLE_ACCESS", "source_type": "USER_CONTROLLED"},
     "os.environ": {"operation": "ENVIRONMENT_VARIABLE_ACCESS", "source_type": "USER_CONTROLLED"},
     "input": {"operation": "STDIN_READ", "source_type": "USER_CONTROLLED"},
@@ -6128,6 +6134,50 @@ def _literal_text(node, assignments_by_scope, scope_id="", lineno=0, seen=None):
     return None
 
 
+def _c89_iterable_is_mutated(iter_name: str, assignments_by_scope, scope_id: str, lineno: int) -> bool:
+    """True when ``iter_name`` is mutated via subscript assign, AugAssign, alias, or mutators."""
+    _recs = _assignment_records(assignments_by_scope, iter_name, scope_id, lineno)
+    if not _recs:
+        return False
+    _prefix = f"{iter_name}["
+    if any(
+        isinstance(k, tuple) and len(k) == 2 and k[0] == scope_id and k[1].startswith(_prefix)
+        for k in assignments_by_scope
+    ):
+        return True
+    _fn = None
+    _cur = getattr(_recs[0].value_node, "parent", None)
+    while _cur is not None:
+        if isinstance(_cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
+            _fn = _cur
+            break
+        _cur = getattr(_cur, "parent", None)
+    if _fn is None:
+        # Fail closed when parent links are missing so we cannot prove immutability.
+        return True
+    _MUTATOR_METHODS = (
+        "append", "extend", "insert", "pop", "sort",
+        "clear", "reverse", "update", "add", "remove", "setdefault", "popitem",
+    )
+    for _sub in ast.walk(_fn):
+        if (isinstance(_sub, ast.Call) and isinstance(_sub.func, ast.Attribute)
+                and isinstance(_sub.func.value, ast.Name)
+                and _sub.func.value.id == iter_name
+                and _sub.func.attr in _MUTATOR_METHODS):
+            return True
+        if (isinstance(_sub, ast.AugAssign)
+                and isinstance(_sub.target, ast.Name)
+                and _sub.target.id == iter_name):
+            return True
+        # Fail closed on bare RHS aliasing (e.g. `alias = sequences`).
+        if isinstance(_sub, ast.Assign) and isinstance(_sub.value, ast.Name) and _sub.value.id == iter_name:
+            return True
+        if (isinstance(_sub, ast.AnnAssign) and _sub.value is not None
+                and isinstance(_sub.value, ast.Name) and _sub.value.id == iter_name):
+            return True
+    return False
+
+
 def _c89_statement_is_literal_only(node, assignments_by_scope, scope_id="", lineno=0, seen=None, literal_env=None):
     """True when every character of this SQL text was typed by the author.
 
@@ -6197,30 +6247,8 @@ def _c89_statement_is_literal_only(node, assignments_by_scope, scope_id="", line
                 _j_recs = _assignment_records(assignments_by_scope, join_arg.id, scope_id, lineno)
                 # Fail closed if the list variable is mutated via .append/.extend/+= or subscript assign.
                 if _j_recs:
-                    _j_prefix = f"{join_arg.id}["
-                    if any(
-                        isinstance(k, tuple) and len(k) == 2 and k[0] == scope_id and k[1].startswith(_j_prefix)
-                        for k in assignments_by_scope
-                    ):
+                    if _c89_iterable_is_mutated(join_arg.id, assignments_by_scope, scope_id, lineno):
                         return False
-                    _j_fn = None
-                    _j_cur = getattr(_j_recs[0].value_node, "parent", None)
-                    while _j_cur is not None:
-                        if isinstance(_j_cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
-                            _j_fn = _j_cur
-                            break
-                        _j_cur = getattr(_j_cur, "parent", None)
-                    if _j_fn is not None:
-                        for _sub in ast.walk(_j_fn):
-                            if (isinstance(_sub, ast.Call) and isinstance(_sub.func, ast.Attribute)
-                                    and isinstance(_sub.func.value, ast.Name)
-                                    and _sub.func.value.id == join_arg.id
-                                    and _sub.func.attr in ("append", "extend", "insert", "pop", "sort")):
-                                return False
-                            if (isinstance(_sub, ast.AugAssign)
-                                    and isinstance(_sub.target, ast.Name)
-                                    and _sub.target.id == join_arg.id):
-                                return False
                     if all(
                         _c89_statement_is_literal_only(r.value_node, assignments_by_scope, r.scope_id, r.lineno, seen, literal_env)
                         for r in _j_recs
@@ -6232,6 +6260,10 @@ def _c89_statement_is_literal_only(node, assignments_by_scope, scope_id="", line
                     and len(join_arg.generators) == 1
                     and not join_arg.generators[0].is_async):
                 gen = join_arg.generators[0]
+                if isinstance(gen.iter, ast.Name) and _c89_iterable_is_mutated(
+                    gen.iter.id, assignments_by_scope, scope_id, lineno
+                ):
+                    return False
                 if not _c89_statement_is_literal_only(gen.iter, assignments_by_scope, scope_id, lineno, seen, literal_env):
                     return False
                 bound_names: list[str] = []
@@ -6263,6 +6295,12 @@ def _c89_statement_is_literal_only(node, assignments_by_scope, scope_id="", line
             and len(node.generators) == 1
             and not node.generators[0].is_async):
         gen = node.generators[0]
+        # Fail closed if the comprehension's iterable is a local variable mutated via
+        # .append/.extend/.insert/.pop/.sort/+= or subscript assignment.
+        if isinstance(gen.iter, ast.Name) and _c89_iterable_is_mutated(
+            gen.iter.id, assignments_by_scope, scope_id, lineno
+        ):
+            return False
         if _c89_statement_is_literal_only(gen.iter, assignments_by_scope, scope_id, lineno, seen, literal_env):
             _lc_names: list[str] = []
             def _lc_targets(tgt):
@@ -8812,39 +8850,106 @@ def _normalise_parser_mode(parser_mode) -> str:
 
 
 def _normalize_future_py_syntax(source: str) -> str:
-    out = []
-    for line in source.splitlines(keepends=True):
-        st = line.lstrip(" \t")
-        ind = line[:len(line) - len(st)]
-        if st.startswith(("lazy ", "lazy\t")):
-            al = st[4:].lstrip(" \t")
-            if al.startswith(("import ", "import\t", "from ", "from\t")):
-                line = ind + al
-        elif st.startswith("except ") and not st.startswith(("except (", "except*")):
-            body, sep, com = st.partition("#")
-            if ":" in body:
-                hdr, _, tail = body.partition(":")
-                cl = hdr[7:].strip()
-                if "," in cl and "(" not in cl:
-                    if " as " in cl:
-                        ep, _, ap = cl.partition(" as ")
-                        line = ind + "except (" + ep.strip() + ") as " + ap.strip() + ":" + tail + sep + com
+    """Token-safe compatibility rewrite for future Python syntax (lazy imports, PEP 758
+    unparenthesized multi-except, PEP 695 `type` aliases, and PEP 750 t-string prefixes).
+
+    Never rewrites content inside comments or string literals (including multiline strings),
+    and strictly preserves line numbers. Falls back to returning ``source`` unchanged if
+    tokenization fails.
+    """
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+    except (tokenize.TokenError, IndentationError, ValueError):
+        return source
+    lines = source.splitlines(keepends=True)
+    # Identify lines that are strictly inside a multiline string literal or f-string so
+    # line-prefix rewrites never touch string contents.
+    _fstr_start = getattr(tokenize, "FSTRING_START", None)
+    _fstr_end = getattr(tokenize, "FSTRING_END", None)
+    _fstr_depth = 0
+    _fstr_start_line: int | None = None
+    string_interior_lines: set[int] = set()
+    tstring_edits: list[tuple[int, int, int, str]] = []
+    prev_tok = None
+    for tok in tokens:
+        if _fstr_start is not None and tok.type == _fstr_start:
+            if _fstr_depth == 0:
+                _fstr_start_line = tok.start[0]
+            _fstr_depth += 1
+        elif _fstr_end is not None and tok.type == _fstr_end:
+            if _fstr_depth > 0:
+                _fstr_depth -= 1
+                if _fstr_depth == 0 and _fstr_start_line is not None and tok.end[0] > _fstr_start_line:
+                    for ln in range(_fstr_start_line + 1, tok.end[0] + 1):
+                        string_interior_lines.add(ln)
+                    _fstr_start_line = None
+        if tok.type == tokenize.STRING:
+            if tok.end[0] > tok.start[0]:
+                for ln in range(tok.start[0] + 1, tok.end[0] + 1):
+                    string_interior_lines.add(ln)
+            if (prev_tok is not None and prev_tok.type == tokenize.NAME
+                    and prev_tok.string in ("t", "T", "rt", "rT", "Rt", "RT", "tr", "tR", "Tr", "TR")
+                    and prev_tok.end == tok.start
+                    and tok.string.startswith(('"', "'"))):
+                repl = ("rf" if "r" in prev_tok.string.lower() else "f")
+                tstring_edits.append((prev_tok.start[0], prev_tok.start[1], prev_tok.end[1], repl))
+        prev_tok = tok
+    # Apply t-string prefix replacements per line from right to left (preserves line numbers).
+    edits_by_line: dict[int, list[tuple[int, int, str]]] = {}
+    for ln, c0, c1, repl in tstring_edits:
+        edits_by_line.setdefault(ln, []).append((c0, c1, repl))
+    out: list[str] = []
+    for idx, line in enumerate(lines, 1):
+        if idx in edits_by_line:
+            for c0, c1, repl in sorted(edits_by_line[idx], key=lambda item: item[0], reverse=True):
+                line = line[:c0] + repl + line[c1:]
+        if idx not in string_interior_lines:
+            st = line.lstrip(" \t")
+            ind = line[:len(line) - len(st)]
+            if st.startswith(("lazy ", "lazy\t")):
+                al = st[4:].lstrip(" \t")
+                if al.startswith(("import ", "import\t", "from ", "from\t")):
+                    line = ind + al
+            elif st.startswith("except ") and not st.startswith(("except (", "except*")):
+                body, sep, com = st.partition("#")
+                if ":" in body:
+                    hdr, _, tail = body.partition(":")
+                    cl = hdr[7:].strip()
+                    if "," in cl and "(" not in cl:
+                        if " as " in cl:
+                            ep, _, ap = cl.partition(" as ")
+                            line = ind + "except (" + ep.strip() + ") as " + ap.strip() + ":" + tail + sep + com
+                        else:
+                            line = ind + "except (" + cl + "):" + tail + sep + com
+            elif st.startswith("type ") and "=" in st:
+                rest = st[5:].lstrip(" \t")
+                nm = ""
+                for ch in rest:
+                    if ch.isalnum() or ch == "_":
+                        nm += ch
                     else:
-                        line = ind + "except (" + cl + "):" + tail + sep + com
-        elif st.startswith("type ") and "=" in st:
-            rest = st[5:].lstrip(" \t")
-            nm = ""
-            for ch in rest:
-                if ch.isalnum() or ch == "_": nm += ch
-                else: break
-            aft = rest[len(nm):].lstrip(" \t")
-            if nm and aft.startswith(("=", "[")):
-                line = ind + nm + " " + st[st.find("="):]
+                        break
+                aft = rest[len(nm):].lstrip(" \t")
+                if nm and aft.startswith(("=", "[")):
+                    line = ind + nm + " " + st[st.find("="):]
         out.append(line)
-    res = "".join(out)
-    res = re.sub(r'(?<![A-Za-z0-9_])([rR]?)[tT]"', r'\1f"', res)
-    res = re.sub(r"(?<![A-Za-z0-9_])([rR]?)[tT]'", r"\1f'", res)
-    return res
+    return "".join(out)
+
+def _native_parse_with_provenance(source: str, filename: str = "<unknown>"):
+    """Return ``(tree, reader)`` where ``reader`` is ``"native"``, ``"compat"``, or ``None``.
+
+    Non-SyntaxError exceptions (e.g. embedded NUL ``ValueError``) propagate unchanged.
+    """
+    try:
+        return getattr(ast, "parse")(source, filename=filename), "native"
+    except SyntaxError:
+        norm = _normalize_future_py_syntax(source)
+        if norm != source:
+            try:
+                return getattr(ast, "parse")(norm, filename=filename), "compat"
+            except SyntaxError:
+                pass
+        return None, None
 
 def _ast_parse_compat(source: str, filename: str = "<unknown>"):
     try:
@@ -8895,6 +9000,33 @@ def _tolerant_sweep(source: str, filename: str):
     return None, sorted(replaced)
 
 
+def parse_source_tolerant_with_provenance(source: str, filename: str, parser_mode: str = DEFAULT_PARSER_MODE):
+    """Like ``parse_source_tolerant``, returning ``(tree | None, bypassed, reader)``.
+
+    ``reader`` is one of ``"native"``, ``"compat"``, ``"treesitter"``, ``"sweep"``, or ``None``.
+    """
+    if parser_mode == "treesitter":
+        ts_tree = _treesitter_rescue(source, filename)
+        if ts_tree is not None:
+            return ts_tree, [], "treesitter"
+        nat_tree, nat_reader = _native_parse_with_provenance(source, filename)
+        if nat_tree is not None:
+            return nat_tree, [], nat_reader
+    elif parser_mode == "ast":
+        nat_tree, nat_reader = _native_parse_with_provenance(source, filename)
+        if nat_tree is not None:
+            return nat_tree, [], nat_reader
+    else:
+        nat_tree, nat_reader = _native_parse_with_provenance(source, filename)
+        if nat_tree is not None:
+            return nat_tree, [], nat_reader
+        ts_tree = _treesitter_rescue(source, filename)
+        if ts_tree is not None:
+            return ts_tree, [], "treesitter"
+    tree, bypassed = _tolerant_sweep(source, filename)
+    return tree, bypassed, ("sweep" if tree is not None else None)
+
+
 def parse_source_tolerant(source: str, filename: str, parser_mode: str = DEFAULT_PARSER_MODE):
     """Ask the readers the configured mode allows, in order, and sweep only if all of them fail.
 
@@ -8903,24 +9035,18 @@ def parse_source_tolerant(source: str, filename: str, parser_mode: str = DEFAULT
     file as a whole one.
 
     An empty `bypassed_block_start_lines` on a file whose first parse failed means the tree came from
-    the tree-sitter shield - nothing had to be removed for it to parse.
+    the tree-sitter shield or future-syntax compatibility normalization - nothing had to be removed
+    for it to parse.
 
     `parser_mode` only reorders the readers, it never adds one and never lets a mode skip the sweep:
     `"treesitter"` asks the packer first, `"ast"` forbids it, `"hybrid"` keeps the historic order -
     native parse, and the packer only after that raised - so a valid file still costs exactly one
     `ast.parse` call and nothing else.
     """
-    if parser_mode == "treesitter":
-        readers = (_treesitter_rescue, _native_parse_once)
-    elif parser_mode == "ast":
-        readers = (_native_parse_once,)
-    else:
-        readers = (_native_parse_once, _treesitter_rescue)
-    for read in readers:
-        tree = read(source, filename)
-        if tree is not None:
-            return tree, []
-    return _tolerant_sweep(source, filename)
+    tree, bypassed, _reader = parse_source_tolerant_with_provenance(
+        source, filename, parser_mode=parser_mode
+    )
+    return tree, bypassed
 
 
 _C117_NUMERIC_EXACT_NAMES = frozenset(("step", "steps", "epoch", "epochs", "loss", "losses", "lr", "learning_rate",
@@ -9012,7 +9138,7 @@ class TaintTracker:
         # `Request`'s origin, and a stem maps to exactly one tree inside one scan.
         self._cwe918_query_builder_memo: dict[tuple[str, str], bool] = {}
         _parallel_parsing_failed = False
-        if PARALLEL_PARSING_AVAILABLE and len(self.files) > 10 and self.parser_mode != "treesitter":
+        if PARALLEL_PARSING_AVAILABLE and len(self.files) > PARALLEL_PARSE_MIN_FILES and self.parser_mode != "treesitter":
             # Only use parallel parsing for larger workloads (>10 files)
             try:
                 (self.modules, self.file_paths, self.skipped_files,
@@ -9032,6 +9158,7 @@ class TaintTracker:
                 print(f"TimeCodeSecurity [GOVERNOR] parallel parsing disabled "
                       f"({self.parallel_fallback_reason}); serial re-parse of all "
                       f"{len(self.files)} file(s)", file=sys.stderr)
+        _inline_compat_rescued: dict[str, str] = {}
         if self.parser_mode == "treesitter":
             # Opt-in CST path: the packer reads every file, so PEP 695 / PEP 701 source never has to
             # fail natively first to be analysed. A file the packer will not vouch for is still handed
@@ -9092,8 +9219,17 @@ class TaintTracker:
             for fpath, code in self.files.items():
                 mod_name = fpath.replace("\\\\", "/").replace(".py", "").replace("/", ".")
                 if mod_name.endswith(".__init__"): mod_name = mod_name[:-9]
+                if isinstance(code, str) and "\x00" in code:
+                    self.skipped_files[fpath] = "ValueError: source code string cannot contain null bytes"
+                    continue
                 try:
-                    tree = _ast_parse_compat(code, filename=fpath)
+                    tree, _nat_reader = _native_parse_with_provenance(code, filename=fpath)
+                    if tree is None:
+                        tree = _ast_parse_compat(code, filename=fpath)
+                    if _nat_reader == "compat":
+                        _inline_compat_rescued[fpath] = "compat"
+                        print(f"TimeCodeSecurity [RESCUED-SYNTAX-COMPAT] {fpath}: recovered complete AST "
+                              f"via future-syntax compatibility normalization", file=sys.stderr)
                     _fast_link_ast_parents(tree)
                     self.modules[mod_name] = tree
                     self.file_paths[mod_name] = fpath
@@ -9128,14 +9264,16 @@ class TaintTracker:
         # `recovered_files` stays the block-substitution ledger and `rescued_files` the tree-sitter one,
         # so a report can always say which mechanism produced which module.
         self.recovered_files: dict[str, list] = {}
-        self.rescued_files: dict[str, str] = {}
+        self.rescued_files: dict[str, str] = dict(_inline_compat_rescued)
         for _fpath, _reason in list(self.skipped_files.items()):
             if not _reason.startswith("SyntaxError"):
                 continue
             _src = self.files.get(_fpath)
-            if not isinstance(_src, str):
+            if not isinstance(_src, str) or "\x00" in _src:
                 continue
-            _tree, _bypassed = parse_source_tolerant(_src, _fpath, parser_mode=self.parser_mode)
+            _tree, _bypassed, _reader = parse_source_tolerant_with_provenance(
+                _src, _fpath, parser_mode=self.parser_mode
+            )
             if _tree is None:
                 continue
             _mod = _fpath.replace("\\\\", "/").replace(".py", "").replace("/", ".")
@@ -9155,11 +9293,20 @@ class TaintTracker:
                       f"{_bypassed[0]} "
                       f"({len(_bypassed)} block(s) replaced by pass: {','.join(map(str, _bypassed))})",
                       file=sys.stderr)
-            else:
+            elif _reader == "compat":
+                self.rescued_files[_fpath] = "compat"
+                print(f"TimeCodeSecurity [RESCUED-SYNTAX-COMPAT] {_fpath}: recovered complete AST "
+                      f"via future-syntax compatibility normalization", file=sys.stderr)
+            elif _reader == "treesitter":
                 # The shield already logged [RESCUED-TREESITTER] when it handed the tree back.
                 self.rescued_files[_fpath] = "treesitter"
         if self.recovered_files or self.rescued_files:
             # Counters stay truthful: a recovered file was never parsed *and* is not unparseable now.
+            _n_compat = sum(1 for v in self.rescued_files.values() if v == "compat")
+            _n_ts = sum(1 for v in self.rescued_files.values() if v == "treesitter")
+            print(f"TimeCodeSecurity [PARSE-SUMMARY] rescued_compat={_n_compat} "
+                  f"rescued_treesitter={_n_ts} recovered_partial={len(self.recovered_files)} "
+                  f"unparseable={len(self.skipped_files)}", file=sys.stderr)
             if self.recovered_files:
                 self.parse_stats["recovered"] = len(self.recovered_files)
             if self.rescued_files:
@@ -9665,7 +9812,9 @@ class TaintTracker:
             source = self.files.get(fpath)
             if not isinstance(source, str):
                 continue
-            tree, bypassed = parse_source_tolerant(source, fpath, parser_mode=self.parser_mode)
+            tree, bypassed, reader = parse_source_tolerant_with_provenance(
+                source, fpath, parser_mode=self.parser_mode
+            )
             if tree is None:
                 continue
             module = self._wave_module_name(fpath)
@@ -9679,8 +9828,18 @@ class TaintTracker:
                 print(f"TimeCodeSecurity [RECOVERED] {fpath}: bypassed unparseable line "
                       f"{bypassed[0]} ({len(bypassed)} block(s) replaced by pass: "
                       f"{','.join(map(str, bypassed))})", file=sys.stderr)
-            else:
+            elif reader == "compat":
+                self.rescued_files[fpath] = "compat"
+                print(f"TimeCodeSecurity [RESCUED-SYNTAX-COMPAT] {fpath}: recovered complete AST "
+                      f"via future-syntax compatibility normalization", file=sys.stderr)
+            elif reader == "treesitter":
                 self.rescued_files[fpath] = "treesitter"
+        if self.recovered_files or self.rescued_files:
+            _n_compat = sum(1 for v in self.rescued_files.values() if v == "compat")
+            _n_ts = sum(1 for v in self.rescued_files.values() if v == "treesitter")
+            print(f"TimeCodeSecurity [PARSE-SUMMARY] rescued_compat={_n_compat} "
+                  f"rescued_treesitter={_n_ts} recovered_partial={len(self.recovered_files)} "
+                  f"unparseable={len(skipped)}", file=sys.stderr)
         self._wave_plan = sorted(modules.items(), key=lambda item: (item[1], item[0]))
         self.file_paths = {module: fpath for module, fpath in self._wave_plan}
         self.skipped_files = skipped
@@ -22634,7 +22793,7 @@ class TaintTracker:
                     return True
             elif isinstance(sub, ast.Attribute):
                 d = dotted_name(sub) or ""
-                if d == "sys.argv" or d.startswith("sys.argv."):
+                if d in ("sys.argv", "os.sys.argv") or d.startswith(("sys.argv.", "os.sys.argv.")):
                     return True
                 root = d.split(".")[0]
                 if root in self._HTTP_CLI_UNTRUSTED_ROOTS:
@@ -28230,13 +28389,14 @@ class TaintTracker:
             dname_val = dotted_name(node.value)
             framework_sources = (
                 "request.args", "request.form", "request.values", "request.headers",
-                "request.cookies", "request.GET", "request.POST", "request.query_params", "sys.argv",
+                "request.cookies", "request.GET", "request.POST", "request.query_params",
+                "sys.argv", "os.sys.argv",
                 "os.environ", "request.META", "request.FILES", "request.data"
             )
             if norm_val in framework_sources or dname_val in framework_sources:
                 loc = location(node, file_name)
                 is_env = (norm_val == "os.environ" or dname_val == "os.environ")
-                is_sys_argv = (norm_val == "sys.argv" or dname_val == "sys.argv")
+                is_sys_argv = (norm_val in ("sys.argv", "os.sys.argv") or dname_val in ("sys.argv", "os.sys.argv"))
                 is_req_data = (norm_val == "request.data" or dname_val == "request.data")
                 target_state = TaintState.UNKNOWN if (is_sys_argv or is_env) else TaintState.TAINTED
                 target_conf = 0.50 if (is_sys_argv or is_env) else 1.0
@@ -35873,11 +36033,19 @@ class TaintTracker:
             # A hole that only ever holds a literal is not a hole. `col = "id" if flag else "name"`
             # puts `flag` into the dataflow graph, but the statement the hook receives is one of two
             # strings the author typed, and there is nothing left for the driver to quote.
-            if all(_c89_statement_is_literal_only(part, self.assignments_by_scope,
-                                                 self._node_enclosing_scope(node), node.lineno)
-                   for part in candidates):
-                continue
             _hk_scope = self._node_enclosing_scope(node)
+            # Known limitation: `_c319_resolutions` can leak a comprehension loop variable name
+            # (e.g. `table`) into an unrelated outer binding; trust the scope-proven literal-only
+            # verdict on `query` directly before falling back to `all(...)` over candidates.
+            if _c89_statement_is_literal_only(
+                query, self.assignments_by_scope, _hk_scope, node.lineno
+            ) or all(
+                _c89_statement_is_literal_only(
+                    part, self.assignments_by_scope, _hk_scope, node.lineno
+                )
+                for part in candidates
+            ):
+                continue
             if all(self._c89_is_safe_internal_ddl_or_metadata(part, tree, node.lineno, table)
                    or self._c89_is_db_internal_state_restore(part, tree, _hk_scope, node.lineno)
                    or self._c89_interpolated_holes_are_safe_quoted_or_orm(part, _hk_scope, node.lineno)
@@ -36371,16 +36539,79 @@ class TaintTracker:
             return False
         saw_show_pragma = False
         expected_show_re = re.compile(rf"^\s*(?:SHOW|PRAGMA)\s+{re.escape(expected_param)}\s*;?\s*$", re.IGNORECASE)
+        allowed_internal_state_re = re.compile(
+            r"^\s*(?:SHOW\s+session_replication_role|PRAGMA\s+foreign_keys)\s*;?\s*$",
+            re.IGNORECASE,
+        )
+        # Flatten tuple/list/starred assignment targets so unpacked writes cannot bypass checks.
+        def _flatten_targets(raw_targets):
+            out = []
+            stack = list(raw_targets)
+            while stack:
+                t = stack.pop()
+                if isinstance(t, (ast.Tuple, ast.List)):
+                    stack.extend(t.elts)
+                elif isinstance(t, ast.Starred):
+                    stack.append(t.value)
+                else:
+                    out.append(t)
+            return out
+
+        # Fail closed if any code outside `self` mutates `<obj>.<attr_name>`, or if
+        # `setattr(..., attr_name, ...)` / `.__dict__[attr_name]` / `.__dict__.update(...)` appears.
+        for mod_node in ast.walk(tree):
+            if isinstance(mod_node, ast.Call):
+                if (isinstance(mod_node.func, ast.Name) and mod_node.func.id == "setattr"
+                        and len(mod_node.args) >= 2
+                        and isinstance(mod_node.args[1], ast.Constant)
+                        and mod_node.args[1].value == attr_name):
+                    return False
+                if (isinstance(mod_node.func, ast.Attribute) and mod_node.func.attr == "update"
+                        and isinstance(mod_node.func.value, ast.Attribute)
+                        and mod_node.func.value.attr == "__dict__"):
+                    return False
+            raw_targets = None
+            if isinstance(mod_node, ast.Assign):
+                raw_targets = mod_node.targets
+            elif isinstance(mod_node, ast.AnnAssign):
+                raw_targets = [mod_node.target]
+            elif isinstance(mod_node, ast.AugAssign):
+                raw_targets = [mod_node.target]
+            if not raw_targets:
+                continue
+            for tgt in _flatten_targets(raw_targets):
+                if (isinstance(tgt, ast.Attribute) and tgt.attr == attr_name
+                        and not (isinstance(tgt.value, ast.Name) and tgt.value.id == "self")):
+                    return False
+                if (isinstance(tgt, ast.Subscript)
+                        and isinstance(tgt.value, ast.Attribute)
+                        and tgt.value.attr == "__dict__"
+                        and isinstance(tgt.slice, ast.Constant)
+                        and tgt.slice.value == attr_name):
+                    return False
         for sub in ast.walk(encl_cls):
             val = None
             if isinstance(sub, ast.Assign):
-                if any(isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name)
-                       and t.value.id == "self" and t.attr == attr_name for t in sub.targets):
+                flat = _flatten_targets(sub.targets)
+                hits = [t for t in flat if isinstance(t, ast.Attribute)
+                        and isinstance(t.value, ast.Name) and t.value.id == "self"
+                        and t.attr == attr_name]
+                if hits:
+                    # Unpacked assignment (e.g. `self._attr, other = a, b`) fails closed.
+                    if any(isinstance(t, (ast.Tuple, ast.List, ast.Starred)) for t in sub.targets):
+                        return False
                     val = sub.value
             elif isinstance(sub, ast.AnnAssign):
-                if (isinstance(sub.target, ast.Attribute) and isinstance(sub.target.value, ast.Name)
-                        and sub.target.value.id == "self" and sub.target.attr == attr_name and sub.value is not None):
+                flat = _flatten_targets([sub.target])
+                hits = [t for t in flat if isinstance(t, ast.Attribute)
+                        and isinstance(t.value, ast.Name) and t.value.id == "self"
+                        and t.attr == attr_name]
+                if hits and sub.value is not None:
                     val = sub.value
+            elif isinstance(sub, ast.AugAssign):
+                if (isinstance(sub.target, ast.Attribute) and isinstance(sub.target.value, ast.Name)
+                        and sub.target.value.id == "self" and sub.target.attr == attr_name):
+                    return False
             if val is None:
                 continue
             if isinstance(val, ast.Constant) and (val.value is None or isinstance(val.value, str)):
@@ -36395,8 +36626,9 @@ class TaintTracker:
                 if (isinstance(exec_arg, ast.Call) and self._c89_is_sqlalchemy_text(exec_arg.func)
                         and exec_arg.args and isinstance(exec_arg.args[0], ast.Constant)
                         and isinstance(exec_arg.args[0].value, str)
-                        and expected_show_re.match(exec_arg.args[0].value)):
-                    saw_show_pragma = True
+                        and allowed_internal_state_re.match(exec_arg.args[0].value)):
+                    if expected_show_re.match(exec_arg.args[0].value):
+                        saw_show_pragma = True
                     continue
             return False
         return saw_show_pragma
@@ -45944,6 +46176,10 @@ class TaintTracker:
             file_path = self.file_paths.get(mod_name, "unknown.py")
             lines_to_emit = {getattr(call, "lineno", 1)}
             query_expr = _query_argument(call)
+            if query_expr is not None and self._c89_is_db_internal_state_restore(
+                query_expr, self.modules.get(mod_name), scope_id, getattr(call, "lineno", 1)
+            ):
+                return
             if isinstance(query_expr, ast.AST) and not (
                 isinstance(query_expr, ast.Call) and self._c89_is_sqlalchemy_text(query_expr.func)
             ):
@@ -51785,7 +52021,7 @@ class TaintTracker:
                         return True
             elif isinstance(sub, ast.Attribute):
                 d = dotted_name(sub) or ""
-                if d == "sys.argv" or d.startswith("sys.argv.") or d == "sys.stdin" or d.startswith("sys.stdin."):
+                if d in ("sys.argv", "os.sys.argv", "sys.stdin") or d.startswith(("sys.argv.", "os.sys.argv.", "sys.stdin.")):
                     return True
                 if d == "os.environ" or d.startswith("os.environ."):
                     if allow_env:

@@ -820,7 +820,8 @@ def _collect_auxiliary_files(scan_path, exclude_patterns=None, config_excludes=N
             buckets[path] = (secrets, "secrets")
 
     total = len(buckets)
-    _progress(f"discovered {total} template/IaC file(s) under {scan_path}")
+    _progress(f"discovered {total} auxiliary candidate(s) under {scan_path}")
+    unclassified_yaml = 0
     for index, (path, (bucket, scope)) in enumerate(buckets.items(), 1):
         _PARTIAL["current_file"] = str(path)
         if index == 1 or index == total or index % PROGRESS_FILE_EVERY == 0:
@@ -841,14 +842,21 @@ def _collect_auxiliary_files(scan_path, exclude_patterns=None, config_excludes=N
             elif is_secret_path(str(path).replace("\\", "/")):
                 bucket, scope = secrets, "secrets"
             else:
+                unclassified_yaml += 1
                 continue
         key = _file_key(path, cwd)
         bucket[key] = source
         if bucket is not templates:
             aux_scopes[key] = scope
+    classified_total = len(templates) + len(iac) + len(manifests) + len(secrets)
+    if unclassified_yaml:
+        _progress(
+            f"classified {classified_total} auxiliary file(s) "
+            f"({unclassified_yaml} non-K8s/non-secret YAML skipped)"
+        )
     if skipped:
         print(f"Warning: skipped {skipped} of {total} auxiliary files; "
-              f"{len(templates) + len(iac) + len(manifests) + len(secrets)} scanned.",
+              f"{classified_total} scanned.",
               file=sys.stderr)
     _PARTIAL["current_file"] = None
     return templates, iac, manifests, secrets, aux_scopes
@@ -2468,14 +2476,19 @@ def _cross_scan_reuse_trees(tracker, files=None):
 
 
 def _cross_scan_ast_trees(tracker):
-    """Return pre-parsed {abs_path: tree} for GlobalSymbolIndex without retaining raw source text."""
+    """Return pre-parsed {abs_path: tree} for GlobalSymbolIndex without retaining raw source text.
+
+    Complete verified rescued ASTs (future-syntax compat normalization and ``clean_parse``
+    tree-sitter rescues) are included so cross-file taint covers them. Lossy block-sweep
+    ``recovered_files`` (``pass``-substituted) and unparseable ``skipped_files`` remain
+    excluded so partial trees cannot fabricate false clean or tainted cross-file summaries.
+    """
     if tracker is None or not getattr(tracker, "modules", None):
         return None
     if getattr(tracker, "execution_mode", None) == "treesitter":
         return None
     cwd = Path.cwd()
-    excluded = (set(tracker.skipped_files) | set(tracker.recovered_files)
-                | set(tracker.rescued_files))
+    excluded = set(tracker.skipped_files) | set(tracker.recovered_files)
     trees = {}
     for mod, tree in tracker.modules.items():
         key = tracker.file_paths.get(mod)
@@ -2923,6 +2936,9 @@ def _scan(args):
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
+    # Fail closed before initializing workers, banner, or policy line when the target is missing.
+    if not args.path.exists():
+        return _scan_failure(args, FileNotFoundError(f"Path does not exist: {args.path}"))
     # Phase-1 outer clock: anchored at the earliest scan entry point, i.e. BEFORE
     # `_maybe_warn_js_ts`, auxiliary collection and `_collect_files`. The pre-existing
     # `started`/`duration_ms` anchor (after file collection) is left untouched so the
@@ -2931,11 +2947,14 @@ def _scan(args):
     _install_partial_flush(args)
     _maybe_warn_js_ts(args)
     
-    # Parse workers argument and pass to TaintTracker
+    # Parse workers and parser mode arguments before printing the banner so single-process
+    # modes (e.g. --parser treesitter) never announce unused workers.
     workers = _parse_workers_arg(getattr(args, "workers", None))
+    _parser_mode = _parse_parser_arg(getattr(args, "parser", None))
     ux = _ux_enabled(args)
     if ux:
-        banner.print_banner(args.path, scope=scope, workers=workers, stream=sys.stderr)
+        _banner_workers = 1 if _parser_mode == "treesitter" else workers
+        banner.print_banner(args.path, scope=scope, workers=_banner_workers, stream=sys.stderr)
     # The output policy is announced on every scan, TTY or not, so a reader always knows whether
     # clean-default, custom or full-audit mode produced the report. stderr keeps stdout a data pipe.
     banner.badge("INF", _policy_banner(args), stream=sys.stderr)
@@ -2949,7 +2968,6 @@ def _scan(args):
         # Root configuration is optional and read from the working directory only, so a
         # checkout without `.tcs.yaml` keeps the byte-identical default scan.
         config = load_config()
-        _parser_mode = _parse_parser_arg(getattr(args, "parser", None))
         use_cache = (
             not bool(getattr(args, "no_cache", False))
             and line_ranges is None
@@ -3040,10 +3058,20 @@ def _scan(args):
 
         low_ram_wave_size = _low_ram_wave_size(
             len(files), available_ram_before_gb * 1024)
-        
+        try:
+            from tcs.parallel_scanner import compute_effective_parse_plan
+            _parse_plan = compute_effective_parse_plan(len(files), workers, _parser_mode)
+        except Exception:
+            _parse_plan = {
+                "execution_mode": "treesitter" if _parser_mode == "treesitter" else "inline",
+                "parse_mode": "single" if _parser_mode == "treesitter" else "inline",
+                "effective_workers": 1 if files else 0,
+                "parse_threads": 1 if files else 0,
+            }
+        effective_workers = _parse_plan["effective_workers"]
         if ux:
             banner.print_phase(2, 4, "analysis", stream=sys.stderr)
-            for worker_id in range(workers if files else 0):
+            for worker_id in range(effective_workers if files else 0):
                 banner.print_worker(worker_id, "ready", stream=sys.stderr)
         started = time.perf_counter()
         python_cache_hit = False
@@ -3092,9 +3120,13 @@ def _scan(args):
                     _clock.mark("ASTFindings")
                     _progress(f"cache hit for {len(files)} python file(s), {len(ast_findings)} AST finding(s)")
             if not python_cache_hit:
-                # Default mode keeps the progress line byte-for-byte as it was; a chosen mode names itself,
-                # because "with 8 worker(s)" is not what `treesitter` is doing (it runs single-process).
-                _progress(f"parsing {len(files)} python file(s) with {workers} worker(s)"
+                _parse_threads = _parse_plan.get("parse_threads", 1)
+                _plan_desc = (
+                    f"{_parse_threads} parse thread(s), {effective_workers} analysis worker(s)"
+                    if _parse_threads > 1
+                    else f"{effective_workers} worker(s)"
+                )
+                _progress(f"parsing {len(files)} python file(s) with {_plan_desc}"
                           + ("" if _parser_mode == DEFAULT_PARSER_MODE else f", parser={_parser_mode}")
                           + (f", low_ram_wave_size={low_ram_wave_size}"
                              if low_ram_wave_size is not None else ""))
@@ -3254,6 +3286,12 @@ def _scan(args):
         )
         sca_findings = audit_sca_files(manifests)
         sca_reachability_mode = "full_scan"
+        import_scan_python_files = 0
+        sca_floor_lifted = (
+            scope == "sca"
+            or bool(getattr(args, "all", False))
+            or bool(getattr(args, "include_unreachable", False))
+        )
         if sca_findings:
             if scope == "sca" and tracker is None and not files:
                 # Lightweight import-only reachability when --scope sca skips full Python analysis.
@@ -3268,15 +3306,19 @@ def _scan(args):
                     )
                 except (OSError, ValueError):
                     sca_py_files = {}
+                import_scan_python_files = len(sca_py_files)
                 sca_roots, sca_root_hits = _imported_root_index(None, files=sca_py_files)
-                tag_reachability(sca_findings, sca_roots, root_hits=sca_root_hits)
+                tag_reachability(sca_findings, sca_roots, root_hits=sca_root_hits,
+                                 include_floor_note=False)
                 print("Note: --scope sca used import-only reachability; manifest advisories are shown "
                       "without clean-default unreachable suppression.", file=sys.stderr)
             else:
                 # The import walk is paid for only when a vulnerable pin exists, so a Python-only tree
                 # -- every latency gate's workload -- does no extra work at all.
+                import_scan_python_files = len(files)
                 sca_roots, sca_root_hits = _imported_root_index(tracker, files=files)
-                tag_reachability(sca_findings, sca_roots, root_hits=sca_root_hits)
+                tag_reachability(sca_findings, sca_roots, root_hits=sca_root_hits,
+                                 include_floor_note=not sca_floor_lifted)
         findings = _merge_findings(
             ast_findings,
             template_findings,
@@ -3501,6 +3543,7 @@ def _scan(args):
             "findings_by_scope": _scope_breakdown(findings, aux_scopes),
             "findings": findings,
             "sca_reachability_mode": sca_reachability_mode,
+            "import_scan_python_files": import_scan_python_files,
             "sca_fix_plan": _sca_fix_plan(findings),
         }, indent=2) + "\n"
         out_path = getattr(args, "output_path", None)
@@ -3611,14 +3654,21 @@ def _scan(args):
         try:
             from tcs.parallel_scanner import HARD_SAFETY_THRESHOLD_MB
 
+            _total_cli_s = time.perf_counter() - _clock.t_start
             print("\n" + "="*70, file=sys.stderr)
             print("TimeCodeSecurity - Performance Metrics", file=sys.stderr)
             print("="*70, file=sys.stderr)
-            print(f"Wall-Clock Scan Time:     {duration_ms/1000:.2f}s ({duration_ms:.0f}ms)", file=sys.stderr)
-            print(f"Parser Mode:              {parse_governor.get('parse_mode', 'unknown')}"
-                  f"  (execution: {parse_governor.get('execution_mode', 'unknown')})", file=sys.stderr)
+            print(f"Analysis Time (excl. discovery): {duration_ms/1000:.2f}s ({duration_ms:.0f}ms)", file=sys.stderr)
+            print(f"Total CLI Time (incl. discovery): {_total_cli_s:.2f}s ({_total_cli_s*1000:.0f}ms)", file=sys.stderr)
+            _p_threads = "0 (cached)" if python_cache_hit else (
+                _parse_plan.get("parse_threads", 1) if "_parse_plan" in locals() else 1
+            )
+            _p_mode_label = parse_governor.get("parse_mode", "unknown")
+            _exec_label = parse_governor.get("execution_mode", "unknown")
+            print(f"Parser Mode:              {_p_mode_label}"
+                  f"  (analysis execution: {_exec_label}, parse threads: {_p_threads})", file=sys.stderr)
             print(f"Worker Count Utilized:    {parse_governor.get('workers_final', parse_governor.get('workers_used', 'n/a'))}"
-                  f" (governor start: {parse_governor.get('workers_initial', parse_governor.get('workers_used', 'n/a'))}, "
+                  f" (governor requested: {parse_governor.get('workers_initial', parse_governor.get('workers_used', 'n/a'))}, "
                   f"reductions: {parse_governor.get('governor_events', 0)})", file=sys.stderr)
             print(f"Governor RAM Floor:       {HARD_SAFETY_THRESHOLD_MB} MB", file=sys.stderr)
             print(f"Peak Memory RSS:          {peak_rss_mb:.1f} MB", file=sys.stderr)

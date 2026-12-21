@@ -42,8 +42,35 @@ PER_FILE_TIMEOUT_S = 4.0              # Strict per-file watchdog timeout (second
 # would blame that bookkeeping on the worker. 1.0s on a 4.0s parse budget, nothing more.
 QUEUE_BUDGET_SLACK_S = 1.0
 BATCH_SIZE = 40                       # Files per batch (balance IPC vs overhead)
+PARALLEL_PARSE_MIN_FILES = 10         # Threshold above which TaintTracker calls parse_files_parallel
+PARALLEL_THREADPOOL_MIN_FILES = 100   # Threshold at which parse_files_parallel uses ThreadPoolExecutor
 MAX_WORKERS_CEILING = 12              # Allow up to 12 workers on cloud runners with ample RAM
 CI_TWO_CORE_RAM_MB = 1600             # 2-core CI runner gets its second worker above this much RAM
+
+
+def compute_effective_parse_plan(
+    file_count: int,
+    requested_workers: int,
+    parser_mode: str = "hybrid",
+) -> Dict[str, Any]:
+    """Single source of truth for effective parse mode and worker count.
+
+    Reuses the exact thresholds enforced by ``TaintTracker.__init__`` and
+    ``parse_files_parallel`` so banner, progress, and summary logs never disagree.
+    """
+    req = max(1, int(requested_workers or 1))
+    mode = (parser_mode or "hybrid").strip().lower()
+    if file_count <= 0:
+        return {"execution_mode": "skipped", "parse_mode": "skipped", "effective_workers": 0, "parse_threads": 0}
+    if mode == "treesitter":
+        return {"execution_mode": "treesitter", "parse_mode": "single", "effective_workers": 1, "parse_threads": 1}
+    if file_count <= PARALLEL_PARSE_MIN_FILES:
+        return {"execution_mode": "inline", "parse_mode": "inline", "effective_workers": 1, "parse_threads": 1}
+    if file_count >= PARALLEL_THREADPOOL_MIN_FILES and req > 1:
+        t_workers = min(4, os.cpu_count() or 1)
+        if t_workers > 1:
+            return {"execution_mode": "parallel", "parse_mode": "inline", "effective_workers": 1, "parse_threads": t_workers}
+    return {"execution_mode": "parallel", "parse_mode": "inline", "effective_workers": 1, "parse_threads": 1}
 
 
 def compute_safe_workers() -> int:
@@ -355,7 +382,7 @@ def parse_files_parallel(
     # Use a bounded ThreadPoolExecutor for >= 100 files (when workers_initial > 1) because
     # C-level ast.parse / UTF-8 decode and I/O scale cleanly without multiprocessing AST pickling,
     # and LPT (largest-file-first) scheduling avoids straggler tails while merging in canonical order.
-    if total_files >= 100 and workers_initial > 1:
+    if total_files >= PARALLEL_THREADPOOL_MIN_FILES and workers_initial > 1:
         t_workers = min(4, os.cpu_count() or 1)
         if t_workers > 1:
             lpt_items = sorted(

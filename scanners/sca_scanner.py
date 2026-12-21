@@ -592,17 +592,21 @@ def collect_components(files: Dict[str, str]) -> List[Dict[str, Any]]:
 
 
 # ── findings ──────────────────────────────────────────────────────────────
-def _describe(finding: Dict[str, Any], evidence: Optional[Tuple[str, str, int]]) -> str:
+def _describe(finding: Dict[str, Any], evidence: Optional[Tuple[str, str, int]],
+              include_floor_note: bool = True) -> str:
     cves = ", ".join(finding["cves"])
     head = (f"{finding['cwe']}: {finding['package']} {finding['spec']} allows only versions below"
             f" the fix for {cves} (fixed in {finding['fixed_version']}). {finding['summary']}")
     if evidence is not None:
-        return head + (f" REACHABLE: production code imports it as {evidence[0]} at"
-                       f" {evidence[1]}:{evidence[2]}, so the vulnerable release is actually"
-                       f" loaded. Upgrade to {finding['package']}>={finding['fixed_version']}.")
-    return head + (" UNREACHABLE_MANIFEST_ONLY: no scanned Python file imports it, so this is a"
-                   " dormant pin rather than a live exposure. It is hidden by the default table"
-                   " confidence floor; pass --min-confidence low to list it.")
+        return head + (f" REACHABLE (import-level): production code imports it as {evidence[0]} at"
+                       f" {evidence[1]}:{evidence[2]} (specific vulnerable API usage not verified)."
+                       f" Upgrade to {finding['package']}>={finding['fixed_version']}.")
+    base = head + (" UNREACHABLE_MANIFEST_ONLY: no direct import found in scanned Python files;"
+                   " transitive usage via other dependencies was not verified.")
+    if include_floor_note:
+        return base + (" It is hidden by the default table confidence floor;"
+                       " pass --min-confidence low to list it.")
+    return base
 
 
 def audit_sca_files(files: Dict[str, str]) -> List[Dict[str, Any]]:
@@ -672,7 +676,8 @@ def _subpackage_evidence(manifest_file: str,
 
 def tag_reachability(findings: List[Dict[str, Any]],
                      imported_roots: Dict[str, Tuple[str, int]],
-                     root_hits: Optional[Dict[str, List[Tuple[str, int]]]] = None
+                     root_hits: Optional[Dict[str, List[Tuple[str, int]]]] = None,
+                     include_floor_note: bool = True,
                      ) -> List[Dict[str, Any]]:
     """Upgrade a finding to REACHABLE/HIGH when an actual import proves the dependency is loaded.
 
@@ -701,8 +706,11 @@ def tag_reachability(findings: List[Dict[str, Any]],
             evidence = (root, hit[0], hit[1])
             break
         if evidence is None:
+            if not include_floor_note:
+                finding["message"] = _describe(finding, None, include_floor_note=False)
             continue
         finding["reachability"] = "REACHABLE"
+        finding["reachability_granularity"] = "import_level"
         finding["confidence"] = "HIGH"
-        finding["message"] = _describe(finding, evidence)
+        finding["message"] = _describe(finding, evidence, include_floor_note=include_floor_note)
     return findings

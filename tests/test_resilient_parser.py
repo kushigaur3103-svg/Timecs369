@@ -167,9 +167,13 @@ def test_resilient_ast_recovery():
             assert tr2.recovered_files.get("modern.py") == bypassed2, tr2.recovered_files
             assert f"bypassed unparseable line {bad_line}" in tr2._stderr, (tr2._stderr, bad_line)
         else:
-            assert tr2.rescued_files.get("modern.py") == "treesitter", tr2.rescued_files
+            reader = tr2.rescued_files.get("modern.py")
+            assert reader in ("compat", "treesitter"), tr2.rescued_files
             assert tr2.recovered_files == {}, tr2.recovered_files
-            assert "[RESCUED-TREESITTER] modern.py" in tr2._stderr, tr2._stderr
+            if reader == "compat":
+                assert "[RESCUED-SYNTAX-COMPAT] modern.py" in tr2._stderr, tr2._stderr
+            else:
+                assert "[RESCUED-TREESITTER] modern.py" in tr2._stderr, tr2._stderr
         assert any(ln == 5 for ln, _ in sink_lines(tr2)), sink_lines(tr2)
     print(f"  Python {PY}: {exercised} modern-syntax fixture(s) exercised recovery")
 
