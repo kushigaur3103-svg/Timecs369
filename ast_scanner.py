@@ -6,6 +6,7 @@ from tcs_config import (
     is_safe_subprocess_call,
     is_safe_non_db_execute,
     is_safe_cwe798_literal,
+    is_regex_keyword_alternation_in_regex_api,
     is_safe_cwe96_static_assign,
     is_safe_cwe287_guarded_assign,
 )
@@ -1315,6 +1316,7 @@ SINK_REGISTRY = {
     "pickle.load": {"operation": "DESERIALIZATION", "category": "UNSAFE_DESERIALIZATION", "cwe": "CWE-502"},
     "_pickle.loads": {"operation": "DESERIALIZATION", "category": "UNSAFE_DESERIALIZATION", "cwe": "CWE-502"},
     "_pickle.load": {"operation": "DESERIALIZATION", "category": "UNSAFE_DESERIALIZATION", "cwe": "CWE-502"},
+    "joblib.load": {"operation": "DESERIALIZATION", "category": "UNSAFE_DESERIALIZATION", "cwe": "CWE-502"},
     "yaml.load": {"operation": "DESERIALIZATION", "category": "UNSAFE_DESERIALIZATION", "cwe": "CWE-502"},
     "yaml.unsafe_load": {"operation": "DESERIALIZATION", "category": "UNSAFE_DESERIALIZATION", "cwe": "CWE-502"},
 
@@ -3743,7 +3745,7 @@ COLLECTOR_TEXT_TRIGGER_VOCAB = frozenset({
 })
 # `cwe22_traversal` reaches its framework sinks with `callee_name.endswith(suffix)`, so a callee spelled
 # `MyFileResponse` qualifies. A cut callee index cannot answer for a suffix; one text scan can.
-COLLECTOR_PATH_SUFFIX_GATE_RE = re.compile(r"send_file|fileresponse", re.IGNORECASE)
+COLLECTOR_PATH_SUFFIX_GATE_RE = re.compile(r"send_file|fileresponse|write_bytes|write_text", re.IGNORECASE)
 # The empty hit set is what most modules produce, and one shared object keeps an index per module from
 # costing anything at all.
 _GATE_TOKENS_EMPTY = frozenset()
@@ -9559,15 +9561,17 @@ class TaintTracker:
             _run_c312 = _has_write
             _run_c319r = "create_connection" in _cl or ("socket" in _cl and bool(_cl & _BS_RAW_SOCKET_LEAVES))
             _run_c89o = "order" in _ck and bool(_cl & _BS_ORM_SEARCH_LEAVES)
+            _run_c94_repl = any("langchain" in _ln for _ln in _bs_lines)
             if not (_run_c78 or _run_c532 or _run_c668 or _run_c93 or _run_c22 or _run_c94
                     or _run_c79 or _run_c209 or _run_c117 or _run_c601 or _run_c319
                     or _run_c79j or _run_c89h or _run_c502 or _run_c89t or _run_c117e
-                    or _run_c312 or _run_c319r or _run_c89o):
+                    or _run_c312 or _run_c319r or _run_c89o or _run_c94_repl):
                 return
         else:
             _run_c78 = _run_c532 = _run_c668 = _run_c93 = _run_c22 = _run_c94 = True
             _run_c79 = _run_c209 = _run_c117 = _run_c601 = _run_c319 = _run_c79j = True
             _run_c89h = _run_c502 = _run_c89t = _run_c117e = _run_c312 = _run_c319r = _run_c89o = True
+            _run_c94_repl = True
         self._checkpoint_collector = _bs_file
         try:
             if _run_c78:
@@ -9613,6 +9617,8 @@ class TaintTracker:
                 self._collect_cwe319_raw_socket_cleartext(_bs_tree, _bs_file, _bs_lines)
             if _run_c89o:
                 self._collect_cwe89_orm_order_injection(_bs_tree, _bs_file, _bs_lines, _bs_mod)
+            if _run_c94_repl:
+                self._collect_cwe94_ai_repl_tools(_bs_tree, _bs_file, _bs_lines, _bs_mod)
         except Exception as _bs_exc:
             print(f"TimeCodeSecurity [WARN] blindspot pass failed on {_bs_file} "
                   f"({type(_bs_exc).__name__}: {_bs_exc}); skipping file.", file=_sys.stderr)
@@ -14942,6 +14948,8 @@ class TaintTracker:
           * the exact-identity keep-loud pin, for blessed rows whose caller is in another module.
         """
         node = record.node
+        if sink is not None and sink.metadata.get("uploadfile_taint"):
+            return False
         if not isinstance(node, ast.Call):
             return False
         mod_name = scope_module(record.scope_id)
@@ -18322,6 +18330,8 @@ class TaintTracker:
         if fn is None:
             return False
 
+        _container_names = {"List", "list", "Sequence", "Tuple", "tuple", "Iterable", "Collection"}
+
         def _is_upload_type(node: ast.AST, allow_optional: bool = False) -> bool:
             if isinstance(node, ast.Name):
                 return node.id.endswith("UploadFile")
@@ -18341,12 +18351,43 @@ class TaintTracker:
                     return _is_upload_type(node.slice, False)
             return False
 
+        def _is_upload_container_type(node: ast.AST) -> bool:
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+                non_none = [x for x in (node.left, node.right) if not (isinstance(x, ast.Constant) and x.value is None)]
+                return len(non_none) == 1 and _is_upload_container_type(non_none[0])
+            if isinstance(node, ast.Subscript):
+                base = node.value.id if isinstance(node.value, ast.Name) else (
+                    node.value.attr if isinstance(node.value, ast.Attribute) else ""
+                )
+                if base == "Optional":
+                    return _is_upload_container_type(node.slice)
+                if base in _container_names:
+                    inner = node.slice
+                    if isinstance(inner, ast.Tuple) and inner.elts:
+                        return any(
+                            not isinstance(el, ast.Constant) and _is_upload_type(el, allow_optional=True)
+                            for el in inner.elts
+                        )
+                    return _is_upload_type(inner, allow_optional=True)
+            return False
+
+        upload_containers: set[str] = set()
         all_args = list(fn.args.posonlyargs) + list(fn.args.args) + list(fn.args.kwonlyargs)
         for arg in all_args:
-            if arg.arg == name and arg.annotation is not None and _is_upload_type(arg.annotation, allow_optional=True):
-                return True
+            if arg.annotation is not None:
+                if arg.arg == name and _is_upload_type(arg.annotation, allow_optional=True):
+                    return True
+                if _is_upload_container_type(arg.annotation):
+                    upload_containers.add(arg.arg)
 
         for sub in ast.walk(fn):
+            if isinstance(sub, (ast.For, ast.AsyncFor)) and sub.body and upload_containers:
+                b_start = sub.body[0].lineno
+                b_end = max((getattr(s, "end_lineno", None) or s.lineno) for s in sub.body)
+                if (b_start <= lineno <= b_end
+                        and isinstance(sub.target, ast.Name) and sub.target.id == name
+                        and isinstance(sub.iter, ast.Name) and sub.iter.id in upload_containers):
+                    return True
             if not isinstance(sub, ast.If) or not sub.body:
                 continue
             b_start = sub.body[0].lineno
@@ -23420,15 +23461,38 @@ class TaintTracker:
             "read_text", "write_text", "read_bytes", "write_bytes",
         }):
             return False
-        path_arg = node.args[0] if node.args else next(
-            (kw.value for kw in node.keywords if kw.arg in {"file", "filename", "path", "filepath", "src", "dst"}),
-            None,
-        )
+        if isinstance(node.func, ast.Attribute) and node.func.attr in ("write_bytes", "write_text", "read_bytes", "read_text"):
+            path_arg = node.func.value
+        else:
+            path_arg = node.args[0] if node.args else next(
+                (kw.value for kw in node.keywords if kw.arg in {"file", "filename", "path", "filepath", "src", "dst"}),
+                None,
+            )
         if path_arg is not None and (
             self._c78_expr_has_request_taint(path_arg)
             or self._expr_has_direct_http_request_taint(path_arg, scope_id, lineno)
         ):
             return False
+        if path_arg is not None and scope_id:
+            _uf_expr: Optional[ast.AST] = path_arg
+            _uf_seen: set[str] = set()
+            for _ in range(4):
+                if _uf_expr is None:
+                    break
+                if any(
+                    isinstance(sub, ast.Attribute) and sub.attr == "filename"
+                    and isinstance(sub.value, ast.Name)
+                    and self._c22_name_is_proven_upload_file(sub.value.id, scope_id, getattr(sub, "lineno", lineno))
+                    for sub in ast.walk(_uf_expr)
+                ):
+                    return False
+                if isinstance(_uf_expr, ast.Name) and _uf_expr.id not in _uf_seen:
+                    _uf_seen.add(_uf_expr.id)
+                    _uf_recs = _assignment_records(self.assignments_by_scope, _uf_expr.id, scope_id, lineno)
+                    if _uf_recs and _uf_recs[-1].value_node is not None:
+                        _uf_expr = _uf_recs[-1].value_node
+                        continue
+                break
         if self._module_has_web_framework_import(mod_name):
             func_node_w = self.functions.get(scope_id)
             if func_node_w is None or self._c209_route_decorated(func_node_w) or self._c117_request_read(func_node_w):
@@ -29972,9 +30036,19 @@ class TaintTracker:
         return bool(cls._C798_ENGLISH_WORD_TOKEN_RE.match(token))
 
     @staticmethod
-    def _c798_is_regex_or_scanner_definition(value: str, target_name: str = "", file_path: str = "") -> bool:
+    def _c798_is_regex_or_scanner_definition(
+        value: str,
+        target_name: str = "",
+        file_path: str = "",
+        tree: Optional[ast.AST] = None,
+        value_node: Optional[ast.AST] = None,
+    ) -> bool:
         """True when a credential-named constant holds a regex pattern or scanner rule definition
         rather than a concrete secret value."""
+        if is_regex_keyword_alternation_in_regex_api(
+            value, target_name, tree=tree, value_node=value_node
+        ):
+            return True
         if value and "-----BEGIN" in value and (
             re.search(r"\(\?[imsx-]+[:)]|\(\?:|\(\?=|\(\?!|\(\?<=|\(\?<!", value)
             or re.search(r"\[[^\]]*(?:A-Z|a-z|0-9|\\[wsdWSDB])[^\]]*\]", value)
@@ -30331,7 +30405,9 @@ class TaintTracker:
                             continue
                         # Suppress known test/dummy strings, non-credential UI constants, and regex/scanner definitions
                         if _is_cwe798_dummy_string(value_node.value, registry_target_name) \
-                                or self._c798_is_regex_or_scanner_definition(value_node.value, registry_target_name, file_path) \
+                                or self._c798_is_regex_or_scanner_definition(
+                                    value_node.value, registry_target_name, file_path,
+                                    tree=tree, value_node=value_node) \
                                 or self._c798_value_is_non_credential_constant(value_node.value, registry_target_name, file_path) \
                                 or self._c798_is_clean_default_const_key(value_node.value, registry_target_name, file_path):
                             pass  # Skip this assignment - it's a test placeholder, UI message, or regex pattern
@@ -36937,6 +37013,61 @@ class TaintTracker:
             while isinstance(root, ast.Attribute):
                 root = root.value
         return isinstance(root, ast.Name) and root.id in ORM_ORDER_SOURCE_ROOTS
+
+    # ── AI-agent REPL code-execution tools (CWE-94 HIGH) ───────────────────────
+    def _collect_cwe94_ai_repl_tools(self, tree, filename, source_lines, mod_name=""):
+        """Flag instantiations of LangChain Python REPL tools (CWE-94 HIGH).
+
+        Only fires when the symbol is resolved through an import from
+        `langchain_experimental`, `langchain`, or `langchain_community` (including aliases).
+        Import lines themselves, comments/docstrings, ordinary `Tool(func=...)`, and
+        unrelated user classes are ignored.
+        """
+        _repl_targets = {"PythonREPLTool", "PythonAstREPLTool", "PythonREPL"}
+        _lc_roots = ("langchain_experimental", "langchain", "langchain_community")
+        symbol_aliases: dict[str, str] = {}
+        module_aliases: dict[str, str] = {}
+        for node in self._module_nodes(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                root = node.module.split(".", 1)[0]
+                if root in _lc_roots:
+                    for al in node.names:
+                        if al.name in _repl_targets:
+                            symbol_aliases[al.asname or al.name] = al.name
+                        elif al.name == "*":
+                            for tgt in _repl_targets:
+                                symbol_aliases.setdefault(tgt, tgt)
+            elif isinstance(node, ast.Import):
+                for al in node.names:
+                    root = al.name.split(".", 1)[0]
+                    if root in _lc_roots:
+                        module_aliases[al.asname or root] = al.name
+        if not symbol_aliases and not module_aliases:
+            return
+        for node in self._module_calls(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            matched = None
+            if isinstance(node.func, ast.Name) and node.func.id in symbol_aliases:
+                matched = symbol_aliases[node.func.id]
+            elif isinstance(node.func, ast.Attribute) and node.func.attr in _repl_targets:
+                recv = dotted_name(node.func.value) or ""
+                recv_root = recv.split(".", 1)[0]
+                if recv_root in module_aliases or recv_root in _lc_roots:
+                    matched = node.func.attr
+            if matched is None:
+                continue
+            if self._blindspot_line_suppressed(source_lines, node, lookback=2):
+                continue
+            before_count = len(self.sinks)
+            self._add_blindspot_sink(
+                node, filename, "CWE-94", matched, "CODE_INJECTION",
+                f"CWE-94: {matched} executes arbitrary LLM-generated Python code",
+                "AI_AGENT_PYTHON_REPL", reuse_existing=True,
+                edge_kind="CONFIRMED_DATA_FLOW", edge_confidence=0.95,
+            )
+            if len(self.sinks) > before_count:
+                self.sinks[-1].metadata["severity"] = "HIGH"
 
     # ── 12. CWE-502: bytes read off a ZeroMQ/socket channel handed to a deserializer ─
     def _collect_cwe502_socket_deserialization(self, tree, filename, source_lines):
@@ -47366,6 +47497,11 @@ class TaintTracker:
                 return False
             expr, scope_id, lineno = resolved
 
+            # Direct UploadFile.filename access (FastAPI single or container-unpacked UploadFile)
+            if isinstance(expr, ast.Attribute) and expr.attr == "filename":
+                if isinstance(expr.value, ast.Name) and self._c22_name_is_proven_upload_file(
+                        expr.value.id, scope_id, lineno):
+                    return True
             # Direct request access: request.GET.get(), flask.request.form['x']
             if isinstance(expr, ast.Subscript):
                 if isinstance(expr.value, ast.Attribute):
@@ -47404,7 +47540,7 @@ class TaintTracker:
                     _is_request_data(part.value, scope_id, lineno, visited)
                     for part in expr.values if isinstance(part, ast.FormattedValue)
                 )
-            if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Mod)):
+            if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Mod, ast.Div)):
                 return (_is_request_data(expr.left, scope_id, lineno, visited)
                         or _is_request_data(expr.right, scope_id, lineno, visited))
             if isinstance(expr, ast.Constant):
@@ -47513,7 +47649,46 @@ class TaintTracker:
 
         emitted: set[tuple[str, int]] = set()
 
-        def _emit22(node: ast.AST, mod_name: str, scope_id: str, operation: str, cwe: str = "CWE-22", source_node=None) -> None:
+        def _is_upload_filename_flow(expr: ast.AST, scope_id: str, lineno: int, visited=None) -> bool:
+            if expr is None:
+                return False
+            if visited is None:
+                visited = set()
+            resolved = _resolve(expr, scope_id, lineno, set(visited))
+            if resolved is None:
+                return False
+            expr, scope_id, lineno = resolved
+            if isinstance(expr, ast.Attribute) and expr.attr == "filename":
+                if isinstance(expr.value, ast.Name) and self._c22_name_is_proven_upload_file(
+                        expr.value.id, scope_id, lineno):
+                    return True
+            if isinstance(expr, ast.Call):
+                for a in expr.args:
+                    if _is_upload_filename_flow(a, scope_id, lineno, visited):
+                        return True
+                for kw in expr.keywords:
+                    if _is_upload_filename_flow(kw.value, scope_id, lineno, visited):
+                        return True
+                if isinstance(expr.func, ast.Attribute):
+                    return _is_upload_filename_flow(expr.func.value, scope_id, lineno, visited)
+            if isinstance(expr, ast.JoinedStr):
+                return any(
+                    _is_upload_filename_flow(part.value, scope_id, lineno, visited)
+                    for part in expr.values if isinstance(part, ast.FormattedValue)
+                )
+            if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Mod, ast.Div)):
+                return (_is_upload_filename_flow(expr.left, scope_id, lineno, visited)
+                        or _is_upload_filename_flow(expr.right, scope_id, lineno, visited))
+            if isinstance(expr, ast.Name):
+                key = (expr.id, scope_id, lineno)
+                if key not in visited:
+                    visited.add(key)
+                    record = _assigned_before(expr.id, scope_id, lineno)
+                    if record is not None:
+                        return _is_upload_filename_flow(record.value_node, record.scope_id, record.lineno, visited)
+            return False
+
+        def _emit22(node: ast.AST, mod_name: str, scope_id: str, operation: str, cwe: str = "CWE-22", source_node=None, uploadfile_taint: bool = False) -> None:
             line = getattr(node, "lineno", 1)
             key = (mod_name, line)
             if key in emitted:
@@ -47528,6 +47703,9 @@ class TaintTracker:
                 sink_node = existing.security_node
                 # Add/update metadata
                 sink_node.metadata["p11_source_id"] = "UNTRUSTED_PATH_TRAVERSAL"
+                if uploadfile_taint:
+                    sink_node.metadata["uploadfile_taint"] = True
+                    sink_node.metadata.setdefault("severity", "HIGH")
                 # Create edge if one doesn't exist
                 has_edge = any(e.target_id == sink_node.id for e in self.edges)
                 if not has_edge and source_node is not None:
@@ -47567,6 +47745,7 @@ class TaintTracker:
                     "cwe": cwe,
                     "p11_source_id": "UNTRUSTED_PATH_TRAVERSAL",
                     "lineno": line,
+                    **({"uploadfile_taint": True, "severity": "HIGH"} if uploadfile_taint else {}),
                 },
             )
             self.sinks.append(sink_node)
@@ -47638,8 +47817,8 @@ class TaintTracker:
             # f-strings with request data
             if isinstance(expr, ast.JoinedStr):
                 return _is_request_data(expr, scope_id, lineno)
-            # String concatenation
-            if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Mod)):
+            # String concatenation / Path division
+            if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Mod, ast.Div)):
                 return _is_request_data(expr, scope_id, lineno)
             # .format() calls
             if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and expr.func.attr == "format":
@@ -47659,15 +47838,16 @@ class TaintTracker:
 
         # Path traversal sinks to detect
         file_sinks = {"open", "builtins.open"}
+        path_method_sinks = {"write_bytes", "write_text"}
         os_sinks = {"os.remove", "os.unlink", "os.chmod", "os.rename"}
         shutil_sinks = {"shutil.copy", "shutil.copyfile", "shutil.move", "shutil.rmtree"}
         framework_sinks = {"send_file", "FileResponse"}
-        # The four tables above are the whole sink test -- every branch compares the callee leaf or the
+        # The tables above are the whole sink test -- every branch compares the callee leaf or the
         # dotted callee name, whose last segment is that same leaf -- so the gate is the tables read
         # back, leaves only. The one branch that compares a *suffix* is covered by the text ask below.
         path_sink_gate = frozenset(
             name.rsplit(".", 1)[-1].lower()
-            for name in file_sinks | os_sinks | shutil_sinks | framework_sinks)
+            for name in file_sinks | path_method_sinks | os_sinks | shutil_sinks | framework_sinks)
 
         for mod_name, tree in self.modules.items():
             if not path_sink_gate & self._module_callee_tokens(tree, mod_name):
@@ -47685,8 +47865,12 @@ class TaintTracker:
 
                 # Determine if this is a path traversal sink
                 is_path_sink = False
+                is_path_method_sink = False
                 if callee_seg in file_sinks or callee_name in file_sinks:
                     is_path_sink = True
+                elif callee_seg in path_method_sinks and isinstance(node.func, ast.Attribute):
+                    is_path_sink = True
+                    is_path_method_sink = True
                 elif callee_name in os_sinks or callee_seg in {"remove", "unlink", "chmod", "rename"}:
                     is_path_sink = True
                 elif callee_name in shutil_sinks or callee_seg in {"copy", "copyfile", "move", "rmtree"}:
@@ -47704,8 +47888,11 @@ class TaintTracker:
                 ):
                     continue
 
-                # Get the path argument (first positional arg for most sinks)
-                path_arg = node.args[0] if node.args else None
+                # Get the path argument (receiver for Path.write_bytes/write_text, first positional arg otherwise)
+                if is_path_method_sink:
+                    path_arg = node.func.value
+                else:
+                    path_arg = node.args[0] if node.args else None
                 if path_arg is None:
                     # Check keyword arguments for specific sinks
                     path_arg = next(
@@ -47746,6 +47933,66 @@ class TaintTracker:
                 if self._c22_cleanup_is_temp_teardown(node, path_arg, scope_id, lineno):
                     continue
 
+                # Proven canonical containment: `<target> = (...).resolve()` followed by
+                # `if not <target>.is_relative_to(<base>): raise/return/continue/break`
+                # (with no reassignment of `<target>` before this sink).
+                def _is_canonical_is_relative_to_guarded(_parg: ast.AST, _sid: str, _ln: int) -> bool:
+                    if not isinstance(_parg, ast.Name):
+                        return False
+                    _fn = self.functions.get(_sid)
+                    if _fn is None:
+                        return False
+                    _tname = _parg.id
+                    _assign_rec = _assigned_before(_tname, _sid, _ln)
+                    _is_resolved_assign = (
+                        _assign_rec is not None
+                        and isinstance(_assign_rec.value_node, ast.Call)
+                        and isinstance(_assign_rec.value_node.func, ast.Attribute)
+                        and _assign_rec.value_node.func.attr == "resolve"
+                    )
+
+                    def _matches_rel_to(_call: ast.AST) -> bool:
+                        if not (isinstance(_call, ast.Call) and isinstance(_call.func, ast.Attribute)
+                                and _call.func.attr == "is_relative_to" and _call.args):
+                            return False
+                        _recv = _call.func.value
+                        if isinstance(_recv, ast.Name) and _recv.id == _tname and _is_resolved_assign:
+                            return True
+                        if (isinstance(_recv, ast.Call) and isinstance(_recv.func, ast.Attribute)
+                                and _recv.func.attr == "resolve"
+                                and isinstance(_recv.func.value, ast.Name)
+                                and _recv.func.value.id == _tname):
+                            return True
+                        return False
+
+                    def _reassigned_between(_start_ln: int, _end_ln: int) -> bool:
+                        for _rec in self.assignments_by_scope.get((_sid, _tname), ()):
+                            if _start_ln < _rec.lineno < _end_ln:
+                                return True
+                        return False
+
+                    for _st in ast.walk(_fn):
+                        if not isinstance(_st, ast.If) or not _st.body:
+                            continue
+                        _if_ln = getattr(_st, "lineno", 0)
+                        if (isinstance(_st.test, ast.UnaryOp) and isinstance(_st.test.op, ast.Not)
+                                and _matches_rel_to(_st.test.operand)):
+                            _terminates = any(
+                                isinstance(_b, (ast.Raise, ast.Return, ast.Continue, ast.Break))
+                                for _b in _st.body
+                            )
+                            if _terminates and _if_ln < _ln and not _reassigned_between(_if_ln, _ln):
+                                return True
+                        elif _matches_rel_to(_st.test):
+                            _b_start = _st.body[0].lineno
+                            _b_end = max((getattr(_b, "end_lineno", None) or _b.lineno) for _b in _st.body)
+                            if _b_start <= _ln <= _b_end and not _reassigned_between(_if_ln, _ln):
+                                return True
+                    return False
+
+                if _is_canonical_is_relative_to_guarded(path_arg, scope_id, lineno):
+                    continue
+
                 # Check for dynamic path construction from request data
                 if _has_dynamic_path(path_arg, scope_id, lineno) and not self._cwe22_is_local_cli_open_non_web_node(node, scope_id, lineno):
                     op_name = callee_seg.upper() if callee_seg else "FILE_OPERATION"
@@ -47756,7 +48003,11 @@ class TaintTracker:
                         if src.location.file == file_path and src.lineno < lineno:
                             source_node = src
                             break
-                    _emit22(node, mod_name, scope_id, f"PATH_TRAVERSAL_{op_name}", source_node=source_node)
+                    _emit22(
+                        node, mod_name, scope_id, f"PATH_TRAVERSAL_{op_name}",
+                        source_node=source_node,
+                        uploadfile_taint=_is_upload_filename_flow(path_arg, scope_id, lineno),
+                    )
 
                 # Also check for os.path.join + open pattern
                 # If path_arg is a variable assigned from os.path.join(..., request_data, ...)
@@ -47777,7 +48028,11 @@ class TaintTracker:
                                         if src.location.file == file_path and src.lineno < lineno:
                                             source_node = src
                                             break
-                                    _emit22(node, mod_name, scope_id, "PATH_TRAVERSAL_JOIN_OPEN", source_node=source_node)
+                                    _emit22(
+                                        node, mod_name, scope_id, "PATH_TRAVERSAL_JOIN_OPEN",
+                                        source_node=source_node,
+                                        uploadfile_taint=_is_upload_filename_flow(arg, record.scope_id, record.lineno),
+                                    )
                                     break
 
     def _collect_cwe502_deserialization_findings(self) -> None:
@@ -47983,9 +48238,9 @@ class TaintTracker:
                 # Pickle family: pickle.loads, _pickle.load, cPickle.loads, dill.loads
                 if callee_seg in pickle_sinks:
                     recv = _recv_text(node.func.value) if isinstance(node.func, ast.Attribute) else ""
-                    if any(lib in recv for lib in ["pickle", "_pickle", "cpickle", "dill"]):
+                    if any(lib in recv for lib in ["pickle", "_pickle", "cpickle", "dill", "joblib"]):
                         is_deser_sink = True
-                        operation = f"PICKLE_{callee_seg.upper()}"
+                        operation = f"{'JOBLIB' if 'joblib' in recv else 'PICKLE'}_{callee_seg.upper()}"
 
                 # Shelve: shelve.open
                 elif callee_name in {"shelve.open"} or (callee_seg == "open" and isinstance(node.func, ast.Attribute) and _recv_text(node.func.value) == "shelve"):
@@ -50975,10 +51230,16 @@ class TaintTracker:
                     if isinstance(value_node, ast.Constant) and isinstance(value_node.value, str):
                         cred_literal = value_node.value
                         cred_name = _target_name(sensitive[0])
+                        _t0 = sensitive[0]
+                        cred_exact_name = (
+                            _t0.id if isinstance(_t0, ast.Name)
+                            else (dotted_name(_t0) or _t0.attr if isinstance(_t0, ast.Attribute) else cred_name)
+                        )
                         _ku_set, _ld_set = _ensure_c798_usage()
                         if (_credential_is_concrete(cred_literal, cred_name)
                                 and not self._c798_is_regex_or_scanner_definition(
-                                    cred_literal, cred_name, self.file_paths.get(mod_name, ""))
+                                    cred_literal, cred_exact_name, self.file_paths.get(mod_name, ""),
+                                    tree=tree, value_node=value_node)
                                 and not self._c798_value_is_storage_key(
                                     cred_literal, cred_name, _ku_set, _ld_set)
                                 and not self._c798_value_is_identifier_nameplate(cred_literal, cred_name)
@@ -52642,6 +52903,8 @@ class TaintTracker:
         high-confidence structural sink and NOT inside the benchmark corpus shield.
         """
         if self.audit_all or not cwe or cwe not in self._CENTRAL_GATE_CWES:
+            return False
+        if cwe == "CWE-22" and sink.metadata.get("uploadfile_taint"):
             return False
         fp = (sink.location.file or "").replace("\\", "/")
         if any(tok in fp for tok in CWE22_CORPUS_SHIELD_TOKENS):
@@ -54400,7 +54663,8 @@ class TaintTracker:
                         and record.node.func.attr in {"read_text", "write_text", "read_bytes", "write_bytes"}):
                     _recv = record.node.func.value
                     _has_ext_22 = (
-                        self._expr_has_direct_http_request_taint(_recv, record.scope_id, record.lineno)
+                        bool(sink.metadata.get("uploadfile_taint"))
+                        or self._expr_has_direct_http_request_taint(_recv, record.scope_id, record.lineno)
                         or self._c78_expr_has_request_taint(_recv)
                         or any(
                             isinstance(s, ast.Name) and (

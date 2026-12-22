@@ -19,6 +19,8 @@ import re
 import uuid
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from tcs_config import is_regex_keyword_alternation_in_regex_api
+
 __all__ = [
     "SecretFinding",
     "SecretScanner",
@@ -1078,6 +1080,13 @@ def scan_text(text: str, filename: str = "<string>") -> List[SecretFinding]:
                     if _ENV_INDIRECTION_LITERAL_RE.search(val_str) or _REDACTION_SENTINEL_RE.search(val_str):
                         is_dummy = True
                     elif _is_non_secret_protocol_or_env(val_str):
+                        is_dummy = True
+                    elif any(
+                        is_regex_keyword_alternation_in_regex_api(
+                            val_str, vn, tree=parsed_tree, value_node=val_node
+                        )
+                        for vn, _ in target_names
+                    ):
                         is_dummy = True
                     elif is_extractor_file and not has_real_provider_token and not re.search(
                         r"(?i)(?:sk-|sk_live|sk_test|pk_live|pk_test|akia|gh[pousr]_|xox[baprs]-|eyJ|-----begin)",
