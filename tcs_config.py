@@ -223,6 +223,7 @@ def load_config(directory: Optional[Path] = None) -> Optional[TcsConfig]:
 # Shared across ast_scanner.py, function_summarizer.py, and cli.py
 # ==============================================================================
 import ast as _ast
+import re as _re_mod
 
 _BSLASH = chr(92)
 
@@ -411,6 +412,146 @@ def is_safe_ddl_execute(call_node: _ast.AST, enclosing_fn: Optional[_ast.AST] = 
                 continue
         return False
     return True
+
+
+_CWE798_REGEX_API_LEAVES = frozenset({
+    "compile", "search", "match", "fullmatch", "sub", "subn", "findall", "finditer", "split",
+})
+_CWE798_KEYWORD_ALTERNATION_RE = _re_mod.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(?:\|[A-Za-z_][A-Za-z0-9_]*){2,}$"
+)
+_CWE798_SECRET_PREFIX_GUARD = (
+    "sk-", "sk_live_", "sk_test_", "pk_live_", "pk_test_", "akia", "asia",
+    "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "xox", "aiza", "eyj",
+    "-----begin",
+)
+
+
+def _is_regex_api_call(call_node: _ast.Call) -> bool:
+    func = call_node.func
+    if isinstance(func, _ast.Attribute) and func.attr in _CWE798_REGEX_API_LEAVES:
+        recv = _ssot_dotted(func.value).lower()
+        return recv == "re" or recv.endswith(".re") or recv == "regex" or recv.endswith(".regex")
+    return False
+
+
+_SCOPE_NODE_TYPES = (_ast.Module, _ast.FunctionDef, _ast.AsyncFunctionDef, _ast.ClassDef)
+
+
+def _find_enclosing_scope(tree: _ast.AST, target_node: _ast.AST) -> Optional[_ast.AST]:
+    """Return the innermost Module/FunctionDef/AsyncFunctionDef/ClassDef owning target_node."""
+    found: Optional[_ast.AST] = None
+
+    def _walk(node: _ast.AST, cur_scope: _ast.AST) -> bool:
+        nonlocal found
+        if node is target_node:
+            found = cur_scope
+            return True
+        next_scope = node if isinstance(node, _SCOPE_NODE_TYPES) else cur_scope
+        for child in _ast.iter_child_nodes(node):
+            if _walk(child, next_scope):
+                return True
+        return False
+
+    _walk(tree, tree)
+    return found
+
+
+def _scope_shadows_name(func_or_lambda: _ast.AST, name: str) -> bool:
+    """True when a nested function/lambda binds *name* as a parameter or local target."""
+    if isinstance(func_or_lambda, (_ast.FunctionDef, _ast.AsyncFunctionDef, _ast.Lambda)):
+        args = func_or_lambda.args
+        all_params = (
+            list(args.posonlyargs)
+            + list(args.args)
+            + list(args.kwonlyargs)
+            + ([args.vararg] if args.vararg else [])
+            + ([args.kwarg] if args.kwarg else [])
+        )
+        if any(a.arg == name for a in all_params):
+            return True
+    if isinstance(func_or_lambda, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+        for child in func_or_lambda.body:
+            stack = [child]
+            while stack:
+                cur = stack.pop()
+                if cur is not func_or_lambda and isinstance(cur, (_ast.FunctionDef, _ast.AsyncFunctionDef, _ast.Lambda, _ast.ClassDef)):
+                    continue
+                if isinstance(cur, _ast.Assign):
+                    for t in cur.targets:
+                        if isinstance(t, _ast.Name) and t.id == name:
+                            return True
+                elif isinstance(cur, _ast.AnnAssign) and isinstance(cur.target, _ast.Name) and cur.target.id == name:
+                    return True
+                elif isinstance(cur, (_ast.For, _ast.AsyncFor)) and isinstance(cur.target, _ast.Name) and cur.target.id == name:
+                    return True
+                stack.extend(_ast.iter_child_nodes(cur))
+    return False
+
+
+def is_regex_keyword_alternation_in_regex_api(
+    value: str,
+    target_name: str = "",
+    tree: Optional[_ast.AST] = None,
+    value_node: Optional[_ast.AST] = None,
+) -> bool:
+    """True only for a pure >=3-keyword regex alternation consumed by a regex API.
+
+    Handles direct calls (`re.compile(r"a|b|c")`) and same-scope variable indirection
+    including f-string/JoinedStr interpolation (`pat = r"a|b|c"; re.compile(rf"...{pat}...")`).
+    Enforces exact case-sensitive identifier matching and lexical scope/shadowing boundaries
+    so an unrelated function's parameter or differently cased name can never suppress a secret.
+    Never suppresses by filename and never suppresses literals carrying known secret prefixes.
+    """
+    if not value or tree is None or value_node is None:
+        return False
+    sv = value.strip()
+    sv_low = sv.lower()
+    if any(tok.lower() in sv_low for tok in REAL_SECRET_PREFIXES) or any(
+        tok in sv_low for tok in _CWE798_SECRET_PREFIX_GUARD
+    ):
+        return False
+    if not _CWE798_KEYWORD_ALTERNATION_RE.fullmatch(sv):
+        return False
+    enclosing = _find_enclosing_scope(tree, value_node)
+    if enclosing is None:
+        return False
+    raw_target = (target_name or "").strip()
+    is_dotted = "." in raw_target
+
+    def _walk_scope(node: _ast.AST) -> bool:
+        if isinstance(node, _ast.Call) and _is_regex_api_call(node):
+            pat_nodes = list(node.args[:1]) + [
+                kw.value for kw in node.keywords if kw.arg in ("pattern", "regex")
+            ]
+            for pat in pat_nodes:
+                for sub in _ast.walk(pat):
+                    if sub is value_node:
+                        return True
+                    if not raw_target:
+                        continue
+                    if is_dotted:
+                        if isinstance(sub, _ast.Attribute) and _ssot_dotted(sub) == raw_target:
+                            return True
+                    elif isinstance(sub, _ast.Name) and sub.id == raw_target:
+                        return True
+        for child in _ast.iter_child_nodes(node):
+            if isinstance(child, (_ast.FunctionDef, _ast.AsyncFunctionDef, _ast.Lambda)):
+                if not raw_target:
+                    continue
+                if not is_dotted and _scope_shadows_name(child, raw_target):
+                    continue
+                if _walk_scope(child):
+                    return True
+            elif isinstance(child, _ast.ClassDef):
+                if _walk_scope(child):
+                    return True
+            else:
+                if _walk_scope(child):
+                    return True
+        return False
+
+    return _walk_scope(enclosing)
 
 
 def is_safe_cwe798_literal(val: object) -> bool:

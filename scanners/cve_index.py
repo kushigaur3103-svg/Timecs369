@@ -658,15 +658,35 @@ def _extract_osv_severity(data: Dict[str, object]) -> str:
     return "MEDIUM"
 
 
+_SPECIFIC_WEAKNESS_CWES = frozenset({
+    "CWE-611", "CWE-776", "CWE-502", "CWE-94", "CWE-95", "CWE-78", "CWE-77",
+    "CWE-89", "CWE-22", "CWE-918", "CWE-79", "CWE-1336", "CWE-1321", "CWE-1333",
+    "CWE-434", "CWE-601", "CWE-347", "CWE-295", "CWE-352", "CWE-798",
+})
+_GENERIC_BROAD_CWES = frozenset({
+    "CWE-200", "CWE-20", "CWE-16", "CWE-284", "CWE-693", "CWE-1035", "CWE-1395",
+})
+
+
 def _extract_osv_cwe(data: Dict[str, object]) -> str:
     db_spec = data.get("database_specific")
     if isinstance(db_spec, dict):
         cwes = db_spec.get("cwe_ids")
         if isinstance(cwes, list):
+            valid = []
             for cwe in cwes:
                 s = str(cwe).strip().upper()
                 if s.startswith("CWE-"):
-                    return s
+                    valid.append(s)
+            if valid:
+                # Prefer concrete weakness classes over broad umbrella CWEs, keeping upstream order.
+                for s in valid:
+                    if s in _SPECIFIC_WEAKNESS_CWES:
+                        return s
+                for s in valid:
+                    if s not in _GENERIC_BROAD_CWES:
+                        return s
+                return valid[0]
     return "CWE-1395"
 
 

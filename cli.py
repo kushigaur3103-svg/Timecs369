@@ -1783,12 +1783,12 @@ def _clean_default_keep(finding, hold_hygiene=True, hold_unreachable=True,
         return SEVERITY_ORDER.get(severity, 0) >= sev_floor
     if hold_unreachable and _is_unreachable_sca(finding):
         return False
+    if SEVERITY_ORDER.get(severity, 0) < sev_floor:
+        return False
     if conf_ok and sev_floor <= SEVERITY_ORDER["HIGH"] and (
             cwe in EXPLOITABLE_MEDIUM_CWES or _is_reachable_sca(finding)):
         return True
     if hold_hygiene and cwe in HYGIENE_AUDIT_CWES:
-        return False
-    if SEVERITY_ORDER.get(severity, 0) < sev_floor:
         return False
     if not conf_ok:
         return False
