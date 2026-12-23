@@ -38,6 +38,7 @@ from scanners import (
     is_workflow_yaml_path,
     tag_reachability,
 )
+from sca_reachability.engine import refine_sca_findings_with_reachability
 from rule_engine import get_rule
 from suppression_resolver import (
     apply_exact_line_directives,
@@ -3310,6 +3311,10 @@ def _scan(args):
                 sca_roots, sca_root_hits = _imported_root_index(None, files=sca_py_files)
                 tag_reachability(sca_findings, sca_roots, root_hits=sca_root_hits,
                                  include_floor_note=False)
+                refine_sca_findings_with_reachability(
+                    sca_findings, manifests, sca_py_files,
+                    filter_unused_cves=False,
+                )
                 print("Note: --scope sca used import-only reachability; manifest advisories are shown "
                       "without clean-default unreachable suppression.", file=sys.stderr)
             else:
@@ -3319,6 +3324,37 @@ def _scan(args):
                 sca_roots, sca_root_hits = _imported_root_index(tracker, files=files)
                 tag_reachability(sca_findings, sca_roots, root_hits=sca_root_hits,
                                  include_floor_note=not sca_floor_lifted)
+                _sca_trees = None
+                if tracker is not None and getattr(tracker, "modules", None):
+                    _by_norm = {}
+                    _t_mods = tracker.modules
+                    for m, fp in getattr(tracker, "file_paths", {}).items():
+                        tr_node = _t_mods.get(m)
+                        if tr_node is None:
+                            continue
+                        _by_norm[fp] = tr_node
+                        _by_norm[os.path.normcase(os.path.normpath(fp))] = tr_node
+                        try:
+                            _by_norm[os.path.normcase(str(Path(fp).resolve()))] = tr_node
+                        except OSError:
+                            pass
+                    _sca_trees = {}
+                    for fp_key in files:
+                        hit = _by_norm.get(fp_key)
+                        if hit is None:
+                            hit = _by_norm.get(os.path.normcase(os.path.normpath(fp_key)))
+                        if hit is None:
+                            try:
+                                hit = _by_norm.get(os.path.normcase(str(Path(fp_key).resolve())))
+                            except OSError:
+                                hit = None
+                        if hit is not None:
+                            _sca_trees[fp_key] = hit
+                refine_sca_findings_with_reachability(
+                    sca_findings, manifests, files,
+                    ast_trees=_sca_trees,
+                    filter_unused_cves=not sca_floor_lifted,
+                )
         findings = _merge_findings(
             ast_findings,
             template_findings,
