@@ -2992,6 +2992,8 @@ FASTAPI_EXTRACTOR_SEGMENTS = frozenset({"Query", "Header", "Path"})
 # Web route decorators FastAPI/Starlette-style apps register views with.
 FASTAPI_ROUTE_DECORATOR_SEGMENTS = frozenset({
     "get", "post", "put", "patch", "delete", "head", "options", "route", "api_route", "websocket"})
+# MCP (Model Context Protocol / FastMCP) tool and resource handler decorators.
+MCP_TOOL_DECORATOR_SEGMENTS = frozenset({"tool", "resource"})
 # Only these annotations make `Path(...)` FastAPI's extractor and not a `pathlib.Path` object.
 PRIMITIVE_ANNOTATION_NAMES = frozenset({
     "str", "int", "float", "bool", "bytes", "complex", "datetime", "date", "time", "UUID"})
@@ -10988,7 +10990,7 @@ class TaintTracker:
                 out.add(name)
         return frozenset(out)
 
-    def _get_route_param_names(self, fn_node: Optional[ast.AST]) -> set[str]:
+    def _get_route_param_names(self, fn_node: Optional[ast.AST], mod_name: str = "") -> set[str]:
         out: set[str] = set()
         if fn_node is None or not isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             return out
@@ -11030,7 +11032,30 @@ class TaintTracker:
                 for token in re.findall(r"\{(\w+)(?::\w+)?\}", path_str):
                     if token in all_param_names:
                         out.add(token)
+        # MCP tool/resource handlers (`@mcp.tool()`, `@mcp.resource(...)`) expose all
+        # parameters directly to untrusted LLM/client callers.
+        if self._is_mcp_handler(fn_node, mod_name):
+            for name, _default, _annotation in self._signature_parameters(fn_node):
+                if name not in ("self", "cls"):
+                    out.add(name)
         return out
+
+    def _is_mcp_handler(self, fn_node: Optional[ast.AST], mod_name: str = "") -> bool:
+        """True when *fn_node* is decorated with `@mcp.tool()` / `@mcp.resource(...)`
+        (or a FastMCP server's `.tool`/`.resource` decorator)."""
+        if fn_node is None or not isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return False
+        has_mcp_import = bool(mod_name and self._module_imports_any(mod_name, {"mcp", "fastmcp"}))
+        for dec in getattr(fn_node, "decorator_list", ()):
+            target = dec.func if isinstance(dec, ast.Call) else dec
+            if not isinstance(target, ast.Attribute):
+                continue
+            if target.attr not in MCP_TOOL_DECORATOR_SEGMENTS:
+                continue
+            recv = (dotted_name(target.value) or "").lower()
+            if "mcp" in recv or "fastmcp" in recv or has_mcp_import:
+                return True
+        return False
 
     def _is_insecure_host_key_policy(self, node: ast.Call, scope_id: str = "") -> bool:
         """CWE-322: Detect set_missing_host_key_policy(AutoAddPolicy|WarningPolicy).
@@ -16767,6 +16792,7 @@ class TaintTracker:
                 self._c209_route_decorated(fn)
                 or self._signature_takes_http_request(fn)
                 or self._c117_request_read(fn)
+                or self._is_mcp_handler(fn, mod_name)
             )
             if is_http_fn:
                 route_params = {
@@ -16797,6 +16823,139 @@ class TaintTracker:
                             return True
         return False
 
+    def _c95_is_pythonstartup_cli_eval(
+        self,
+        code_expr: Optional[ast.AST],
+        scope_id: str,
+        lineno: int,
+        sink_node: Optional[ast.AST] = None,
+    ) -> bool:
+        """True ONLY when `eval(compile(f.read(), startup, ...), ...)` executes the local
+        operator's `PYTHONSTARTUP` script inside a `@click.command` / `@typer.command` handler."""
+        if not isinstance(code_expr, ast.Call) or not scope_id:
+            return False
+        mod_name = scope_module(scope_id)
+        fn = self.functions.get(scope_id)
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return False
+        if self._c209_route_decorated(fn) or self._is_mcp_handler(fn, mod_name):
+            return False
+        has_cli_import = bool(mod_name and self._module_imports_any(mod_name, {"click", "typer"}))
+        is_cli_cmd = False
+        for dec in getattr(fn, "decorator_list", ()):
+            tgt = dec.func if isinstance(dec, ast.Call) else dec
+            dname = (dotted_name(tgt) or getattr(tgt, "attr", "") or getattr(tgt, "id", "")).lower()
+            if dname in ("click.command", "typer.command") or (
+                has_cli_import and dname.endswith(".command")
+            ):
+                is_cli_cmd = True
+                break
+        if not is_cli_cmd:
+            return False
+        compile_leaf = (dotted_name(code_expr.func) or "").rsplit(".", 1)[-1]
+        if compile_leaf != "compile" or len(code_expr.args) < 2:
+            return False
+        src_arg, fname_arg = code_expr.args[0], code_expr.args[1]
+        if not (
+            isinstance(src_arg, ast.Call)
+            and isinstance(src_arg.func, ast.Attribute)
+            and src_arg.func.attr == "read"
+            and isinstance(src_arg.func.value, ast.Name)
+            and isinstance(fname_arg, ast.Name)
+        ):
+            return False
+        startup_var = fname_arg.id
+        _fn_params = {
+            a.arg
+            for a in (
+                list(fn.args.posonlyargs)
+                + list(fn.args.args)
+                + list(fn.args.kwonlyargs)
+            )
+        }
+        if fn.args.vararg:
+            _fn_params.add(fn.args.vararg.arg)
+        if fn.args.kwarg:
+            _fn_params.add(fn.args.kwarg.arg)
+        if startup_var in _fn_params:
+            return False
+        recs = _assignment_records(self.assignments_by_scope, startup_var, scope_id, lineno)
+        if not recs:
+            return False
+
+        def _is_pure_pythonstartup_expr(val: Optional[ast.AST]) -> bool:
+            if isinstance(val, ast.Call) and len(val.args) == 1 and not val.keywords:
+                cname = dotted_name(val.func) or ""
+                arg0 = val.args[0]
+                return (
+                    cname in ("os.environ.get", "os.getenv", "environ.get", "getenv")
+                    and isinstance(arg0, ast.Constant)
+                    and arg0.value == "PYTHONSTARTUP"
+                )
+            if isinstance(val, ast.Subscript):
+                sname = dotted_name(val.value) or ""
+                return (
+                    sname in ("os.environ", "environ")
+                    and isinstance(val.slice, ast.Constant)
+                    and val.slice.value == "PYTHONSTARTUP"
+                )
+            return False
+
+        if not all(_is_pure_pythonstartup_expr(r.value_node) for r in recs):
+            return False
+
+        # Confirm the eval/compile node sits inside the matching `with open(startup) as f:`
+        # block and `f` is not rebound anywhere inside that block.
+        f_var = src_arg.func.value.id
+        target_node = sink_node if sink_node is not None else code_expr
+
+        def _rebinds_var(body_stmts: list[ast.stmt], name: str) -> bool:
+            for st in body_stmts:
+                for n in ast.walk(st):
+                    if isinstance(n, ast.Assign):
+                        for t in n.targets:
+                            if any(isinstance(x, ast.Name) and x.id == name for x in ast.walk(t)):
+                                return True
+                    elif isinstance(n, ast.AnnAssign) and n.target is not None:
+                        if any(isinstance(x, ast.Name) and x.id == name for x in ast.walk(n.target)):
+                            return True
+                    elif isinstance(n, ast.AugAssign):
+                        if any(isinstance(x, ast.Name) and x.id == name for x in ast.walk(n.target)):
+                            return True
+                    elif isinstance(n, ast.NamedExpr) and n.target.id == name:
+                        return True
+                    elif isinstance(n, (ast.For, ast.AsyncFor)):
+                        if any(isinstance(x, ast.Name) and x.id == name for x in ast.walk(n.target)):
+                            return True
+                    elif isinstance(n, (ast.With, ast.AsyncWith)):
+                        for it in n.items:
+                            if it.optional_vars is not None and any(
+                                isinstance(x, ast.Name) and x.id == name for x in ast.walk(it.optional_vars)
+                            ):
+                                return True
+            return False
+
+        for sub in ast.walk(fn):
+            if isinstance(sub, (ast.With, ast.AsyncWith)):
+                for item in sub.items:
+                    if (
+                        isinstance(item.optional_vars, ast.Name)
+                        and item.optional_vars.id == f_var
+                        and isinstance(item.context_expr, ast.Call)
+                        and (dotted_name(item.context_expr.func) or "") in FILE_OPEN_FUNCS
+                        and item.context_expr.args
+                        and isinstance(item.context_expr.args[0], ast.Name)
+                        and item.context_expr.args[0].id == startup_var
+                    ):
+                        in_block = any(
+                            n is target_node
+                            for st in sub.body
+                            for n in ast.walk(st)
+                        )
+                        if in_block and not _rebinds_var(sub.body, f_var):
+                            return True
+        return False
+
     def _c95_is_safe_eval_or_compile(self, node: ast.Call, scope_id: str = "") -> bool:
         """True when an eval/exec/compile call is ast.literal_eval, torch.compile, or
         internal framework/kernel metaprogramming with zero external user taint."""
@@ -16824,12 +16983,18 @@ class TaintTracker:
                 (kw.value for kw in node.keywords if kw.arg in ("source", "code", "line")), None
             )
             lineno = getattr(node, "lineno", 0)
+            if self._c95_is_pythonstartup_cli_eval(node, scope_id, lineno):
+                return True
             return not self._c95_c96_has_external_user_taint(code_expr, scope_id, lineno)
         if leaf in ("eval", "exec"):
             code_expr = node.args[0] if node.args else next(
                 (kw.value for kw in node.keywords if kw.arg in ("source", "code", "line", "object", "expr")), None
             )
             lineno = getattr(node, "lineno", 0)
+            if leaf == "eval" and self._c95_is_pythonstartup_cli_eval(
+                code_expr, scope_id, lineno, sink_node=node
+            ):
+                return True
             if self._c95_c96_has_external_user_taint(code_expr, scope_id, lineno):
                 return False
             if not self.audit_all and (
@@ -22479,6 +22644,9 @@ class TaintTracker:
             return False
         if self._module_has_web_framework_import(mod_name):
             return False
+        func_node_mcp = self.functions.get(record.scope_id)
+        if self._is_mcp_handler(func_node_mcp, mod_name):
+            return False
         if self._expr_has_untrusted_http_cli_taint(target_expr, record.scope_id, record.lineno):
             return False
         func_node = self.functions.get(record.scope_id)
@@ -22622,12 +22790,15 @@ class TaintTracker:
             return False
         if self._module_has_web_framework_import(mod_name):
             return False
+        func_node_mcp = self.functions.get(scope_id)
+        if self._is_mcp_handler(func_node_mcp, mod_name):
+            return False
         func_node = self.functions.get(scope_id)
         if not isinstance(func_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             return False
         if self._c209_is_web_handler(func_node):
             return False
-        if self._get_route_param_names(func_node):
+        if self._get_route_param_names(func_node, mod_name):
             return False
         if self._expr_has_untrusted_http_cli_taint(target_expr, scope_id, lineno) \
                 or self._c78_expr_has_request_taint(target_expr):
@@ -22945,7 +23116,7 @@ class TaintTracker:
         if scope_id:
             fn = self.functions.get(scope_id)
             if fn is not None:
-                route_params = self._get_route_param_names(fn)
+                route_params = self._get_route_param_names(fn, scope_module(scope_id))
         for sub in ast.walk(expr):
             if isinstance(sub, ast.Call):
                 cname = dotted_name(sub.func) or ""
@@ -27728,7 +27899,7 @@ class TaintTracker:
                     # Parameter with no call sites (or self/cls)
                     if node.id in ("self", "cls"):
                         return TaintValue(state=TaintState.CLEAN, confidence=1.0, last_operation=f"self:{node.id}")
-                    if target_func_node and node.id in self._get_route_param_names(target_func_node):
+                    if target_func_node and node.id in self._get_route_param_names(target_func_node, scope_module(target_scope or scope_id)):
                         param_symbol = f"{node.id} ({target_func_node.name})"
                         param_pn = self.create_proof_node(
                             step_index=0,
@@ -29685,7 +29856,7 @@ class TaintTracker:
                     return ProvenanceValue(state=ProvenanceState.STATIC, confidence=1.0, source_trace=(f"self:{node.id}",), origin_node=node)
 
                 # Web route parameter seeding:
-                if target_func_node and node.id in self._get_route_param_names(target_func_node):
+                if target_func_node and node.id in self._get_route_param_names(target_func_node, scope_module(target_scope or scope_id)):
                     param_symbol = f"{node.id} ({target_func_node.name})"
                     source_id = self.next_source_id()
                     src_node = SecurityNode(
@@ -39282,6 +39453,15 @@ class TaintTracker:
                                     origins_kw.value, scope, lineno):
                                 _add(origins_kw.value, "PERMISSIVE_CORS_POLICY",
                                      "INSECURE_CONFIGURATION", "CWE-942")
+                            elif (
+                                origins_kw is not None
+                                and creds_true
+                                and self._c942_cross_file_default_has_wildcard(
+                                    origins_kw.value, mod_name
+                                )
+                            ):
+                                _add(origins_kw.value, "PERMISSIVE_CORS_POLICY",
+                                     "INSECURE_CONFIGURATION", "CWE-942", severity="MEDIUM")
                     elif segs & CLUSTER2_CORS_FACTORY_CALLS:
                         kw_map = _kw_arguments(node)
                         origins_kw = kw_map.get("origins") or kw_map.get("allow_origins")
@@ -39317,6 +39497,132 @@ class TaintTracker:
             finally:
                 _scope_memo.clear()
                 call_forms_memo.clear()
+
+    def _c942_cross_file_default_has_wildcard(self, expr: ast.AST, mod_name: str) -> bool:
+        """Trace `allow_origins=settings.<ATTR>` to a same-repo config module's fallback
+        default `["*"]` (direct literal, `parse_list_from_env(..., ["*"])` / `os.getenv(..., "*")`
+        wrappers, or Pydantic `Field(default=["*"])` / class attribute defaults)."""
+        if not isinstance(expr, ast.Attribute) or not isinstance(expr.value, ast.Name):
+            return False
+        obj_name, attr_name = expr.value.id, expr.attr
+
+        def _rhs_has_wildcard(node: Optional[ast.AST], depth: int = 0) -> bool:
+            if node is None or depth > 3:
+                return False
+            if isinstance(node, ast.Constant):
+                return node.value == "*"
+            if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+                return any(isinstance(e, ast.Constant) and e.value == "*" for e in node.elts)
+            if isinstance(node, ast.Call):
+                cname = (dotted_name(node.func) or "").lower()
+                leaf = cname.rsplit(".", 1)[-1]
+                # `Field(default=["*"])` / `Field(["*"])`
+                if leaf == "field":
+                    d_kw = next((kw.value for kw in node.keywords if kw.arg == "default"), None)
+                    if d_kw is not None:
+                        return _rhs_has_wildcard(d_kw, depth + 1)
+                    if node.args:
+                        return _rhs_has_wildcard(node.args[0], depth + 1)
+                    return False
+                # `parse_list_from_env("KEY", ["*"])`, `os.getenv("KEY", "*")`, `env.list("KEY", default=["*"])`
+                _env_helper_names = frozenset({
+                    "getenv", "parse_list_from_env", "list", "get_list", "get_env",
+                    "get_cors_origins", "parse_origins", "parse_cors_origins",
+                })
+                _is_env_call = (
+                    leaf in _env_helper_names
+                    and (
+                        leaf != "list"
+                        or any(tok in cname for tok in ("env", "config", "setting", "cors", "origin"))
+                    )
+                ) or (
+                    ("env" in leaf or "cors" in leaf or "origin" in leaf)
+                    and leaf not in ("dict", "mapping", "get")
+                )
+                if _is_env_call:
+                    d_kw = next((kw.value for kw in node.keywords if kw.arg in ("default", "fallback")), None)
+                    if d_kw is not None:
+                        return _rhs_has_wildcard(d_kw, depth + 1)
+                    if len(node.args) >= 2:
+                        return _rhs_has_wildcard(node.args[1], depth + 1)
+            return False
+
+        def _class_attr_has_wildcard(cfg_tree: ast.AST, cls_name: str) -> bool:
+            for item in getattr(cfg_tree, "body", ()):
+                if isinstance(item, ast.ClassDef) and item.name == cls_name:
+                    for member in item.body:
+                        if isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name) and member.target.id == attr_name:
+                            if _rhs_has_wildcard(member.value):
+                                return True
+                        elif isinstance(member, ast.Assign):
+                            if any(isinstance(t, ast.Name) and t.id == attr_name for t in member.targets):
+                                if _rhs_has_wildcard(member.value):
+                                    return True
+                        elif isinstance(member, ast.FunctionDef) and member.name == "__init__":
+                            for sub in ast.walk(member):
+                                if isinstance(sub, ast.Assign) and any(
+                                    isinstance(t, ast.Attribute)
+                                    and isinstance(t.value, ast.Name)
+                                    and t.value.id == "self"
+                                    and t.attr == attr_name
+                                    for t in sub.targets
+                                ):
+                                    if _rhs_has_wildcard(sub.value):
+                                        return True
+                                elif isinstance(sub, ast.AnnAssign) and (
+                                    isinstance(sub.target, ast.Attribute)
+                                    and isinstance(sub.target.value, ast.Name)
+                                    and sub.target.value.id == "self"
+                                    and sub.target.attr == attr_name
+                                ):
+                                    if _rhs_has_wildcard(sub.value):
+                                        return True
+            return False
+
+        # Resolve target module + symbol via imports on mod_name.
+        mod_imports = self.imports.get(mod_name, {}) or {}
+        target_sym = mod_imports.get(obj_name, "")
+        candidate_mods: list[str] = []
+        if target_sym:
+            target_mod_part = target_sym.rsplit(".", 1)[0] if "." in target_sym else target_sym
+            for m in self.modules:
+                if m == target_mod_part or m.endswith("." + target_mod_part) or target_mod_part.endswith("." + m):
+                    candidate_mods.append(m)
+            # Also match by file path suffix (e.g. `app.core.config` -> `.../app/core/config.py`).
+            mod_rel = target_mod_part.replace(".", "/") + ".py"
+            mod_rel_suffix = "/" + mod_rel
+            for m, fp in self.file_paths.items():
+                fp_norm = fp.replace("\\", "/")
+                if (fp_norm == mod_rel or fp_norm.endswith(mod_rel_suffix)) and m not in candidate_mods:
+                    candidate_mods.append(m)
+        if mod_name not in candidate_mods:
+            candidate_mods.append(mod_name)
+
+        target_leaf = target_sym.rsplit(".", 1)[-1] if target_sym else obj_name
+        for cm in candidate_mods:
+            cfg_tree = self.modules.get(cm)
+            if cfg_tree is None:
+                continue
+            # 1. Direct module-level `settings = Settings()` instance binding.
+            for item in getattr(cfg_tree, "body", ()):
+                if isinstance(item, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id in (obj_name, target_leaf) for t in item.targets
+                ):
+                    if isinstance(item.value, ast.Call):
+                        cls_nm = (dotted_name(item.value.func) or "").rsplit(".", 1)[-1]
+                        if cls_nm and _class_attr_has_wildcard(cfg_tree, cls_nm):
+                            return True
+                    elif _rhs_has_wildcard(item.value):
+                        return True
+                elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name) and item.target.id in (obj_name, target_leaf):
+                    if isinstance(item.value, ast.Call):
+                        cls_nm = (dotted_name(item.value.func) or "").rsplit(".", 1)[-1]
+                        if cls_nm and _class_attr_has_wildcard(cfg_tree, cls_nm):
+                            return True
+            # 2. Direct class reference `Settings.ALLOWED_ORIGINS`.
+            if _class_attr_has_wildcard(cfg_tree, target_leaf):
+                return True
+        return False
 
     def _module_is_json_api(self, mod_name: str) -> bool:
         """True when the module is built on a JSON-first router (FastAPI/Starlette/ninja)."""
@@ -52592,6 +52898,7 @@ class TaintTracker:
             if isinstance(target_expr, ast.JoinedStr):
                 _fvs89 = [v.value for v in target_expr.values if isinstance(v, ast.FormattedValue)]
                 if _fvs89 and all(isinstance(fv, ast.Constant) or (isinstance(fv, ast.Name) and _assignment_records(self.assignments_by_scope, fv.id, scope_id, lineno) and all(isinstance(r.value_node, ast.Constant) or (isinstance(r.value_node, ast.IfExp) and isinstance(r.value_node.body, ast.Constant) and isinstance(r.value_node.orelse, ast.Constant)) for r in _assignment_records(self.assignments_by_scope, fv.id, scope_id, lineno))) for fv in _fvs89): return True
+            if fn is not None and self._is_mcp_handler(fn, mod_name or ""): return False
             if self._cdp_http_reaches(node, target_expr, scope_id, lineno, fn): return False
             if self._file_is_numbered_django_migration(fp): return True
             if any(tok in fp_low for tok in self._CDP_MIGRATION_DIALECT_TOKENS) and not self._module_has_web_server_import(mod_name or ""): return True
@@ -52894,6 +53201,93 @@ class TaintTracker:
             return False
         return False
 
+    def _c502_is_local_cli_deser_arg(self, fn_node: ast.AST, mod_name: str) -> bool:
+        """True ONLY when a `joblib.load(path)` call sits inside a non-web, non-MCP local CLI
+        script (`argparse`/`click`/`typer`/`optparse`) whose intra-module caller chain reaches a
+        CLI entry point (e.g. `main()` calling `parse_args`/`parse_known_args`), with zero
+        web/UploadFile/HTTP/MCP/remote-fetch tokens in the module."""
+        if not mod_name or not isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return False
+        if self._module_has_web_framework_import(mod_name):
+            return False
+        if self._c209_route_decorated(fn_node) or self._is_mcp_handler(fn_node, mod_name):
+            return False
+        if not self._module_imports_any(mod_name, {"argparse", "click", "typer", "optparse"}):
+            return False
+        src_low = (self._module_source_text(mod_name) or "").lower()
+        forbidden_tokens = (
+            "uploadfile", "hf_hub_download", "requests.", "urllib.", "httpx.", "aiohttp.",
+            "fastapi", "flask", "django", "starlette", "fastmcp", "mcp.server", "socket",
+            "request.",
+        )
+        if any(tok in src_low for tok in forbidden_tokens):
+            return False
+        tree = self.modules.get(mod_name)
+        if tree is None:
+            return False
+        # Fail safe if any other scanned module imports this function (or imports this module
+        # and could call `mod.fn_name(...)`).
+        fn_name = fn_node.name
+        for other_mod, other_imps in (self.imports or {}).items():
+            if other_mod == mod_name or not isinstance(other_imps, dict):
+                continue
+            for _local_nm, target_sym in other_imps.items():
+                if not target_sym:
+                    continue
+                t_str = str(target_sym)
+                if (
+                    t_str == mod_name
+                    or t_str.endswith("." + mod_name)
+                    or t_str == f"{mod_name}.{fn_name}"
+                    or t_str.endswith(f".{mod_name}.{fn_name}")
+                ):
+                    return False
+        # Build intra-module caller map and find CLI entry functions.
+        cli_roots: set[str] = set()
+        callers_of: dict[str, set[str]] = {}
+        for item in getattr(tree, "body", ()):
+            if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            is_cli_root = False
+            for dec in item.decorator_list:
+                tgt = dec.func if isinstance(dec, ast.Call) else dec
+                dleaf = (dotted_name(tgt) or getattr(tgt, "attr", "") or getattr(tgt, "id", "")).lower()
+                if dleaf in ("click.command", "typer.command") or dleaf.endswith(".command"):
+                    is_cli_root = True
+            for sub in ast.walk(item):
+                if isinstance(sub, ast.Call):
+                    leaf = (dotted_name(sub.func) or "").rsplit(".", 1)[-1]
+                    if leaf in ("parse_args", "parse_known_args"):
+                        is_cli_root = True
+                    if isinstance(sub.func, ast.Name):
+                        callers_of.setdefault(sub.func.id, set()).add(item.name)
+            if is_cli_root:
+                cli_roots.add(item.name)
+        if not cli_roots:
+            return False
+        if fn_node.name in cli_roots:
+            return True
+        # Require >=1 caller and bounded walk proving every path reaches a CLI root.
+        direct_callers = callers_of.get(fn_node.name)
+        if not direct_callers:
+            return False
+        seen: set[str] = {fn_node.name}
+        stack = list(direct_callers)
+        reaches_cli = False
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            if cur in cli_roots:
+                reaches_cli = True
+                continue
+            up = callers_of.get(cur)
+            if not up:
+                return False
+            stack.extend(up)
+        return reaches_cli
+
     def _central_unknown_taint_gate_suppresses(self, record, sink: SecurityNode,
                                                target_expr: Optional[ast.AST], cwe: Optional[str]) -> bool:
         """Central clean-default UNKNOWN-taint gate in _analyze_pipeline.
@@ -53021,6 +53415,9 @@ class TaintTracker:
             if self._c89_is_sqlalchemy_models_orm_file(
                     fp, mod_name, node if isinstance(node, ast.Call) else None, target_expr, scope_id, lineno):
                 return True
+            fn_89 = self.functions.get(scope_id)
+            if fn_89 is not None and self._is_mcp_handler(fn_89, mod_name):
+                return False
             if self._expr_has_proven_external_taint(target_expr, scope_id, lineno, sink=sink):
                 return False
             if self._c89_is_internal_db_or_sdk_query_builder(target_expr, scope_id, lineno):
@@ -53028,8 +53425,10 @@ class TaintTracker:
             if (isinstance(node, ast.Call) and self._c89_is_sqlalchemy_text(node.func)) or (
                     target_expr is not None and self._c89_is_sqlalchemy_text_or_dml_interp(target_expr, scope_id, lineno)):
                 return False
-            fn_89 = self.functions.get(scope_id)
-            if fn_89 is not None and (self._c209_route_decorated(fn_89) or self._c117_request_read(fn_89)):
+            if fn_89 is not None and (
+                self._c209_route_decorated(fn_89)
+                or self._c117_request_read(fn_89)
+            ):
                 return False
             return True
 
@@ -53061,6 +53460,18 @@ class TaintTracker:
                     if fn_502 is not None:
                         pnames_502 = {a.arg for a in (list(fn_502.args.posonlyargs) + list(fn_502.args.args) + list(fn_502.args.kwonlyargs)) if a.arg not in ("self", "cls")}
                         if _unwrapped_502.id in pnames_502 and not _assignment_records(self.assignments_by_scope, _unwrapped_502.id, scope_id, lineno):
+                            if "joblib" in f"{cname} {canon}".lower() and self._c502_is_local_cli_deser_arg(fn_502, mod_name):
+                                return True
+                            return False
+                elif isinstance(_unwrapped_502, ast.Attribute) and isinstance(_unwrapped_502.value, ast.Name):
+                    fn_502 = self.functions.get(scope_id)
+                    if fn_502 is not None and (
+                        self._c209_route_decorated(fn_502)
+                        or bool(self._decorator_segments(fn_502) & FASTAPI_ROUTE_DECORATOR_SEGMENTS)
+                        or self._is_mcp_handler(fn_502, mod_name)
+                    ):
+                        pnames_502 = {a.arg for a in (list(fn_502.args.posonlyargs) + list(fn_502.args.args) + list(fn_502.args.kwonlyargs)) if a.arg not in ("self", "cls")}
+                        if _unwrapped_502.value.id in pnames_502:
                             return False
             return True
 

@@ -156,7 +156,7 @@ EXTRA_NON_PRODUCTION_DIRS = frozenset({"cookbook", "docs", "doc", "demos", "demo
                                        "example_dags", "examples", "example", "fixtures",
                                        "benchmarks", "benchmark", "tutorials", "migrations", "scripts",
                                        "api-docs", "api_docs", "swagger", "openapi",
-                                       "docs_src", "hacking", "dev", "devscripts",
+                                       "docs_src", "docs_site", "hacking", "dev", "devscripts",
                                        "contributing-docs", ".github", "conformance",
                                        "ci", "release", "releases",
                                        ".semgrep", ".codeql", ".bandit"})
@@ -2570,17 +2570,46 @@ def _suppress_cross_file_sanitized(findings, engine):
         traceback.print_exc()
         raise SystemExit(1)
     if not sanitized_sites:
-        return findings
-
-    kept = []
-    for finding in findings:
-        if finding.get("category") == "cross_file":
+        kept = list(findings)
+    else:
+        kept = []
+        for finding in findings:
+            if finding.get("category") == "cross_file":
+                kept.append(finding)
+                continue
+            identity = (_normalize_compare_path(finding["file"]), finding["line"])
+            if identity in sanitized_sites:
+                continue
             kept.append(finding)
-            continue
-        identity = (_normalize_compare_path(finding["file"]), finding["line"])
-        if identity in sanitized_sites:
-            continue
-        kept.append(finding)
+    # Item E: suppress single-file CWE-78 `subprocess.run(cmd.split())` findings only when
+    # the enclosing function is internal (not a route/MCP/CLI entry point), has >=1 caller
+    # in the scanned repo, and EVERY call site passes compile-time constant string literals.
+    const_cwe78_fn = getattr(engine, "constant_only_cwe78_sink_locations", None)
+    if callable(const_cwe78_fn):
+        cwe78_candidates = [
+            f for f in kept
+            if f.get("category") != "cross_file"
+            and f.get("cwe") == "CWE-78"
+            and f.get("file")
+            and f.get("line")
+        ]
+        if cwe78_candidates:
+            try:
+                const_sites = {
+                    (_normalize_compare_path(file_path), lineno)
+                    for file_path, lineno in const_cwe78_fn(cwe78_candidates)
+                }
+            except Exception as exc:
+                print(f"[FATAL] CrossFileTaintEngine constant-caller CWE-78 check crashed: {exc}", file=sys.stderr)
+                traceback.print_exc()
+                raise SystemExit(1)
+            if const_sites:
+                kept = [
+                    f for f in kept
+                    if f.get("category") == "cross_file"
+                    or f.get("cwe") != "CWE-78"
+                    or (_normalize_compare_path(f["file"]), f["line"]) not in const_sites
+                ]
     return kept
 
 def _js_ts_findings(path):
