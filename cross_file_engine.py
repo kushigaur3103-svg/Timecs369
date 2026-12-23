@@ -2002,6 +2002,410 @@ class CrossFileTaintEngine:
         first, by_tail = entry
         return by_tail.get(fallback, first)
 
+    _C78_ENTRYPOINT_DECORATORS = frozenset({
+        "route", "get", "post", "put", "delete", "patch", "head", "options",
+        "api_route", "websocket", "websocket_route", "tool", "resource", "prompt",
+        "command", "group", "callback", "task", "shared_task", "receiver",
+        "expose", "errorhandler", "app_errorhandler", "api_view", "action",
+    })
+
+    @staticmethod
+    def _c78_is_constant_string_expr(
+        expr: Optional[ast.AST],
+        const_vars: Optional[Set[str]] = None,
+        depth: int = 0,
+    ) -> bool:
+        if expr is None or depth > 6:
+            return False
+        if isinstance(expr, ast.Constant):
+            return isinstance(expr.value, str)
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+            return (
+                CrossFileTaintEngine._c78_is_constant_string_expr(expr.left, const_vars, depth + 1)
+                and CrossFileTaintEngine._c78_is_constant_string_expr(expr.right, const_vars, depth + 1)
+            )
+        if isinstance(expr, ast.Name) and const_vars is not None:
+            return expr.id in const_vars
+        return False
+
+    @classmethod
+    def _c78_local_const_string_vars(cls, scope_node: ast.AST) -> Set[str]:
+        """Local variables in *scope_node* whose EVERY assignment/aug-assign is a
+        compile-time constant string (or `+` of constant strings).
+        Module-scope variables, parameters, and `global`/`nonlocal` names are excluded."""
+        if isinstance(scope_node, ast.Module):
+            return set()
+        params: Set[str] = set()
+        if isinstance(scope_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            args = scope_node.args
+            for a in list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs):
+                params.add(a.arg)
+            if args.vararg:
+                params.add(args.vararg.arg)
+            if args.kwarg:
+                params.add(args.kwarg.arg)
+        assigns: Dict[str, List[tuple[bool, Optional[ast.AST]]]] = {}
+        nonlocal_or_global: Set[str] = set()
+        for sub in _ordered_nodes(scope_node, skip_scopes=True):
+            if isinstance(sub, (ast.Global, ast.Nonlocal)):
+                nonlocal_or_global.update(sub.names)
+            elif isinstance(sub, ast.Assign):
+                for tgt in sub.targets:
+                    if isinstance(tgt, ast.Name):
+                        assigns.setdefault(tgt.id, []).append((False, sub.value))
+                    else:
+                        for n in ast.walk(tgt):
+                            if isinstance(n, ast.Name):
+                                assigns.setdefault(n.id, []).append((False, None))
+            elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name) and sub.value is not None:
+                assigns.setdefault(sub.target.id, []).append((False, sub.value))
+            elif isinstance(sub, ast.AugAssign) and isinstance(sub.target, ast.Name):
+                assigns.setdefault(sub.target.id, []).append((isinstance(sub.op, ast.Add), sub.value))
+            elif isinstance(sub, (ast.For, ast.AsyncFor)):
+                for n in ast.walk(sub.target):
+                    if isinstance(n, ast.Name):
+                        assigns.setdefault(n.id, []).append((False, None))
+            elif isinstance(sub, ast.NamedExpr) and isinstance(sub.target, ast.Name):
+                assigns.setdefault(sub.target.id, []).append((False, sub.value))
+        const_vars: Set[str] = set()
+        # Small fixed-point so `a = 'git'; b = a + ' diff'` resolves soundly.
+        for _ in range(3):
+            changed = False
+            for name, records in assigns.items():
+                if name in params or name in nonlocal_or_global or name in const_vars or not records:
+                    continue
+                if all(
+                    rhs is not None
+                    and cls._c78_is_constant_string_expr(rhs, const_vars)
+                    for is_aug, rhs in records
+                ) and any(not is_aug for is_aug, _ in records):
+                    const_vars.add(name)
+                    changed = True
+            if not changed:
+                break
+        return const_vars
+
+    def _c78_target_func_for_split_run(
+        self, tree: ast.AST, lineno: int
+    ) -> Optional[tuple[ast.FunctionDef | ast.AsyncFunctionDef, str, int]]:
+        """If *lineno* is `subprocess.run(<param>.split(), ...)` (no shell=True) inside a
+        top-level internal helper function, return `(fn_node, param_name, param_idx)`."""
+        for stmt in getattr(tree, "body", ()):
+            if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            end_ln = getattr(stmt, "end_lineno", None) or stmt.lineno
+            if not (stmt.lineno <= lineno <= end_ln):
+                continue
+            if stmt.name == "main":
+                return None
+            for dec in stmt.decorator_list:
+                tgt = dec.func if isinstance(dec, ast.Call) else dec
+                leaf = (tgt.attr if isinstance(tgt, ast.Attribute)
+                        else (tgt.id if isinstance(tgt, ast.Name) else ""))
+                if leaf in self._C78_ENTRYPOINT_DECORATORS:
+                    return None
+            pos_args = [a.arg for a in stmt.args.posonlyargs] + [a.arg for a in stmt.args.args]
+            pos_set = set(pos_args)
+            for node in _ordered_nodes(stmt, skip_scopes=True):
+                if not isinstance(node, ast.Call) or getattr(node, "lineno", 0) != lineno:
+                    continue
+                if _dotted_prefix(node.func) not in ("subprocess.run", "run"):
+                    continue
+                if not node.args:
+                    continue
+                arg0 = node.args[0]
+                if not (
+                    isinstance(arg0, ast.Call)
+                    and isinstance(arg0.func, ast.Attribute)
+                    and arg0.func.attr == "split"
+                    and isinstance(arg0.func.value, ast.Name)
+                    and arg0.func.value.id in pos_set
+                ):
+                    continue
+                # Reject shell=True or dynamic shell=.
+                shell_kw = next((kw.value for kw in node.keywords if kw.arg == "shell"), None)
+                if shell_kw is not None and not (isinstance(shell_kw, ast.Constant) and shell_kw.value is False):
+                    return None
+                param_name = arg0.func.value.id
+                param_idx = pos_args.index(param_name)
+                return stmt, param_name, param_idx
+        return None
+
+    def _c78_resolve_reexport_to_module(
+        self, start_mod: str, sym_name: str, target_mod: str, target_fn: str
+    ) -> Optional[bool]:
+        """Trace `from pkg import sym_name` through `__init__.py` re-exports.
+        Returns True if proven to refer to `target_mod.target_fn`,
+        False if proven unrelated, or None if unresolvable (fail safe)."""
+        cur_mod, cur_sym = start_mod, sym_name
+        seen: Set[tuple[str, str]] = set()
+        for _ in range(5):
+            if (cur_mod, cur_sym) in seen:
+                return None
+            seen.add((cur_mod, cur_sym))
+            if cur_mod == target_mod and cur_sym == target_fn:
+                return True
+            mod_idx = self.indexer.modules.get(cur_mod)
+            if mod_idx is None:
+                return None
+            if cur_sym in mod_idx.definitions:
+                return False
+            binding = mod_idx.imports.get(cur_sym)
+            if binding is not None:
+                next_mod = self._match_module_cached(binding.source_module)
+                if not next_mod:
+                    return None
+                cur_mod, cur_sym = next_mod, (binding.imported_name or cur_sym)
+                continue
+            # Star imports in the package make resolution uncertain.
+            if mod_idx.star_imports:
+                return None
+            return False
+        return None
+
+    def constant_only_cwe78_sink_locations(
+        self, candidate_findings: List[dict]
+    ) -> Set[tuple[str, int]]:
+        """Return `(resolved_file_path, lineno)` for `subprocess.run(cmd.split())` CWE-78
+        findings whose enclosing internal function has >=1 caller in the scanned repo and
+        EVERY call site passes a compile-time constant string literal."""
+        suppressed: Set[tuple[str, int]] = set()
+        if not candidate_findings or not self.indexer.modules:
+            return suppressed
+        self._ensure_symbol_tables()
+        for finding in candidate_findings:
+            fp = finding.get("file") or ""
+            lineno = finding.get("line") or 0
+            if not fp or not lineno:
+                continue
+            callee_mod = self._resolve_file_module(fp)
+            if not callee_mod:
+                continue
+            callee_tree = self._tree_for(callee_mod)
+            if callee_tree is None:
+                continue
+            try:
+                target = self._c78_target_func_for_split_run(callee_tree, int(lineno))
+                if target is None:
+                    continue
+                fn_node, param_name, param_idx = target
+                fn_name = fn_node.name
+                # Reject if explicitly exported in __all__.
+                for stmt in getattr(callee_tree, "body", ()):
+                    if isinstance(stmt, ast.Assign) and any(
+                        isinstance(t, ast.Name) and t.id == "__all__" for t in stmt.targets
+                    ):
+                        if any(
+                            isinstance(e, ast.Constant) and e.value == fn_name
+                            for e in ast.walk(stmt.value)
+                        ):
+                            target = None
+                            break
+                if target is None:
+                    continue
+                # Check default value for param_name (if omitted at a call site).
+                pos_args = [a.arg for a in fn_node.args.posonlyargs] + [a.arg for a in fn_node.args.args]
+                defaults = list(fn_node.args.defaults)
+                default_offset = len(pos_args) - len(defaults)
+                param_default_ok = False
+                if param_idx >= default_offset:
+                    param_default_ok = self._c78_is_constant_string_expr(defaults[param_idx - default_offset])
+            finally:
+                del callee_tree
+
+            # Find every module that defines or imports callee_mod / fn_name, including:
+            # - package imports (`from . import util`, `from pluto import util`)
+            # - `__init__.py` re-exports (`from pluto import run_cmd`).
+            candidate_mods: Dict[str, tuple[Set[str], Set[str]]] = {}
+            candidate_mods[callee_mod] = ({fn_name}, set())
+            unresolved_import = False
+            for mod_name, mod_idx in self.indexer.modules.items():
+                if mod_name == callee_mod:
+                    continue
+                local_fn_names: Set[str] = set()
+                mod_aliases: Set[str] = set()
+                for local_name, binding in mod_idx.imports.items():
+                    target_mod = self._match_module_cached(binding.source_module)
+                    if target_mod == callee_mod:
+                        if binding.imported_name == fn_name:
+                            local_fn_names.add(local_name)
+                        elif not binding.imported_name:
+                            mod_aliases.add(local_name)
+                        continue
+                    if binding.imported_name:
+                        # Check package import: `from pluto import util` / `from . import util`
+                        pkg_sub = (
+                            f"{binding.source_module}.{binding.imported_name}"
+                            if binding.source_module
+                            else binding.imported_name
+                        )
+                        if self._match_module_cached(pkg_sub) == callee_mod:
+                            mod_aliases.add(local_name)
+                            continue
+                        # Check re-exports (including renamed `from .util import run_cmd as alias`).
+                        if target_mod and target_mod in self.indexer.modules:
+                            reexp = self._c78_resolve_reexport_to_module(
+                                target_mod, binding.imported_name, callee_mod, fn_name
+                            )
+                            if reexp is True:
+                                local_fn_names.add(local_name)
+                            elif reexp is None:
+                                unresolved_import = True
+                                break
+                if unresolved_import:
+                    break
+                if mod_idx.star_imports:
+                    for sm in mod_idx.star_imports:
+                        sm_mod = self._match_module_cached(sm)
+                        if sm_mod == callee_mod:
+                            local_fn_names.add(fn_name)
+                        elif sm_mod and sm_mod in self.indexer.modules:
+                            sm_idx = self.indexer.modules[sm_mod]
+                            if sm_idx.star_imports or any(
+                                self._match_module_cached(b.source_module) == callee_mod
+                                for b in sm_idx.imports.values()
+                            ):
+                                unresolved_import = True
+                                break
+                    if unresolved_import:
+                        break
+                if local_fn_names or mod_aliases:
+                    candidate_mods[mod_name] = (local_fn_names, mod_aliases)
+            if unresolved_import:
+                continue
+
+            caller_count = 0
+            all_constant = True
+            for mod_name, (local_names, mod_aliases) in candidate_mods.items():
+                if not all_constant:
+                    break
+                mod_tree = self._tree_for(mod_name)
+                if mod_tree is None:
+                    all_constant = False
+                    break
+                try:
+                    call_func_ids: Set[int] = set()
+                    mod_attr_ids: Set[int] = set()
+                    # Bail out if any lambda in this module references `fn_name` or a module alias
+                    # (`_ordered_nodes(..., skip_scopes=True)` skips `ast.Lambda` bodies).
+                    for lam in ast.walk(mod_tree):
+                        if not isinstance(lam, ast.Lambda):
+                            continue
+                        for ln in ast.walk(lam.body):
+                            if isinstance(ln, ast.Name) and ln.id in local_names:
+                                all_constant = False
+                                break
+                            if (
+                                isinstance(ln, ast.Attribute)
+                                and ln.attr == fn_name
+                                and isinstance(ln.value, ast.Name)
+                                and ln.value.id in mod_aliases
+                            ):
+                                all_constant = False
+                                break
+                        if not all_constant:
+                            break
+                    if not all_constant:
+                        break
+                    # Walk scopes so local const vars are computed per enclosing scope.
+                    scopes: List[ast.AST] = [mod_tree] + list(_function_defs(mod_tree))
+                    for scope_node in scopes:
+                        scope_const_vars: Optional[Set[str]] = None
+                        for sub in _ordered_nodes(scope_node, skip_scopes=True):
+                            if not isinstance(sub, ast.Call):
+                                continue
+                            matched = False
+                            if isinstance(sub.func, ast.Name) and sub.func.id in local_names:
+                                matched = True
+                                call_func_ids.add(id(sub.func))
+                            elif (
+                                isinstance(sub.func, ast.Attribute)
+                                and sub.func.attr == fn_name
+                                and isinstance(sub.func.value, ast.Name)
+                                and sub.func.value.id in mod_aliases
+                            ):
+                                matched = True
+                                call_func_ids.add(id(sub.func))
+                                mod_attr_ids.add(id(sub.func.value))
+                            elif (
+                                isinstance(sub.func, ast.Name)
+                                and sub.func.id == "getattr"
+                                and len(sub.args) >= 2
+                            ):
+                                arg0, arg1 = sub.args[0], sub.args[1]
+                                is_target_mod = isinstance(arg0, ast.Name) and arg0.id in mod_aliases
+                                if (
+                                    isinstance(arg1, ast.Constant)
+                                    and arg1.value == fn_name
+                                ) or (
+                                    is_target_mod
+                                    and not (isinstance(arg1, ast.Constant) and isinstance(arg1.value, str))
+                                ):
+                                    all_constant = False
+                                    break
+                            if not matched:
+                                continue
+                            caller_count += 1
+                            # Resolve the expression bound to param_name.
+                            if param_idx < len(sub.args):
+                                bound_expr: Optional[ast.AST] = sub.args[param_idx]
+                            else:
+                                kw = next((k.value for k in sub.keywords if k.arg == param_name), None)
+                                if kw is not None:
+                                    bound_expr = kw
+                                elif any(k.arg is None for k in sub.keywords):
+                                    all_constant = False
+                                    break
+                                elif param_default_ok:
+                                    continue
+                                else:
+                                    all_constant = False
+                                    break
+                            if scope_const_vars is None:
+                                scope_const_vars = self._c78_local_const_string_vars(scope_node)
+                            if not self._c78_is_constant_string_expr(bound_expr, scope_const_vars):
+                                all_constant = False
+                                break
+                        if not all_constant:
+                            break
+                    # Bail out on bare `run_cmd` / `util.run_cmd` / `util` loads outside direct calls.
+                    # Allow attribute reads of other non-dunder members on the module alias (e.g. `util.log`).
+                    if all_constant and (local_names or mod_aliases):
+                        safe_mod_attr_base_ids = set(mod_attr_ids)
+                        if mod_aliases:
+                            for _attr_node in ast.walk(mod_tree):
+                                if (
+                                    isinstance(_attr_node, ast.Attribute)
+                                    and _attr_node.attr != fn_name
+                                    and not _attr_node.attr.startswith("__")
+                                    and isinstance(_attr_node.value, ast.Name)
+                                    and _attr_node.value.id in mod_aliases
+                                ):
+                                    safe_mod_attr_base_ids.add(id(_attr_node.value))
+                        for sub in ast.walk(mod_tree):
+                            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                                if sub.id in local_names and id(sub) not in call_func_ids:
+                                    all_constant = False
+                                    break
+                                if sub.id in mod_aliases and id(sub) not in safe_mod_attr_base_ids:
+                                    all_constant = False
+                                    break
+                            elif (
+                                isinstance(sub, ast.Attribute)
+                                and sub.attr == fn_name
+                                and isinstance(sub.value, ast.Name)
+                                and sub.value.id in mod_aliases
+                                and id(sub) not in call_func_ids
+                            ):
+                                all_constant = False
+                                break
+                finally:
+                    del mod_tree
+
+            if all_constant and caller_count >= 1:
+                suppressed.add((str(Path(fp).resolve()), int(lineno)))
+        return suppressed
+
 
 if __name__ == "__main__":
     target_dir = sys.argv[1] if len(sys.argv) > 1 else "."

@@ -425,6 +425,35 @@ def _parse_and_mask_db_uri(raw_str: str) -> Optional[Tuple[str, int]]:
     return masked_uri, len(trimmed)
 
 
+def _is_placeholder_db_uri_comment(raw_line: str, raw_uri: str) -> bool:
+    """True when a pure comment line documents a placeholder DB URI like
+    `# e.g. postgresql://user:password@host:port/db`."""
+    if not raw_line.lstrip().startswith("#"):
+        return False
+    if "://" not in raw_uri or "@" not in raw_uri:
+        return False
+    _, rest = raw_uri.split("://", 1)
+    userinfo, host_and_path = rest.rsplit("@", 1)
+    if ":" not in userinfo:
+        return False
+    user, password = userinfo.split(":", 1)
+    host_port = host_and_path.split("/", 1)[0].split("?", 1)[0]
+    host = host_port.split(":", 1)[0].strip().lower()
+    _placeholder_users = frozenset({"user", "username", "<user>", "<username>", "your_user", "db_user"})
+    _placeholder_passes = frozenset({
+        "password", "pass", "passwd", "pwd", "<password>", "<pass>", "your_password",
+        "secret", "<secret>", "changeme", "db_password",
+    })
+    _placeholder_hosts = frozenset({
+        "host", "hostname", "<host>", "<hostname>", "example.com", "db.example.com",
+    })
+    return (
+        user.strip().lower() in _placeholder_users
+        and password.strip().lower() in _placeholder_passes
+        and host in _placeholder_hosts
+    )
+
+
 def _mask_db_connection_uri(match: re.Match) -> str:
     """Mask credentials within a database connection URI match."""
     parsed = _parse_and_mask_db_uri(match.group(0))
@@ -903,6 +932,8 @@ def scan_text(text: str, filename: str = "<string>") -> List[SecretFinding]:
 
         # 6. Database Connection String (Precedence 6)
         for m in _REGEX_DB_URI.finditer(clean_line):
+            if _is_placeholder_db_uri_comment(clean_line, m.group(0)):
+                continue
             parsed = _parse_and_mask_db_uri(m.group(0))
             if parsed is None:
                 continue
