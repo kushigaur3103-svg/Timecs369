@@ -6,6 +6,7 @@ and bounded call-graph evaluation to produce VectorCFinding results.
 
 import ast
 import json
+import re
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple, Any, Union
 
@@ -601,3 +602,481 @@ def analyze_dependency_reachability(
         ))
 
     return findings
+
+
+# ── Production CLI Integration: Symbol-Level & Dependency-Group Reachability ──
+# Fail-safe contract: an advisory is marked unused ONLY when (a) it maps to a
+# concrete set of vulnerable API symbols below, (b) the repo contains NO wildcard
+# import (`from pkg import *`) for that distribution, and (c) NONE of the mapped
+# symbols appear as imports, attribute reads, calls, or keyword arguments in
+# production Python files. Unmapped advisories ALWAYS fail safe (stay visible).
+
+_ADVISORY_REQUIRED_SYMBOLS: Dict[str, Tuple[str, ...]] = {
+    "CVE-2026-28684": ("set_key",),
+    "CVE-2026-45134": ("pull_prompt", "hub.pull"),
+    "CVE-2026-58203": ("NestedSecretsSettingsSource", "secrets_dir", "secrets_dir_max_size"),
+    "CVE-2026-63374": (
+        "TLSStream",
+        "TLSAttribute",
+        "TLSListener",
+        "wrap_ssl",
+        "connect_tcp",
+        "ssl_context",
+        "tls_hostname",
+        "tls_standard_compatible",
+    ),
+    "CVE-2026-64847": ("to_process", "run_sync_in_process", "ProcessPool"),
+    "CVE-2026-69247": (
+        "pkcs7",
+        "PKCS7",
+        "EnvelopedData",
+        "PKCS7EnvelopeBuilder",
+        "PKCS7Options",
+        "load_der_pkcs7",
+        "load_pem_pkcs7",
+    ),
+    "CVE-2026-54283": (
+        "Form", "form", "MultiPartParser", "FormParser",
+        "OAuth2PasswordRequestForm", "OAuth2PasswordRequestFormStrict",
+    ),
+}
+
+_DEP_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+_SEV_RANK = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1}
+
+
+def _norm_dist(name: str) -> str:
+    return str(name or "").strip().lower().replace("_", "-").replace(".", "-")
+
+
+def _extract_req_name(spec: str) -> str:
+    m = _DEP_NAME_RE.match(str(spec or "").split(";", 1)[0])
+    return _norm_dist(m.group(1)) if m else ""
+
+
+def parse_pyproject_dep_groups(pyproject_text: str) -> Dict[str, Set[str]]:
+    """Parse ``[project].dependencies``, ``[project.optional-dependencies]``, and
+    ``[dependency-groups]`` from a ``pyproject.toml`` string.
+
+    Returns ``{"prod": set(), "optional": set(), "dev": set()}`` with PEP 503
+    normalized distribution names. Self-referential ``pkg[extra]`` entries inside
+    dev groups expand the named optional extra into ``dev`` (still non-prod).
+    """
+    result: Dict[str, Set[str]] = {"prod": set(), "optional": set(), "dev": set()}
+    if tomllib is None or not pyproject_text:
+        return result
+    try:
+        data = tomllib.loads(pyproject_text)
+    except Exception:
+        return result
+
+    project = data.get("project") or {}
+    if not isinstance(project, dict):
+        project = {}
+
+    for item in project.get("dependencies") or ():
+        if isinstance(item, str):
+            nm = _extract_req_name(item)
+            if nm:
+                result["prod"].add(nm)
+
+    # Support hatch dynamic-versioning dependencies (e.g. modelcontextprotocol/python-sdk).
+    hatch_deps = (
+        ((data.get("tool") or {}).get("hatch") or {})
+        .get("metadata", {})
+        .get("hooks", {})
+        .get("uv-dynamic-versioning", {})
+        .get("dependencies")
+    )
+    if isinstance(hatch_deps, list):
+        for item in hatch_deps:
+            if isinstance(item, str):
+                nm = _extract_req_name(item)
+                if nm:
+                    result["prod"].add(nm)
+
+    # Support Poetry main dependencies when present.
+    poetry_deps = ((data.get("tool") or {}).get("poetry") or {}).get("dependencies")
+    if isinstance(poetry_deps, dict):
+        for k in poetry_deps:
+            nm = _norm_dist(k)
+            if nm and nm != "python":
+                result["prod"].add(nm)
+
+    opt_table = project.get("optional-dependencies") or {}
+    if isinstance(opt_table, dict):
+        for entries in opt_table.values():
+            if not isinstance(entries, list):
+                continue
+            for item in entries:
+                if isinstance(item, str):
+                    nm = _extract_req_name(item)
+                    if nm and nm not in result["prod"]:
+                        result["optional"].add(nm)
+
+    dep_groups = data.get("dependency-groups") or {}
+    if isinstance(dep_groups, dict):
+        for entries in dep_groups.values():
+            if not isinstance(entries, list):
+                continue
+            for item in entries:
+                if isinstance(item, str):
+                    nm = _extract_req_name(item)
+                    if nm and nm not in result["prod"]:
+                        result["dev"].add(nm)
+
+    # A package declared in [project].dependencies is always production.
+    result["optional"] -= result["prod"]
+    result["dev"] -= result["prod"]
+    return result
+
+
+def parse_uv_lock_dep_graph(uv_lock_text: str) -> Dict[str, Set[str]]:
+    """Build ``{parent_pkg: {child_dep, ...}}`` from a ``uv.lock`` document."""
+    graph: Dict[str, Set[str]] = {}
+    if tomllib is None or not uv_lock_text:
+        return graph
+    try:
+        data = tomllib.loads(uv_lock_text)
+    except Exception:
+        return graph
+    for pkg in data.get("package") or ():
+        if not isinstance(pkg, dict):
+            continue
+        pname = _norm_dist(pkg.get("name", ""))
+        if not pname:
+            continue
+        children = graph.setdefault(pname, set())
+        for dep in pkg.get("dependencies") or ():
+            if isinstance(dep, dict) and dep.get("name"):
+                children.add(_norm_dist(dep["name"]))
+            elif isinstance(dep, str):
+                nm = _extract_req_name(dep)
+                if nm:
+                    children.add(nm)
+    return graph
+
+
+def classify_dependency_scope(
+    package_name: str,
+    groups: Dict[str, Set[str]],
+    lock_graph: Optional[Dict[str, Set[str]]] = None,
+) -> str:
+    """Classify a dependency as ``'production'``, ``'dev_group'``, or ``'optional_extra'``.
+
+    Fails safe to ``'production'`` whenever the package cannot be proven exclusive
+    to ``[dependency-groups]`` or ``[project.optional-dependencies]``.
+    """
+    pkg = _norm_dist(package_name)
+    if not pkg or not groups:
+        return "production"
+    prod = groups.get("prod") or set()
+    dev = groups.get("dev") or set()
+    opt = groups.get("optional") or set()
+    if pkg in prod:
+        return "production"
+    # Check transitive reachability strictly within uv.lock only when prod roots are known.
+    # Run prod reachability FIRST so a dev/optional dep also pulled transitively by prod
+    # stays "production". If prod is empty (e.g. dynamic metadata hook), fail safe.
+    _reachable_from = None
+    if lock_graph and prod:
+        def _reachable_from(roots: Set[str]) -> Set[str]:
+            seen: Set[str] = set()
+            stack = list(roots)
+            while stack:
+                cur = stack.pop()
+                if cur in seen:
+                    continue
+                seen.add(cur)
+                stack.extend(lock_graph.get(cur, ()))
+            return seen
+
+        if pkg in _reachable_from(prod):
+            return "production"
+    if pkg in dev and pkg not in opt:
+        return "dev_group"
+    if pkg in opt:
+        return "optional_extra"
+    if _reachable_from is not None and (dev or opt):
+        if pkg in _reachable_from(dev):
+            return "dev_group"
+        if pkg in _reachable_from(opt):
+            return "optional_extra"
+    return "production"
+
+
+def collect_symbol_evidence(
+    py_files: Dict[str, str],
+    ast_trees: Optional[Dict[str, ast.AST]] = None,
+) -> Dict[str, Any]:
+    """Collect imported symbols, attribute accesses, call names, keyword args, and
+    wildcard-imported roots from production Python files.
+
+    Reuses pre-parsed ``ast_trees`` when supplied to keep peak RAM flat.
+    """
+    symbols: Set[str] = set()
+    dotted: Set[str] = set()
+    wildcard_roots: Set[str] = set()
+    dynamic_roots: Set[str] = set()
+    trees = ast_trees or {}
+
+    for path_key, source in py_files.items():
+        tree = trees.get(path_key)
+        if tree is None:
+            if not source:
+                continue
+            try:
+                tree = ast.parse(source, filename=path_key)
+            except (SyntaxError, ValueError):
+                continue
+        alias_map: Dict[str, str] = {}
+        nodes = list(ast.walk(tree))
+        for node in nodes:
+            if isinstance(node, ast.Import):
+                # Bare `import cryptography` records the module root ONLY, never submodules/symbols.
+                for alias in node.names:
+                    dotted.add(alias.name)
+                    parts = alias.name.split(".")
+                    if len(parts) > 1:
+                        symbols.add(parts[-1])
+                    if alias.asname:
+                        alias_map[alias.asname] = alias.name
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                root = mod.split(".", 1)[0] if mod else ""
+                if mod:
+                    dotted.add(mod)
+                    parts = mod.split(".")
+                    if len(parts) > 1:
+                        symbols.add(parts[-1])
+                for alias in node.names:
+                    if alias.name == "*":
+                        if root:
+                            wildcard_roots.add(_norm_dist(root))
+                    else:
+                        symbols.add(alias.name)
+                        if mod:
+                            dotted.add(f"{mod}.{alias.name}")
+                            dotted.add(f"{mod.rsplit('.', 1)[-1]}.{alias.name}")
+                        if alias.asname:
+                            alias_map[alias.asname] = f"{mod}.{alias.name}" if mod else alias.name
+        for node in nodes:
+            if isinstance(node, ast.Attribute):
+                symbols.add(node.attr)
+                if isinstance(node.value, ast.Name):
+                    dotted.add(f"{node.value.id}.{node.attr}")
+                    real_target = alias_map.get(node.value.id)
+                    if real_target:
+                        dotted.add(f"{real_target}.{node.attr}")
+                        dotted.add(f"{real_target.rsplit('.', 1)[-1]}.{node.attr}")
+                elif isinstance(node.value, ast.Attribute):
+                    dotted.add(f"{node.value.attr}.{node.attr}")
+            elif isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name):
+                    symbols.add(node.func.id)
+                for kw in node.keywords:
+                    if kw.arg:
+                        symbols.add(kw.arg)
+                # Track dynamic importlib.import_module("pkg...") / getattr(pkg, ...)
+                if (
+                    isinstance(node.func, ast.Name)
+                    and node.func.id == "getattr"
+                    and node.args
+                    and isinstance(node.args[0], ast.Name)
+                ):
+                    base_id = node.args[0].id
+                    dynamic_roots.add(_norm_dist(base_id))
+                    real_target = alias_map.get(base_id)
+                    if real_target:
+                        dynamic_roots.add(_norm_dist(real_target.split(".", 1)[0]))
+                elif (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "import_module"
+                    and node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and isinstance(node.args[0].value, str)
+                ):
+                    dynamic_roots.add(_norm_dist(node.args[0].value.split(".", 1)[0]))
+
+    return {
+        "symbols": symbols,
+        "dotted": dotted,
+        "wildcard_roots": wildcard_roots,
+        "dynamic_roots": dynamic_roots,
+    }
+
+
+def _symbol_required_for_cve(cve_id: str) -> Optional[Tuple[str, ...]]:
+    """Return concrete API symbols required for *cve_id*, or None to fail safe."""
+    return _ADVISORY_REQUIRED_SYMBOLS.get(cve_id)
+
+
+def _any_symbol_used(
+    req_symbols: Tuple[str, ...],
+    pkg_roots: Set[str],
+    evidence: Dict[str, Any],
+) -> bool:
+    # Rule P-2: wildcard import of the package root prevents proving symbol absence.
+    if evidence["wildcard_roots"] & pkg_roots:
+        return True
+    if evidence["dynamic_roots"] & pkg_roots:
+        return True
+    syms = evidence["symbols"]
+    dotted = evidence["dotted"]
+    for tok in req_symbols:
+        if "." in tok:
+            if tok in dotted or any(d.endswith("." + tok) for d in dotted):
+                return True
+        else:
+            if tok in syms:
+                return True
+    return False
+
+
+def refine_sca_findings_with_reachability(
+    sca_findings: List[Dict[str, Any]],
+    manifests: Dict[str, str],
+    py_files: Dict[str, str],
+    ast_trees: Optional[Dict[str, ast.AST]] = None,
+    filter_unused_cves: bool = True,
+) -> List[Dict[str, Any]]:
+    """Annotate (and in clean-default mode, narrow) SCA findings using:
+    1. Sibling ``pyproject.toml`` ``[dependency-groups]`` / ``[project.optional-dependencies]``
+       for ``uv.lock`` manifests (holding back dev/typing/optional-only dependencies).
+    2. Symbol-level AST reachability for advisories that map to specific vulnerable APIs.
+
+    Always fails safe: unmapped advisories and wildcard/dynamic imports remain visible.
+    When ``filter_unused_cves=False`` (e.g. ``--all``), original ``cves``/``severity``/``message``
+    are preserved verbatim while metadata tags are still attached.
+    """
+    if not sca_findings:
+        return sca_findings
+
+    from scanners.cve_index import compare_versions, import_roots_for, matching_advisories, parse_version
+    from scanners.sca_scanner import _exact, _python_bounds
+
+    # Pre-parse sibling pyproject.toml groups and uv.lock graphs keyed by directory.
+    dir_groups: Dict[str, Dict[str, Set[str]]] = {}
+    dir_uv_graph: Dict[str, Dict[str, Set[str]]] = {}
+    for mpath, mtext in manifests.items():
+        norm = str(mpath).replace("\\", "/")
+        mdir, mname = (norm.rsplit("/", 1) if "/" in norm else ("", norm))
+        ml = mname.lower()
+        if ml == "pyproject.toml":
+            dir_groups[mdir] = parse_pyproject_dep_groups(mtext)
+        elif ml == "uv.lock":
+            dir_uv_graph[mdir] = parse_uv_lock_dep_graph(mtext)
+
+    evidence = collect_symbol_evidence(py_files, ast_trees=ast_trees)
+
+    for finding in sca_findings:
+        if finding.get("category") != "SCA_VULNERABLE_DEPENDENCY" or finding.get("ecosystem") != "pypi":
+            continue
+        mpath = str(finding.get("file", "")).replace("\\", "/")
+        mdir, mname = (mpath.rsplit("/", 1) if "/" in mpath else ("", mpath))
+        ml = mname.lower()
+        pkg = finding.get("package", "")
+        pkg_roots = {_norm_dist(r.split(".", 1)[0]) for r in import_roots_for(pkg)}
+        pkg_roots.add(_norm_dist(pkg))
+
+        # 1. Dependency-group scope check for uv.lock with sibling pyproject.toml.
+        if ml == "uv.lock" and mdir in dir_groups:
+            dep_scope = classify_dependency_scope(
+                pkg, dir_groups[mdir], lock_graph=dir_uv_graph.get(mdir)
+            )
+            finding["dependency_scope"] = dep_scope
+            if dep_scope in ("dev_group", "optional_extra"):
+                finding["sca_hold_reason"] = (
+                    "DEV_GROUP_ONLY" if dep_scope == "dev_group" else "OPTIONAL_EXTRA_ONLY"
+                )
+                if filter_unused_cves:
+                    finding["reachability"] = "UNREACHABLE_MANIFEST_ONLY"
+                    finding["reachability_granularity"] = "dependency_group"
+                    finding["confidence"] = "LOW"
+                    label = (
+                        "development/typing dependency group"
+                        if dep_scope == "dev_group"
+                        else "optional extra (not in [project].dependencies)"
+                    )
+                    finding["message"] = (
+                        f"{finding.get('message', '')} [{finding['sca_hold_reason']}: "
+                        f"{pkg} is only declared in {label}; pass --all to display.]"
+                    )
+                continue
+
+        # 2. Symbol-level API reachability for currently REACHABLE findings.
+        if finding.get("reachability") != "REACHABLE":
+            continue
+
+        cves = list(finding.get("cves") or [])
+        if not cves:
+            continue
+
+        # Resolve per-CVE metadata from cve_index so mixed findings (some unused, some active)
+        # downgrade cleanly to only the active/fail-safe CVEs in clean-default mode.
+        spec = str(finding.get("spec") or "")
+        if ml in ("uv.lock", "poetry.lock"):
+            lo, hi, hi_inc = _exact(spec)
+        else:
+            lo, hi, hi_inc = _python_bounds(spec)
+        matched = matching_advisories("pypi", pkg, lo, hi, hi_inc)
+        by_cve: Dict[str, Any] = {}
+        for adv in matched:
+            cur = by_cve.get(adv[0])
+            if cur is None or _SEV_RANK.get(adv[2], 0) > _SEV_RANK.get(cur[2], 0):
+                by_cve[adv[0]] = adv
+
+        active_cves: List[str] = []
+        unused_cves: List[str] = []
+        for cve_id in cves:
+            req_syms = _symbol_required_for_cve(cve_id)
+            if req_syms is None:
+                # Fail safe: unmapped advisory stays visible.
+                active_cves.append(cve_id)
+            elif _any_symbol_used(req_syms, pkg_roots, evidence):
+                active_cves.append(cve_id)
+            else:
+                unused_cves.append(cve_id)
+
+        if not unused_cves:
+            continue
+
+        finding["unused_cves"] = sorted(unused_cves)
+        if not active_cves:
+            finding["sca_hold_reason"] = "API_SYMBOL_UNUSED"
+            finding["reachability_granularity"] = "symbol_level"
+            if filter_unused_cves:
+                finding["reachability"] = "UNREACHABLE_MANIFEST_ONLY"
+                finding["confidence"] = "LOW"
+                syms_note = ", ".join(
+                    sorted({s for c in unused_cves for s in (_ADVISORY_REQUIRED_SYMBOLS.get(c) or ())})
+                )
+                finding["message"] = (
+                    f"{finding.get('message', '')} [API_SYMBOL_UNUSED: vulnerable API "
+                    f"({syms_note}) not referenced in production Python files; pass --all to display.]"
+                )
+        elif filter_unused_cves:
+            # Mixed finding: keep only active/fail-safe CVEs in clean-default mode.
+            active_advs = [by_cve[c] for c in active_cves if c in by_cve]
+            if active_advs:
+                active_advs.sort(key=lambda item: (-_SEV_RANK.get(item[2], 0), item[0]))
+                primary = active_advs[0]
+                target = primary
+                for item in active_advs:
+                    cand, cur_v = parse_version(item[3]), parse_version(target[3])
+                    if cand is not None and (cur_v is None or compare_versions(cand, cur_v) > 0):
+                        target = item
+                finding["cve"] = primary[0]
+                finding["cves"] = sorted(active_cves)
+                finding["cwe"] = primary[1]
+                finding["severity"] = primary[2]
+                finding["fixed_version"] = target[3]
+                finding["summary"] = primary[5]
+                finding["message"] = (
+                    f"{primary[1]}: {pkg} {spec} allows only versions below the fix for "
+                    f"{', '.join(finding['cves'])} (fixed in {target[3]}). {primary[5]} "
+                    f"REACHABLE (symbol-check filtered unused: {', '.join(sorted(unused_cves))}). "
+                    f"Upgrade to {pkg}>={target[3]}."
+                )
+
+    return sca_findings

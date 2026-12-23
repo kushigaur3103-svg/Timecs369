@@ -34,7 +34,7 @@ __all__ = ["VERSION", "BANNER", "SUBTITLE", "badge", "color_enabled", "supports_
 try:
     VERSION = version("timecs")
 except PackageNotFoundError:
-    VERSION = "5.2.4"
+    VERSION = "5.2.5"
 
 # Six letters, five rows, one space between glyphs: 46 columns at its widest.
 BANNER = (
