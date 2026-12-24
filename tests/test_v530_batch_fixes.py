@@ -791,10 +791,9 @@ class TestClosingPassBlockersAndEdgeCases(unittest.TestCase):
                 )
                 for extra in ([], ["--all"]):
                     proc = subprocess.run(
-                        [sys.executable, "-c",
-                         f"import sys; sys.path.insert(0, {str(REPO_ROOT)!r}); import cli; sys.exit(cli.main())",
+                        [sys.executable, str(REPO_ROOT / "cli.py"),
                          "scan", str(d), "--no-cache", "--format", "json", *extra],
-                        capture_output=True, text=True, env=env, cwd=str(REPO_ROOT),
+                        capture_output=True, text=True, env=env, cwd=str(REPO_ROOT), shell=False,
                     )
                     self.assertIn(proc.returncode, (0, 1), proc.stderr)
                     fs = json.loads(proc.stdout)["findings"]
@@ -809,16 +808,14 @@ class TestClosingPassBlockersAndEdgeCases(unittest.TestCase):
             d = Path(tmp)
             (d / "util.py").write_text("def import_object(name):\n    return __import__(name)\n", encoding="utf-8")
             p_def = subprocess.run(
-                [sys.executable, "-c",
-                 f"import sys; sys.path.insert(0, {str(REPO_ROOT)!r}); import cli; sys.exit(cli.main())",
+                [sys.executable, str(REPO_ROOT / "cli.py"),
                  "scan", str(d), "--no-cache", "--format", "json"],
-                capture_output=True, text=True, env=env, cwd=str(REPO_ROOT),
+                capture_output=True, text=True, env=env, cwd=str(REPO_ROOT), shell=False,
             )
             p_all = subprocess.run(
-                [sys.executable, "-c",
-                 f"import sys; sys.path.insert(0, {str(REPO_ROOT)!r}); import cli; sys.exit(cli.main())",
+                [sys.executable, str(REPO_ROOT / "cli.py"),
                  "scan", str(d), "--no-cache", "--format", "json", "--all"],
-                capture_output=True, text=True, env=env, cwd=str(REPO_ROOT),
+                capture_output=True, text=True, env=env, cwd=str(REPO_ROOT), shell=False,
             )
             self.assertEqual(json.loads(p_def.stdout)["findings"], [])
             all_c94 = [f for f in json.loads(p_all.stdout)["findings"] if f["cwe"] == "CWE-94"]
@@ -943,10 +940,9 @@ class TestClosingPassBlockersAndEdgeCases(unittest.TestCase):
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(db_src, encoding="utf-8")
             proc = subprocess.run(
-                [sys.executable, "-c",
-                 f"import sys; sys.path.insert(0, {str(REPO_ROOT)!r}); import cli; sys.exit(cli.main())",
+                [sys.executable, str(REPO_ROOT / "cli.py"),
                  "scan", str(tmp), "--no-cache", "--all", "--format", "json"],
-                capture_output=True, text=True, env=env, cwd=str(REPO_ROOT),
+                capture_output=True, text=True, env=env, cwd=str(REPO_ROOT), shell=False,
             )
             self.assertIn(proc.returncode, (0, 1), proc.stderr)
             fs = json.loads(proc.stdout)["findings"]
