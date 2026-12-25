@@ -623,6 +623,23 @@ class _StageClock:
               file=sys.stderr, flush=True)
 
 
+def _is_test_root_t_dir(full_path):
+    """True when a directory named `t` structurally resembles a test root (e.g. Celery's `t/unit`)."""
+    try:
+        entries = os.listdir(full_path)
+    except OSError:
+        return False
+    for entry in entries:
+        child = os.path.join(full_path, entry)
+        if entry in ("unit", "integration", "smoke", "functional") and os.path.isdir(child):
+            return True
+        if entry == "conftest.py" and os.path.isfile(child):
+            return True
+        if entry.startswith("test_") and entry.endswith(".py") and os.path.isfile(child):
+            return True
+    return False
+
+
 def _iter_tree_files(root, prune_dirs=None, count_pruned=False, nonprod_markers=False):
     """Yield the real files under `root`, never following a symlink.
 
@@ -642,7 +659,14 @@ def _iter_tree_files(root, prune_dirs=None, count_pruned=False, nonprod_markers=
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         kept = []
         for name in sorted(dirnames):
-            if name in skip or (nonprod_markers
+            full_sub = os.path.join(dirpath, name)
+            _is_t_test_root = (
+                nonprod_markers
+                and name == "t"
+                and not os.path.islink(full_sub)
+                and _is_test_root_t_dir(full_sub)
+            )
+            if name in skip or _is_t_test_root or (nonprod_markers
                                 and any(marker in name for marker in NON_PRODUCTION_DIR_MARKERS)):
                 if count_pruned and name not in IGNORED_DIRS:
                     held = sum(
@@ -4176,6 +4200,7 @@ def main(argv=None):
     if getattr(args, "all", False):
         # CLI --all is the strongest explicit signal: it overrides any `.tcs.yaml` policy and keeps
         # the byte-identical full expansion below.
+        args.audit_all = True
         args.include_hygiene = True
         args.include_tests = True
         args.include_vendor = True

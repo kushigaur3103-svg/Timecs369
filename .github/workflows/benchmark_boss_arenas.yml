@@ -105,7 +105,7 @@ jobs:
           mkdir -p benchmark_results
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-          pip install flet
+          pip install flet flask
           python -c "import flet, tcs_gui; print('gate imports OK')"
 
       - name: Setup Target Arena (shallow, single branch, .git removed)

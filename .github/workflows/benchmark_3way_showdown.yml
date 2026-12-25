@@ -45,7 +45,7 @@ jobs:
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
           # flet is not in requirements.txt, but scripts/run_all_checks.py:56 imports tcs_gui, and
           # tcs_gui.py:6 does `import flet as ft`. Without it Gate 1 dies on ModuleNotFoundError.
-          pip install flet semgrep
+          pip install flet flask semgrep
           python -c "import flet, tcs_gui; print('gate imports OK')"
           semgrep --version
 

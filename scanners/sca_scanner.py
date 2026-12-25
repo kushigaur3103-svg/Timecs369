@@ -609,18 +609,79 @@ def _describe(finding: Dict[str, Any], evidence: Optional[Tuple[str, str, int]],
     return base
 
 
+def _requirements_markers(source: str) -> Dict[int, str]:
+    """Map starting line number -> stripped environment marker (e.g. `python_version >= '3.9'`)."""
+    out: Dict[int, str] = {}
+    pending = ""
+    start = 0
+    for lineno, raw in enumerate(source.splitlines(), 1):
+        line = raw.strip()
+        if not pending and (not line or line.startswith("#")):
+            continue
+        if not pending:
+            start = lineno
+        if line.endswith("\\"):
+            pending += line[:-1].strip() + " "
+            continue
+        text = (pending + line).strip()
+        pending = ""
+        text = text.split(" #", 1)[0].split(" --", 1)[0].strip()
+        if ";" in text:
+            marker = text.split(";", 1)[1].strip()
+            if marker:
+                out[start] = marker
+    return out
+
+
 def audit_sca_files(files: Dict[str, str]) -> List[Dict[str, Any]]:
-    """Audit manifests against the offline index. Reachability starts unproven, therefore LOW."""
+    """Audit manifests against the offline index. Reachability starts unproven, therefore LOW.
+
+    Findings for the same `(file, package)` with overlapping CVEs (e.g. a package pinned across
+    multiple mutually exclusive `python_version` marker lines, including partial CVE overlap) are
+    deduplicated cleanly so no CVE is emitted twice while preserving all matched line numbers,
+    marker expressions, and specs.
+    """
     findings: List[Dict[str, Any]] = []
+    seen_cves_by_pkg: Dict[Tuple[str, str], Dict[str, Dict[str, Any]]] = {}
     for file_path in sorted(files):
         kind = _manifest_kind(file_path)
         if kind is None:
             continue
+        markers_by_line = _requirements_markers(files[file_path]) if kind == "requirements" else {}
         for ecosystem, name, spec, lineno, lower, upper, inclusive in _PARSERS[kind](files[file_path]):
             matched = matching_advisories(ecosystem, name, lower, upper, inclusive)
             if not matched:
                 continue
-            ordered = sorted(matched, key=lambda item: (-SEVERITY_RANK.get(item[2], 0), item[0]))
+            pkg_key = normalize_package_name(name) if ecosystem == "pypi" else name
+            pkg_map = seen_cves_by_pkg.setdefault((file_path, pkg_key), {})
+            line_num = max(1, int(lineno))
+            marker_text = markers_by_line.get(line_num)
+            uncovered = []
+            merged_existing = set()
+            for item in matched:
+                existing = pkg_map.get(item[0])
+                if existing is not None:
+                    eid = id(existing)
+                    if eid not in merged_existing:
+                        merged_existing.add(eid)
+                        lines_list = existing.setdefault("lines", [existing["line"]])
+                        if line_num not in lines_list:
+                            lines_list.append(line_num)
+                            lines_list.sort()
+                            existing["line"] = lines_list[0]
+                        if marker_text:
+                            markers_list = existing.setdefault("markers", [])
+                            if marker_text not in markers_list:
+                                markers_list.append(marker_text)
+                        specs_list = existing.setdefault("specs", [existing["spec"]])
+                        if spec not in specs_list:
+                            specs_list.append(spec)
+                            existing["message"] = _describe(existing, None) + f" [also declared as: {', '.join(specs_list[1:])}]"
+                else:
+                    uncovered.append(item)
+            if not uncovered:
+                continue
+            ordered = sorted(uncovered, key=lambda item: (-SEVERITY_RANK.get(item[2], 0), item[0]))
             primary = ordered[0]
             # One pin can carry several advisories with different fixes; the upgrade target is the
             # highest of them, compared as versions rather than as tuples of unequal length.
@@ -630,9 +691,10 @@ def audit_sca_files(files: Dict[str, str]) -> List[Dict[str, Any]]:
                 if candidate is not None and (current is None
                                               or compare_versions(candidate, current) > 0):
                     target = item
+            cves_sorted = sorted({item[0] for item in uncovered})
             finding: Dict[str, Any] = {
                 "file": file_path,
-                "line": max(1, int(lineno)),
+                "line": line_num,
                 "cwe": primary[1],
                 "severity": primary[2],
                 "category": CATEGORY,
@@ -640,14 +702,18 @@ def audit_sca_files(files: Dict[str, str]) -> List[Dict[str, Any]]:
                 "ecosystem": ecosystem,
                 "spec": spec,
                 "cve": primary[0],
-                "cves": sorted({item[0] for item in matched}),
+                "cves": cves_sorted,
                 "fixed_version": target[3],
                 "summary": primary[5],
                 "related_cwes": ["CWE-1395"],
                 "reachability": "UNREACHABLE_MANIFEST_ONLY",
                 "confidence": "LOW",
             }
+            if marker_text:
+                finding["markers"] = [marker_text]
             finding["message"] = _describe(finding, None)
+            for cve_id in cves_sorted:
+                pkg_map[cve_id] = finding
             findings.append(finding)
     return sorted(findings, key=lambda item: (item["file"], item["line"], item["cwe"]))
 

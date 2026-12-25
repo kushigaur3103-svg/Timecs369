@@ -979,6 +979,31 @@ def refine_sca_findings_with_reachability(
         pkg_roots = {_norm_dist(r.split(".", 1)[0]) for r in import_roots_for(pkg)}
         pkg_roots.add(_norm_dist(pkg))
 
+        # 1a. Dev/test-only requirements manifests (e.g. requirements-test.txt, requirements-dev.txt).
+        # Explicitly reject hybrid/production names like `requirements-dev-prod.txt` or `requirements-prod.txt`.
+        _req_stem = ml[:-4] if ml.endswith(".txt") else ""
+        _req_tokens = [tok for tok in _req_stem.replace("_", "-").split("-") if tok]
+        _has_prod_token = any(tok in ("prod", "production", "runtime", "deploy", "release") for tok in _req_tokens)
+        _is_dev_req_manifest = bool(
+            _req_tokens
+            and "requirements" in _req_tokens
+            and not _has_prod_token
+            and any(tok in ("dev", "test", "tests", "testing", "lint", "docs", "ci") for tok in _req_tokens)
+            and (_req_tokens[0] in ("requirements", "dev", "test", "tests"))
+        )
+        if _is_dev_req_manifest:
+            finding["dependency_scope"] = "dev_manifest"
+            finding["sca_hold_reason"] = "DEV_MANIFEST_ONLY"
+            if filter_unused_cves:
+                finding["reachability"] = "UNREACHABLE_MANIFEST_ONLY"
+                finding["reachability_granularity"] = "dependency_group"
+                finding["confidence"] = "LOW"
+                finding["message"] = (
+                    f"{finding.get('message', '')} [DEV_MANIFEST_ONLY: "
+                    f"{pkg} finding is from dev/test manifest {mname}; pass --all to display.]"
+                )
+            continue
+
         # 1. Dependency-group scope check for uv.lock with sibling pyproject.toml.
         if ml == "uv.lock" and mdir in dir_groups:
             dep_scope = classify_dependency_scope(
