@@ -949,5 +949,96 @@ class TestClosingPassBlockersAndEdgeCases(unittest.TestCase):
             self.assertTrue(any(f["cwe"] == "CWE-502" for f in fs), fs)
 
 
+class TestV530FinalHardeningFixes(unittest.TestCase):
+    """Focused tests for the 3 final surgical hardening fixes."""
+
+    def test_fix1_cwe94_cross_file_wrapped_expressions(self):
+        cases = [
+            "def load_plugin(name):\n    return __import__(name.strip())\n",
+            "import importlib\ndef load_plugin(name):\n    return importlib.import_module(f'plugins.{name}')\n",
+            "import importlib\ndef load_plugin(name):\n    return importlib.import_module('plugins.' + name)\n",
+            "def load_plugin(name):\n    return __import__(str(name))\n",
+        ]
+        app_src = (
+            "from flask import Flask, request\n"
+            "from loader import load_plugin\n"
+            "app = Flask(__name__)\n"
+            "@app.route('/load')\n"
+            "def run():\n"
+            "    mod = request.args['mod']\n"
+            "    return load_plugin(mod)\n"
+        )
+        for loader_src in cases:
+            for audit_all in (False, True):
+                fs = [
+                    f for f in _scan({"app.py": app_src, "loader.py": loader_src}, audit_all=audit_all)
+                    if f["cwe"] == "CWE-94"
+                ]
+                self.assertTrue(fs, f"missed CWE-94 (audit_all={audit_all}) for:\n{loader_src}")
+                self.assertTrue(
+                    any(f["severity"] == "CRITICAL" and f["category"] == "CODE_INJECTION" for f in fs),
+                    f"expected CRITICAL CODE_INJECTION (audit_all={audit_all}) in {fs}",
+                )
+
+    def test_fix1_cwe94_untainted_and_allowlist_safe(self):
+        untainted = "def import_object(name):\n    return __import__(name.strip())\n"
+        self.assertNotIn("CWE-94", _cwes({"lib/util.py": untainted}, audit_all=False))
+        all_fs = [f for f in _scan({"lib/util.py": untainted}, audit_all=True) if f["cwe"] == "CWE-94"]
+        self.assertTrue(all_fs)
+        self.assertTrue(all(f["severity"] == "LOW" for f in all_fs))
+
+        allow_loader = (
+            "ALLOWED = {'a': 'pkg.a'}\n"
+            "def load_plugin(name):\n"
+            "    return __import__(ALLOWED[name])\n"
+        )
+        app_src = (
+            "from flask import Flask, request\n"
+            "from loader import load_plugin\n"
+            "app = Flask(__name__)\n"
+            "@app.route('/load')\n"
+            "def run():\n"
+            "    return load_plugin(request.args['mod'])\n"
+        )
+        self.assertNotIn("CWE-94", _cwes({"app.py": app_src, "loader.py": allow_loader}, audit_all=False))
+
+    def test_fix2_cwe95_fstring_and_format_deterministic(self):
+        tp_cases = [
+            "def run(op):\n    return eval(f'run_{op}()')\n",
+            "def run(tmpl, x):\n    return eval(tmpl.format(x))\n",
+            "def run():\n    return eval('run_{}()'.format('ok'))\n",
+        ]
+        for src in tp_cases:
+            self.assertIn("CWE-95", _cwes({"app/expr.py": src}), src)
+
+        safe_cases = [
+            "eval('1 + 2')\n",
+            "eval(f'1 + {2}')\n",
+            "eval('{0} + {1}'.format(1, 2))\n",
+            "from decimal import Decimal\ndef calc(val: Decimal):\n    return eval(f'{val} + 1')\n",
+        ]
+        for src in safe_cases:
+            self.assertNotIn("CWE-95", _cwes({"app/expr.py": src}), src)
+
+    def test_fix3_cwe295_proxymanager_alias_resolution(self):
+        import_alias = (
+            "import ssl\n"
+            "from urllib3 import ProxyManager as PM\n"
+            "http = PM('http://localhost:3128/', cert_reqs=ssl.CERT_NONE)\n"
+        )
+        var_alias = (
+            "import ssl, urllib3\n"
+            "PM = urllib3.ProxyManager\n"
+            "http = PM('http://localhost:3128/', cert_reqs=ssl.CERT_NONE)\n"
+        )
+        localhost_req = (
+            "import requests\n"
+            "requests.get('http://localhost:8000/health', verify=False)\n"
+        )
+        self.assertIn("CWE-295", _cwes({"app/net.py": import_alias}, audit_all=False))
+        self.assertIn("CWE-295", _cwes({"app/net.py": var_alias}, audit_all=False))
+        self.assertNotIn("CWE-295", _cwes({"app/net.py": localhost_req}, audit_all=False))
+
+
 if __name__ == "__main__":
     unittest.main()

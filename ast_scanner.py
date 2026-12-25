@@ -17000,28 +17000,54 @@ class TaintTracker:
             # Pure literal evaluation/execution is never code injection.
             if isinstance(code_expr, ast.Constant):
                 return True
-            # f-strings referencing user/untrusted/expression-named operands are dynamic code generation.
+            # f-strings: require every interpolated expression to be a proven static constant
+            # (or a safe-typed scalar parameter / non-default framework metaprogramming path).
             if isinstance(code_expr, ast.JoinedStr):
-                for part in code_expr.values:
-                    if isinstance(part, ast.FormattedValue):
-                        for sub in ast.walk(part.value):
-                            if isinstance(sub, ast.Name) and any(
-                                k in sub.id.lower()
-                                for k in ("user", "input", "expr", "cmd", "code", "payload", "param", "query")
-                            ):
-                                return False
-            # `.format(...)` on a template containing executable Python constructs is dynamic code execution.
+                _is_framework_eval = not self.audit_all and (
+                    fp_low.endswith(("/_collection_finder.py", "_collection_finder.py", "/io/database/_utils.py", "io/database/_utils.py"))
+                    or "/cli/" in fp_low
+                    or fp_low.startswith("cli/")
+                )
+                if not _is_framework_eval:
+                    _fn_95 = self.functions.get(scope_id) if scope_id else None
+                    for part in code_expr.values:
+                        if isinstance(part, ast.FormattedValue):
+                            _pv = part.value
+                            if isinstance(_pv, ast.Constant):
+                                continue
+                            if _eval_static_constant(_pv, self.assignments_by_scope, scope_id, lineno) is not None:
+                                continue
+                            if (isinstance(_pv, ast.Name) and _fn_95 is not None
+                                    and self._func_param_has_safe_annotation(_fn_95, _pv.id)):
+                                continue
+                            return False
+            # `.format(...)`: reject non-constant template receivers, non-constant arguments,
+            # or templates containing Python call/import/exec syntax.
             if (isinstance(code_expr, ast.Call) and isinstance(code_expr.func, ast.Attribute)
                     and code_expr.func.attr == "format"):
                 tmpl_expr = code_expr.func.value
                 tmpl_val = _eval_static_constant(tmpl_expr, self.assignments_by_scope, scope_id, lineno)
-                if isinstance(tmpl_val, str) and any(
-                    tok in tmpl_val for tok in ("import ", "__import__", "exec(", "eval(", "requests.", "os.", "subprocess.")
+                if not isinstance(tmpl_val, str):
+                    return False
+                if (any(tok in tmpl_val for tok in (
+                        "import ", "__import__", "exec(", "eval(", "compile(", "open(",
+                        "getattr(", "setattr(", "delattr(", "globals(", "locals(",
+                        "requests.", "os.", "subprocess.", "sys.", "shutil.",
+                    )) or re.search(r"(?:[A-Za-z_]\w*|[}\]])\s*\(", tmpl_val)):
+                    return False
+                if any(
+                    not (isinstance(a, ast.Constant)
+                         or _eval_static_constant(a, self.assignments_by_scope, scope_id, lineno) is not None)
+                    for a in code_expr.args
                 ):
                     return False
-                if any(not isinstance(a, ast.Constant) for a in code_expr.args):
-                    return False
-                if any(not isinstance(kw.value, ast.Constant) for kw in code_expr.keywords):
+                if any(
+                    kw.arg is None or not (
+                        isinstance(kw.value, ast.Constant)
+                        or _eval_static_constant(kw.value, self.assignments_by_scope, scope_id, lineno) is not None
+                    )
+                    for kw in code_expr.keywords
+                ):
                     return False
             if not self.audit_all and (
                 fp_low.endswith(("/_collection_finder.py", "_collection_finder.py", "/io/database/_utils.py", "io/database/_utils.py"))
@@ -54219,7 +54245,7 @@ class TaintTracker:
                                              lineno: int, depth: int = 0,
                                              seen: Optional[set] = None) -> bool:
         """True when a dynamic-import argument traces through `call_sites_by_target` callers (up to 3 hops)
-        to external/HTTP/CLI taint (e.g. `app.py:run` -> `loader.py:load_plugin(mod)` -> `__import__(name)`)."""
+        to external/HTTP/CLI taint (e.g. `app.py:run` -> `loader.py:load_plugin(mod)` -> `__import__(name.strip())`)."""
         if arg_expr is None or not scope_id or depth > 3:
             return False
         if not hasattr(self, "call_sites_by_target") or not self.call_sites_by_target:
@@ -54228,48 +54254,140 @@ class TaintTracker:
             seen = set()
         if scope_id in seen:
             return False
-        if not isinstance(arg_expr, ast.Name):
+        if isinstance(arg_expr, ast.Constant):
             return False
+
+        def _is_const_container(expr: ast.AST) -> bool:
+            if _eval_static_constant(expr, self.assignments_by_scope, scope_id, lineno) is not None:
+                return True
+            if isinstance(expr, ast.Name):
+                recs_c = _assignment_records(self.assignments_by_scope, expr.id, scope_id, lineno)
+                if not recs_c:
+                    return False
+                expr = getattr(recs_c[-1], "value_node", None)
+                if expr is None:
+                    return False
+            if isinstance(expr, ast.Dict):
+                return bool(expr.keys) and all(
+                    isinstance(k, ast.Constant) and isinstance(v, ast.Constant)
+                    for k, v in zip(expr.keys, expr.values) if k is not None
+                )
+            if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+                return bool(expr.elts) and all(isinstance(e, ast.Constant) for e in expr.elts)
+            return False
+
+        # Skip allowlist lookups (e.g. ALLOWED[name], ALLOWED.get(name)) backed by a constant container.
+        if isinstance(arg_expr, ast.Subscript) and isinstance(arg_expr.value, ast.Name) and _is_const_container(arg_expr.value):
+            return False
+        if (isinstance(arg_expr, ast.Call)
+                and isinstance(arg_expr.func, ast.Attribute)
+                and arg_expr.func.attr == "get"
+                and isinstance(arg_expr.func.value, ast.Name)
+                and _is_const_container(arg_expr.func.value)):
+            return False
+        # Skip known sanitizer/allowlist wrapper calls.
+        if isinstance(arg_expr, ast.Call):
+            _san_leaf = (dotted_name(arg_expr.func) or "").rsplit(".", 1)[-1].lower()
+            if _san_leaf in ("quote", "escape", "sanitize", "validate_module", "validate_plugin", "safe_import"):
+                return False
+
         fn = self.functions.get(scope_id)
         if fn is None or not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            return False
-        pos_params = [a.arg for a in (list(fn.args.posonlyargs) + list(fn.args.args))]
-        kw_params = {a.arg for a in fn.args.kwonlyargs}
-        # Trace through simple local assignments inside this function if needed.
-        target_name = arg_expr.id
-        if target_name not in pos_params and target_name not in kw_params:
-            recs = _assignment_records(self.assignments_by_scope, target_name, scope_id, lineno)
-            if recs and isinstance(getattr(recs[-1], "value_node", None), ast.Name):
-                target_name = recs[-1].value_node.id
-        if target_name in pos_params:
-            p_idx = pos_params.index(target_name)
-        elif target_name in kw_params:
-            p_idx = None
-        else:
             return False
         sites = self.call_sites_by_target.get(scope_id) or ()
         if not sites:
             return False
+        pos_params = [a.arg for a in (list(fn.args.posonlyargs) + list(fn.args.args))]
+        kw_params = {a.arg for a in fn.args.kwonlyargs}
+
+        def _extract_var_names(expr: ast.AST) -> list[str]:
+            out: list[str] = []
+            visited_local: set[str] = set()
+
+            def _walk(node: Optional[ast.AST]) -> None:
+                if node is None or isinstance(node, ast.Constant):
+                    return
+                if isinstance(node, ast.Name):
+                    if node.id not in visited_local:
+                        visited_local.add(node.id)
+                        out.append(node.id)
+                    return
+                if isinstance(node, ast.Call):
+                    # Skip bare callee names (e.g. `str` in `str(name)`), but keep
+                    # receiver expressions on method calls (e.g. `name` in `name.strip()`).
+                    if isinstance(node.func, ast.Attribute):
+                        _walk(node.func.value)
+                    for a in node.args:
+                        _walk(a)
+                    for kw in node.keywords:
+                        _walk(kw.value)
+                    return
+                if isinstance(node, ast.Attribute):
+                    _walk(node.value)
+                    return
+                if isinstance(node, ast.IfExp):
+                    _walk(node.body)
+                    _walk(node.orelse)
+                    return
+                if isinstance(node, ast.JoinedStr):
+                    for part in node.values:
+                        if isinstance(part, ast.FormattedValue):
+                            _walk(part.value)
+                    return
+                if isinstance(node, ast.FormattedValue):
+                    _walk(node.value)
+                    return
+                for child in ast.iter_child_nodes(node):
+                    _walk(child)
+
+            _walk(expr)
+            return out
+
+        worklist = _extract_var_names(arg_expr)
+        checked_vars: set[str] = set()
+        candidate_params: list[str] = []
+        while worklist:
+            cand = worklist.pop(0)
+            if cand in checked_vars:
+                continue
+            checked_vars.add(cand)
+            if cand in pos_params or cand in kw_params:
+                if cand in ("self", "cls") and pos_params and pos_params[0] == cand:
+                    continue
+                if cand not in candidate_params:
+                    candidate_params.append(cand)
+                continue
+            recs = _assignment_records(self.assignments_by_scope, cand, scope_id, lineno)
+            if recs:
+                val_node = getattr(recs[-1], "value_node", None)
+                if val_node is not None and not isinstance(val_node, ast.Constant):
+                    for nxt in _extract_var_names(val_node):
+                        if nxt not in checked_vars:
+                            worklist.append(nxt)
+        if not candidate_params:
+            return False
+
         next_seen = seen | {scope_id}
-        for call_node, caller_scope, caller_line in sites:
-            if not isinstance(call_node, ast.Call):
-                continue
-            passed = next((kw.value for kw in call_node.keywords if kw.arg == target_name), None)
-            if passed is None and p_idx is not None:
-                c_fn = self.functions.get(caller_scope)
-                offset = 0
-                if isinstance(call_node.func, ast.Attribute) and p_idx > 0 and pos_params[0] in ("self", "cls"):
-                    offset = 1
-                adj_idx = p_idx - offset
-                if 0 <= adj_idx < len(call_node.args):
-                    passed = call_node.args[adj_idx]
-            if passed is None:
-                continue
-            if (self._c95_c96_has_external_user_taint(passed, caller_scope, caller_line)
-                    or self._expr_has_direct_http_request_taint(passed, caller_scope, caller_line)
-                    or self._c78_expr_has_request_taint(passed)
-                    or self._c94_arg_has_cross_file_caller_taint(passed, caller_scope, caller_line, depth + 1, next_seen)):
-                return True
+        for target_name in candidate_params:
+            p_idx = pos_params.index(target_name) if target_name in pos_params else None
+            for call_node, caller_scope, caller_line in sites:
+                if not isinstance(call_node, ast.Call):
+                    continue
+                passed = next((kw.value for kw in call_node.keywords if kw.arg == target_name), None)
+                if passed is None and p_idx is not None:
+                    offset = 0
+                    if isinstance(call_node.func, ast.Attribute) and p_idx > 0 and pos_params[0] in ("self", "cls"):
+                        offset = 1
+                    adj_idx = p_idx - offset
+                    if 0 <= adj_idx < len(call_node.args):
+                        passed = call_node.args[adj_idx]
+                if passed is None:
+                    continue
+                if (self._c95_c96_has_external_user_taint(passed, caller_scope, caller_line)
+                        or self._expr_has_direct_http_request_taint(passed, caller_scope, caller_line)
+                        or self._c78_expr_has_request_taint(passed)
+                        or self._c94_arg_has_cross_file_caller_taint(passed, caller_scope, caller_line, depth + 1, next_seen)):
+                    return True
         return False
 
     def _c78_shell_param_defaults_false(self, shell_kw: ast.AST, fn: Optional[ast.AST], mod_name: str = "") -> bool:
@@ -55499,6 +55617,37 @@ class TaintTracker:
         # the whole finding. Every SSL-keyword call folds its argument here, and a hit reuses the
         # sink the taint engine already registered on that line (or appends one) with the same
         # INSECURE_CONFIGURATION source the attribute-assignment rule above uses.
+        def _is_proxy_mgr_call(call_node: ast.Call, scope_id: str, lineno: int = 0) -> bool:
+            _raw = (dotted_name(call_node.func) or "").rsplit(".", 1)[-1].lower()
+            if _raw in ("proxymanager", "proxy_from_url"):
+                return True
+            if scope_id and hasattr(self, "resolve_canonical_name"):
+                _canon = (self.resolve_canonical_name(call_node.func, scope_id) or "").rsplit(".", 1)[-1].lower()
+                if _canon in ("proxymanager", "proxy_from_url"):
+                    return True
+            if isinstance(call_node.func, ast.Name) and scope_id and hasattr(self, "assignments_by_scope"):
+                _seen_a: set[str] = {call_node.func.id}
+                _cur = call_node.func.id
+                for _ in range(4):
+                    _recs = _assignment_records(self.assignments_by_scope, _cur, scope_id, lineno)
+                    if not _recs:
+                        break
+                    _vn = getattr(_recs[-1], "value_node", None)
+                    if _vn is None:
+                        break
+                    if (dotted_name(_vn) or "").rsplit(".", 1)[-1].lower() in ("proxymanager", "proxy_from_url"):
+                        return True
+                    if hasattr(self, "resolve_canonical_name"):
+                        _vc = (self.resolve_canonical_name(_vn, _recs[-1].scope_id) or "").rsplit(".", 1)[-1].lower()
+                        if _vc in ("proxymanager", "proxy_from_url"):
+                            return True
+                    if isinstance(_vn, ast.Name) and _vn.id not in _seen_a:
+                        _seen_a.add(_vn.id)
+                        _cur = _vn.id
+                    else:
+                        break
+            return False
+
         def _scan_ssl_calls(calls):
             for call_node, caller_scope, _call_lineno in calls:
                 if not _may_disable_ssl(call_node):
@@ -55511,8 +55660,7 @@ class TaintTracker:
                                 for tok in ("localstack/", "moto/", "testcontainers/"))):
                     continue
                 if not self.audit_all and isinstance(call_node, ast.Call):
-                    _ssl_callee = (dotted_name(call_node.func) or "").rsplit(".", 1)[-1].lower()
-                    _is_proxy_mgr = _ssl_callee in ("proxymanager", "proxy_from_url")
+                    _is_proxy_mgr = _is_proxy_mgr_call(call_node, caller_scope, getattr(call_node, "lineno", 0))
                     _ssl_url = next((kw.value for kw in call_node.keywords
                                      if kw.arg in ("url", "uri", "endpoint")), None)
                     if _ssl_url is None and call_node.args:
@@ -55631,8 +55779,7 @@ class TaintTracker:
                     _fp295 = _rec_fp_norm.lower()
                     _local295 = any(tok in _fp295 for tok in ("localstack/", "moto/", "testcontainers/"))
                     if not _local295 and isinstance(record.node, ast.Call):
-                        _callee295 = (dotted_name(record.node.func) or "").rsplit(".", 1)[-1].lower()
-                        if _callee295 not in ("proxymanager", "proxy_from_url"):
+                        if not _is_proxy_mgr_call(record.node, record.scope_id, record.lineno):
                             _u295 = next((kw.value for kw in record.node.keywords
                                           if kw.arg in ("url", "uri", "endpoint")), None)
                             if _u295 is None and record.node.args:
