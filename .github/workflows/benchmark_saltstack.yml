@@ -53,7 +53,7 @@ jobs:
           # Gate 1 (`scripts/run_all_checks.py:56`) imports tcs_gui, and tcs_gui.py:6 does
           # `import flet as ft`; flet is not in requirements.txt, so without it Gate 1 dies on
           # ModuleNotFoundError. pipx keeps semgrep off the engine's own dependency tree.
-          pip install flet pytest pyyaml requests
+          pip install flet flask pytest pyyaml requests
           pipx install semgrep || python -m pip install semgrep
           python -c "import flet, tcs_gui, pytest, yaml, requests; print('gate imports OK')"
           semgrep --version
