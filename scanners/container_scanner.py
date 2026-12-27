@@ -148,8 +148,9 @@ def _value_is_a_hardcoded_secret(value: str) -> bool:
     return True
 
 
-def _finding(file_path: str, line: int, cwe: str, category: str, severity: str, message: str) -> Dict[str, Any]:
-    return {
+def _finding(file_path: str, line: int, cwe: str, category: str, severity: str, message: str,
+             confidence: Optional[str] = None) -> Dict[str, Any]:
+    row: Dict[str, Any] = {
         "file": file_path,
         "line": max(1, int(line)),
         "cwe": cwe,
@@ -157,6 +158,9 @@ def _finding(file_path: str, line: int, cwe: str, category: str, severity: str, 
         "category": category,
         "message": f"{cwe}: {message}",
     }
+    if confidence is not None:
+        row["confidence"] = confidence
+    return row
 
 
 # ── Dockerfile rules ──────────────────────────────────────────────────────
@@ -169,6 +173,7 @@ def _dockerfile_root_user(file_path: str, instructions: Sequence[Tuple[int, str,
     reference, _alias = _from_target(from_args)
     if reference.lower() == "scratch":
         return []
+    has_runtime_cmd = any(entry[1] in ("CMD", "ENTRYPOINT") for entry in final)
     users = [entry for entry in final if entry[1] == "USER"]
     if users:
         user_line, _kw, user_args = users[-1]
@@ -179,11 +184,13 @@ def _dockerfile_root_user(file_path: str, instructions: Sequence[Tuple[int, str,
             file_path, user_line, "CWE-250", "CONTAINER_ROOT_USER", "HIGH",
             f"Final stage sets USER {value}: the container process runs as UID 0, so a container"
             " escape inherits root on the host. Set USER to a non-root account or a numeric UID"
-            " above 0")]
+            " above 0",
+            confidence="HIGH" if has_runtime_cmd else "MEDIUM")]
     return [_finding(
         file_path, from_line, "CWE-250", "CONTAINER_ROOT_USER", "HIGH",
         f"Final stage FROM {reference} declares no USER instruction, so the image runs as root."
-        " Add USER <non-root> after the final FROM so a container escape does not inherit UID 0")]
+        " Add USER <non-root> after the final FROM so a container escape does not inherit UID 0",
+        confidence="HIGH" if has_runtime_cmd else "MEDIUM")]
 
 
 def _dockerfile_secrets(file_path: str, instructions: Sequence[Tuple[int, str, str]]) -> List[Dict[str, Any]]:

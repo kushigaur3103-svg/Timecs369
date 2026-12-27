@@ -271,6 +271,36 @@ def audit_dockerfile(file_path: str, source: str, audit_all: bool = False) -> Li
     ):
         return []
 
+    # Determine the final runtime stage so builder stages do not mask or inflate runtime risk.
+    stages: List[List[Tuple[int, str, str]]] = []
+    for entry in instructions:
+        if entry[1] == "FROM":
+            stages.append([entry])
+        elif stages:
+            stages[-1].append(entry)
+    final_stage = stages[-1] if stages else instructions
+    final_from_ref = ""
+    if final_stage and final_stage[0][1] == "FROM":
+        tokens = final_stage[0][2].split()
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok.lower() == "as":
+                break
+            if tok.startswith("--"):
+                idx += 1
+                continue
+            final_from_ref = tok.lower()
+            break
+    final_cmd_lines = [line for line, kw, _ in final_stage if kw == "CMD"]
+    final_entrypoint_lines = [line for line, kw, _ in final_stage if kw == "ENTRYPOINT"]
+    final_has_non_root_user = _declares_non_root_user(final_stage)
+    is_final_root_runtime = (
+        bool(final_cmd_lines or final_entrypoint_lines)
+        and final_from_ref != "scratch"
+        and not final_has_non_root_user
+    )
+
     cmd_lines = [line for line, kw, _ in instructions if kw == "CMD"]
     entrypoint_lines = [line for line, kw, _ in instructions if kw == "ENTRYPOINT"]
     if not cmd_lines and not entrypoint_lines:
@@ -281,12 +311,17 @@ def audit_dockerfile(file_path: str, source: str, audit_all: bool = False) -> Li
     findings: List[Dict[str, Any]] = []
 
     # CWE-250: the container's start command runs with root privileges.
-    run_line = cmd_lines[-1] if cmd_lines else entrypoint_lines[-1]
+    run_line = final_cmd_lines[-1] if final_cmd_lines else (
+        final_entrypoint_lines[-1] if final_entrypoint_lines else (
+            cmd_lines[-1] if cmd_lines else entrypoint_lines[-1]
+        )
+    )
     findings.append({
         "file": file_path,
         "line": max(1, min(run_line, total_lines)),
         "cwe": "CWE-250",
         "severity": "HIGH",
+        "confidence": "HIGH" if is_final_root_runtime else "MEDIUM",
         "category": "EXECUTION_WITH_UNNECESSARY_PRIVILEGES",
         "message": (
             "CWE-250: Container service runs as root; missing non-root USER instruction."
