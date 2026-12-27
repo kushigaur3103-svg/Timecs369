@@ -37395,6 +37395,146 @@ class TaintTracker:
                 for h in holes
             ):
                 return True
+            if self._c89_is_unmutated_catalog_count_loop(statement, fn_node):
+                return True
+        return False
+
+    @staticmethod
+    def _c89_is_unmutated_catalog_count_loop(statement: ast.AST, fn_node: Optional[ast.AST]) -> bool:
+        """True only for `for t in tabs: con.execute(f'SELECT COUNT(*) FROM "{t}"')` where `tabs`
+        is assigned once from a constant-literal catalog query (sqlite_master/sqlite_schema/
+        information_schema.tables/pg_tables), never mutated, and the function contains no dynamic
+        CREATE/ALTER TABLE DDL. (Note: unescaped identifiers can still matter only if an untrusted
+        caller controls table creation; this helper is gated by non-web/non-route checks above.)"""
+        if fn_node is None or not isinstance(statement, ast.JoinedStr):
+            return False
+        fvals = [v for v in statement.values if isinstance(v, ast.FormattedValue)]
+        if len(fvals) != 1:
+            return False
+        fv = fvals[0]
+        if (not isinstance(fv.value, ast.Name) or fv.format_spec is not None
+                or fv.conversion not in (-1, 0)):
+            return False
+        parts: list[str] = []
+        for item in statement.values:
+            if isinstance(item, ast.Constant) and isinstance(item.value, str):
+                parts.append(item.value)
+            elif item is fv:
+                parts.append("\x00")
+            else:
+                return False
+        tmpl = "".join(parts)
+        if not re.fullmatch(
+            r'\s*SELECT\s+COUNT\(\s*\*\s*\)\s+FROM\s+(?:"\x00"|`\x00`|\[\x00\])\s*;?\s*',
+            tmpl,
+            re.IGNORECASE,
+        ):
+            return False
+        loop_var = fv.value.id
+
+        def _iter_scope(root: ast.AST):
+            stack = [root]
+            while stack:
+                cur = stack.pop()
+                yield cur
+                for ch in ast.iter_child_nodes(cur):
+                    if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                        continue
+                    stack.append(ch)
+
+        def _scope_assigns_var(stmts, var_name: str) -> bool:
+            for st in stmts:
+                for n in _iter_scope(st):
+                    if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == var_name for t in n.targets):
+                        return True
+                    if isinstance(n, (ast.AnnAssign, ast.AugAssign)) and isinstance(n.target, ast.Name) and n.target.id == var_name:
+                        return True
+                    if isinstance(n, ast.NamedExpr) and isinstance(n.target, ast.Name) and n.target.id == var_name:
+                        return True
+                    if isinstance(n, ast.For) and any(isinstance(t, ast.Name) and t.id == var_name for t in ast.walk(n.target)):
+                        return True
+            return False
+
+        # Refuse if the same function creates/alters tables (second-order identifier injection).
+        for n in _iter_scope(fn_node):
+            if isinstance(n, ast.Constant) and isinstance(n.value, str):
+                if re.search(r"\b(?:CREATE|ALTER)\s+TABLE\b", n.value, re.IGNORECASE):
+                    return False
+
+        # Find an enclosing `for <loop_var> in <list_var>:` in the same function scope.
+        for_node = None
+        for n in _iter_scope(fn_node):
+            if (isinstance(n, ast.For)
+                    and isinstance(n.target, ast.Name) and n.target.id == loop_var
+                    and isinstance(n.iter, ast.Name)):
+                if any(m is statement for st in n.body for m in _iter_scope(st)):
+                    for_node = n
+                    break
+        if for_node is None or _scope_assigns_var(for_node.body, loop_var):
+            return False
+
+        list_var = for_node.iter.id
+        f_args = getattr(fn_node, "args", None)
+        if f_args is not None:
+            param_names = {a.arg for a in (*f_args.posonlyargs, *f_args.args, *f_args.kwonlyargs)}
+            if f_args.vararg:
+                param_names.add(f_args.vararg.arg)
+            if f_args.kwarg:
+                param_names.add(f_args.kwarg.arg)
+            if list_var in param_names:
+                return False
+
+        # Require single clean assignment to `list_var` and zero mutations.
+        assign_vals = []
+        for n in _iter_scope(fn_node):
+            if isinstance(n, ast.Assign):
+                if any(isinstance(t, ast.Name) and t.id == list_var for t in n.targets):
+                    assign_vals.append(n.value)
+                elif any(isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and t.value.id == list_var for t in n.targets):
+                    return False
+            elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.target.id == list_var:
+                if n.value is not None:
+                    assign_vals.append(n.value)
+            elif isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name) and n.target.id == list_var:
+                return False
+            elif isinstance(n, ast.NamedExpr) and isinstance(n.target, ast.Name) and n.target.id == list_var:
+                return False
+            elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
+                if (isinstance(n.func.value, ast.Name) and n.func.value.id == list_var
+                        and n.func.attr in ("append", "extend", "insert", "pop", "remove", "clear")):
+                    return False
+        if len(assign_vals) != 1:
+            return False
+
+        def _is_const_catalog_exec(call: ast.AST) -> bool:
+            if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                    and call.func.attr == "execute" and len(call.args) == 1 and not call.keywords):
+                return False
+            q = call.args[0]
+            if not (isinstance(q, ast.Constant) and isinstance(q.value, str)):
+                return False
+            return bool(re.match(
+                r"^\s*SELECT\s+(?:name|tbl_name|table_name)\s+FROM\s+"
+                r"(?:sqlite_master|sqlite_schema|information_schema\.tables|pg_tables)\b",
+                q.value,
+                re.IGNORECASE,
+            ))
+
+        src_val = assign_vals[0]
+        if isinstance(src_val, ast.ListComp) and len(src_val.generators) == 1:
+            gen = src_val.generators[0]
+            if (not gen.ifs and not gen.is_async and isinstance(gen.target, ast.Name)
+                    and isinstance(src_val.elt, ast.Subscript)
+                    and isinstance(src_val.elt.value, ast.Name)
+                    and src_val.elt.value.id == gen.target.id
+                    and isinstance(src_val.elt.slice, ast.Constant)
+                    and src_val.elt.slice.value == 0
+                    and _is_const_catalog_exec(gen.iter)):
+                return True
+        if (isinstance(src_val, ast.Call) and isinstance(src_val.func, ast.Attribute)
+                and src_val.func.attr == "fetchall" and not src_val.args and not src_val.keywords
+                and _is_const_catalog_exec(src_val.func.value)):
+            return True
         return False
 
     def _c89_is_db_internal_state_restore(self, statement: ast.AST, tree: Optional[ast.AST],
@@ -42005,7 +42145,107 @@ class TaintTracker:
                                                     break
                                     if not _has_req_files_434:
                                         _suppress_non_upload_434 = True
+                            _is_db_session_service_save = False
                             if (not _suppress_non_upload_434
+                                    and _has_file_upload_ctx
+                                    and not any(tok in _fp_434 for tok in CWE22_CORPUS_SHIELD_TOKENS)
+                                    and isinstance(node.func, ast.Attribute)
+                                    and node.func.attr == "save"
+                                    and len(node.args) >= 1
+                                    and isinstance(node.args[0], ast.Name)
+                                    and node.args[0].id.lower() in {"session", "async_session", "db_session", "dbsession", "db"}):
+                                _recv_434_tokens = set()
+                                for _rn434 in ast.walk(node.func.value):
+                                    if isinstance(_rn434, ast.Name):
+                                        _recv_434_tokens.update(t for t in re.split(r"[^0-9a-z]+", _rn434.id.lower()) if t)
+                                    elif isinstance(_rn434, ast.Attribute):
+                                        _recv_434_tokens.update(t for t in re.split(r"[^0-9a-z]+", _rn434.attr.lower()) if t)
+                                _upload_recv_434 = {
+                                    "file", "files", "upload", "uploads", "uploaded", "filestorage",
+                                    "uploadfile", "attachment", "storage", "media", "image", "img",
+                                    "photo", "avatar", "cover", "blob", "bucket", "stream", "fp", "fd",
+                                    "buffer", "bytesio",
+                                }
+                                if not (_recv_434_tokens & _upload_recv_434):
+                                    _other_args_upload_434 = False
+                                    for _oa434 in list(node.args[1:]) + [kw.value for kw in node.keywords]:
+                                        if isinstance(_oa434, ast.Call):
+                                            _on434 = (dotted_name(_oa434.func) or "").rsplit(".", 1)[-1].lower()
+                                            if _on434 in ("open", "bytesio", "stringio", "uploadfile", "filestorage"):
+                                                _other_args_upload_434 = True
+                                                break
+                                        elif isinstance(_oa434, ast.Name) and _oa434.id.lower() in {
+                                            "file", "files", "upload", "upload_file", "uploaded_file", "filestorage", "uploadfile",
+                                        }:
+                                            _other_args_upload_434 = True
+                                            break
+                                        elif isinstance(_oa434, ast.Attribute):
+                                            if isinstance(_oa434.value, ast.Name) and _oa434.value.id == "request" and _oa434.attr in ("FILES", "files"):
+                                                _other_args_upload_434 = True
+                                                break
+                                            if _oa434.attr.lower() in {"file", "upload", "upload_file", "uploaded_file", "filestorage", "uploadfile"}:
+                                                _other_args_upload_434 = True
+                                                break
+                                    _a0_id434 = node.args[0].id
+                                    _encl_db434 = None
+                                    _cur_db434 = node
+                                    while hasattr(_cur_db434, "parent"):
+                                        _cur_db434 = _cur_db434.parent
+                                        if isinstance(_cur_db434, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                                            _encl_db434 = _cur_db434
+                                            break
+                                    _cand_vns_434 = [
+                                        getattr(_rec434, "value_node", None)
+                                        for _rec434 in (self.assignments_by_scope.get((scope_id, _a0_id434), ()) or ())
+                                    ]
+                                    if _encl_db434 is not None:
+                                        for _st434 in ast.walk(_encl_db434):
+                                            if isinstance(_st434, ast.Assign) and any(
+                                                isinstance(_t434, ast.Name) and _t434.id == _a0_id434 for _t434 in _st434.targets
+                                            ):
+                                                _cand_vns_434.append(_st434.value)
+                                            elif (isinstance(_st434, ast.AnnAssign)
+                                                  and isinstance(_st434.target, ast.Name)
+                                                  and _st434.target.id == _a0_id434
+                                                  and _st434.value is not None):
+                                                _cand_vns_434.append(_st434.value)
+                                    _arg0_is_path_434 = False
+                                    for _vn434 in _cand_vns_434:
+                                        if _vn434 is None:
+                                            continue
+                                        if isinstance(_vn434, ast.JoinedStr) or (
+                                            isinstance(_vn434, ast.Constant) and isinstance(_vn434.value, (str, bytes))
+                                        ):
+                                            _arg0_is_path_434 = True
+                                            break
+                                        if isinstance(_vn434, ast.BinOp) and isinstance(_vn434.op, (ast.Add, ast.Div, ast.Mod)):
+                                            if any(isinstance(_x, ast.Constant) and isinstance(_x.value, (str, bytes)) for _x in ast.walk(_vn434)):
+                                                _arg0_is_path_434 = True
+                                                break
+                                        if isinstance(_vn434, ast.Call):
+                                            _vf434 = (dotted_name(_vn434.func) or "").lower()
+                                            if _vf434 in ("path", "pathlib.path", "os.path.join", "str", "secure_filename") or _vf434.endswith(".join"):
+                                                _arg0_is_path_434 = True
+                                                break
+                                    _has_db_sig_434 = self._module_imports_any(mod_name, {
+                                        "sqlalchemy", "sqlmodel", "asyncpg", "psycopg", "psycopg2",
+                                        "sqlite3", "pymysql", "mysql", "peewee", "tortoise",
+                                    })
+                                    if not _has_db_sig_434 and _encl_db434 is not None:
+                                        _fargs_434 = getattr(_encl_db434, "args", None)
+                                        if _fargs_434 is not None:
+                                            for _pa434 in (*_fargs_434.posonlyargs, *_fargs_434.args, *_fargs_434.kwonlyargs):
+                                                if _pa434.arg == _a0_id434 and _pa434.annotation is not None:
+                                                    for _an434 in ast.walk(_pa434.annotation):
+                                                        if (isinstance(_an434, ast.Name) and _an434.id.lower() in {"session", "asyncsession", "sessiondep", "dbsession", "connection", "cursor"}) or (
+                                                            isinstance(_an434, ast.Attribute) and _an434.attr.lower() in {"session", "asyncsession", "sessiondep", "dbsession", "connection", "cursor"}
+                                                        ):
+                                                            _has_db_sig_434 = True
+                                                            break
+                                    if _has_db_sig_434 and not _other_args_upload_434 and not _arg0_is_path_434:
+                                        _is_db_session_service_save = True
+                            if (not _suppress_non_upload_434
+                                    and not _is_db_session_service_save
                                     and _has_file_upload_ctx
                                     and not module_has_upload_sanitizer and not has_extension_whitelist
                                     and not self._is_local_serialization_save(

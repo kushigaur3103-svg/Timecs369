@@ -258,7 +258,50 @@ def audit_dockerfile(file_path: str, source: str, audit_all: bool = False) -> Li
     instructions = _parse_dockerfile_instructions(source)
     if not instructions:
         return []
-    if _declares_non_root_user(instructions):
+    stages: List[List[Tuple[int, str, str]]] = []
+    stage_by_alias: Dict[str, int] = {}
+    for entry in instructions:
+        if entry[1] == "FROM":
+            stages.append([entry])
+            _toks = entry[2].split()
+            for _i, _tok in enumerate(_toks):
+                if _tok.lower() == "as" and _i + 1 < len(_toks):
+                    stage_by_alias[_toks[_i + 1].lower()] = len(stages) - 1
+                    break
+        elif stages:
+            stages[-1].append(entry)
+
+    def _effective_stage_from_ref(stage: Sequence[Tuple[int, str, str]]) -> str:
+        if not stage or stage[0][1] != "FROM":
+            return ""
+        _toks = stage[0][2].split()
+        _idx = 0
+        while _idx < len(_toks):
+            _tok = _toks[_idx]
+            if _tok.lower() == "as":
+                break
+            if _tok.startswith("--"):
+                _idx += 1
+                continue
+            return _tok.lower()
+        return ""
+
+    def _stage_chain_has_non_root_user(stage_idx: int) -> bool:
+        _seen = set()
+        _chain: List[Tuple[int, str, str]] = []
+        _cur = stage_idx
+        while _cur is not None and _cur not in _seen and 0 <= _cur < len(stages):
+            _seen.add(_cur)
+            _st = stages[_cur]
+            _chain = list(_st) + _chain
+            _ref = _effective_stage_from_ref(_st)
+            _cur = stage_by_alias.get(_ref) if _ref in stage_by_alias else None
+        return _declares_non_root_user(_chain)
+
+    final_stage = stages[-1] if stages else instructions
+    final_from_ref = _effective_stage_from_ref(final_stage)
+    final_has_non_root_user = _stage_chain_has_non_root_user(len(stages) - 1) if stages else _declares_non_root_user(instructions)
+    if final_has_non_root_user:
         return []
 
     # If the file path indicates testing, examples, or local CI infrastructure,
@@ -271,30 +314,8 @@ def audit_dockerfile(file_path: str, source: str, audit_all: bool = False) -> Li
     ):
         return []
 
-    # Determine the final runtime stage so builder stages do not mask or inflate runtime risk.
-    stages: List[List[Tuple[int, str, str]]] = []
-    for entry in instructions:
-        if entry[1] == "FROM":
-            stages.append([entry])
-        elif stages:
-            stages[-1].append(entry)
-    final_stage = stages[-1] if stages else instructions
-    final_from_ref = ""
-    if final_stage and final_stage[0][1] == "FROM":
-        tokens = final_stage[0][2].split()
-        idx = 0
-        while idx < len(tokens):
-            tok = tokens[idx]
-            if tok.lower() == "as":
-                break
-            if tok.startswith("--"):
-                idx += 1
-                continue
-            final_from_ref = tok.lower()
-            break
     final_cmd_lines = [line for line, kw, _ in final_stage if kw == "CMD"]
     final_entrypoint_lines = [line for line, kw, _ in final_stage if kw == "ENTRYPOINT"]
-    final_has_non_root_user = _declares_non_root_user(final_stage)
     is_final_root_runtime = (
         bool(final_cmd_lines or final_entrypoint_lines)
         and final_from_ref != "scratch"

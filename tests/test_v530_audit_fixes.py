@@ -618,5 +618,111 @@ class TestExposureAndCrossFileAndTelemetry(unittest.TestCase):
         self.assertEqual(stats["governor_events"], 0)
 
 
+
+
+class TestV531CatalogAndMultistage(unittest.TestCase):
+    def test_c89_sqlite_master_count_loop_suppressed(self):
+        src = (
+            "import sqlite3\n"
+            "def inspect_db(path):\n"
+            "    con = sqlite3.connect(path)\n"
+            "    tabs = [r[0] for r in con.execute(\"SELECT name FROM sqlite_master WHERE type='table' ORDER BY name\")]\n"
+            "    out = {}\n"
+            "    for t in tabs:\n"
+            "        out[t] = con.execute(f'SELECT COUNT(*) FROM \"{t}\"').fetchone()[0]\n"
+            "    return out\n"
+        )
+        self.assertNotIn("CWE-89", _cwes({"maintain.py": src}))
+
+    def test_c89_sqlite_master_mutated_or_tainted_kept(self):
+        src = (
+            "import sqlite3\n"
+            "def inspect_db(path, user_table):\n"
+            "    con = sqlite3.connect(path)\n"
+            "    tabs = [r[0] for r in con.execute(\"SELECT name FROM sqlite_master WHERE type='table'\")]\n"
+            "    tabs.append(user_table)\n"
+            "    for t in tabs:\n"
+            "        con.execute(f'SELECT COUNT(*) FROM \"{t}\"')\n"
+        )
+        self.assertIn("CWE-89", _cwes({"maintain.py": src}))
+
+    def test_iac_multistage_builder_user_does_not_mask_root_final(self):
+        from iac_auditor import audit_dockerfile
+        df = (
+            "FROM python:3.11-slim AS builder\n"
+            "USER app\n"
+            "FROM python:3.11-slim\n"
+            "CMD [\"python\", \"app.py\"]\n"
+        )
+        rows = audit_dockerfile("Dockerfile", df)
+        self.assertTrue(any(r.get("cwe") == "CWE-250" and r.get("confidence") == "HIGH" for r in rows), rows)
+
+    def test_iac_multistage_inherited_builder_user_stays_clean(self):
+        from iac_auditor import audit_dockerfile
+        df = (
+            "FROM python:3.11-slim AS builder\n"
+            "USER app\n"
+            "FROM builder\n"
+            "CMD [\"python\", \"app.py\"]\n"
+        )
+        rows = audit_dockerfile("Dockerfile", df)
+        self.assertEqual(rows, [])
+
+
+
+class TestV531Cwe434DbSessionSave(unittest.TestCase):
+    _UPLOAD_SIBLING = (
+        "from fastapi import APIRouter, Depends, UploadFile\n"
+        "from sqlmodel import Session\n"
+        "router = APIRouter()\n"
+        "@router.post('/_other')\n"
+        "def _other(request):\n"
+        "    return request.files['f']\n"
+    )
+
+    def _save_line_hit(self, path: str, body: str) -> bool:
+        src = self._UPLOAD_SIBLING + body
+        target = next(i for i, ln in enumerate(src.splitlines(), 1) if ".save(" in ln)
+        rows = _scan({path: src}, audit_all=False)
+        return any(r.get("cwe") == "CWE-434" and r.get("line") == target for r in rows)
+
+    def test_c434_db_session_service_save_suppressed(self):
+        body = (
+            "@router.patch('/records/{rid}')\n"
+            "def update_record(rid: int, payload, session: Session = Depends()):\n"
+            "    return record_repo.save(session, rid, payload.name)\n"
+        )
+        self.assertFalse(self._save_line_hit("api/v1/records.py", body))
+
+    def test_c434_file_upload_save_and_path_named_session_kept(self):
+        src_upload = (
+            "from fastapi import APIRouter, UploadFile\n"
+            "from sqlmodel import Session\n"
+            "router = APIRouter()\n"
+            "@router.post('/upload')\n"
+            "def upload_item(uploaded_file: UploadFile):\n"
+            "    uploaded_file.save('/tmp/' + uploaded_file.filename)\n"
+        )
+        self.assertIn("CWE-434", _cwes({"api/v1/u1.py": src_upload}))
+        self.assertTrue(self._save_line_hit(
+            "api/v1/u2.py",
+            "@router.post('/upload2')\n"
+            "def upload_item2(name: str, obj):\n"
+            "    session = '/uploads/' + name\n"
+            "    obj.save(session)\n",
+        ))
+        self.assertTrue(self._save_line_hit(
+            "api/v1/u3.py",
+            "@router.post('/upload3')\n"
+            "def upload_item3(session: Session, upload_file: UploadFile):\n"
+            "    svc.save(session, upload_file)\n",
+        ))
+        self.assertTrue(self._save_line_hit(
+            "api/v1/rec2.py",
+            "@router.patch('/records2/{rid}')\n"
+            "def update_record2(rid: int, payload, session: Session = Depends()):\n"
+            "    return upload_storage.save(session, payload.name)\n",
+        ))
+
 if __name__ == "__main__":
     unittest.main()
