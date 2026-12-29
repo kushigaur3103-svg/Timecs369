@@ -488,14 +488,62 @@ class FunctionSummarizer:
                                 for n_89 in ast.walk(sub)
                             ):
                                 continue
-                    if cwe == "CWE-89" and ("/models/" in fp_sum_low or fp_sum_low.startswith("models/")) and call_name in (
+                        _recv_89 = (ast.unparse(sub.func.value).lower() if hasattr(ast, "unparse") else "").rsplit(".", 1)[-1]
+                        _sql_mods_89 = ("sqlalchemy", "sqlmodel", "sqlite3", "psycopg", "asyncpg", "pymysql", "mysql")
+                        _has_sql_imp_89 = any(
+                            (_b.source_module or "").split(".", 1)[0].lower() in _sql_mods_89
+                            for _b in (_bmap or {}).values()
+                        ) or any(
+                            (_smod or "").split(".", 1)[0].lower() in _sql_mods_89
+                            for _smod, _ in (local_imports or {}).values()
+                        )
+                        _db_recv_tokens_89 = (
+                            "db", "conn", "connection", "cursor", "cur", "session", "sess",
+                            "engine", "pool", "tx", "transaction", "sql",
+                        )
+                        if _recv_89 == "worker" and _recv_89 not in _db_recv_tokens_89 and not _has_sql_imp_89:
+                            _arg0_txt_89 = (ast.unparse(sub.args[0]).lower() if sub.args and hasattr(ast, "unparse") else "")
+                            _arg0_is_sql_var = any(tok in _arg0_txt_89 for tok in ("sql", "query", "stmt", "statement"))
+                            if not _arg0_is_sql_var and not any(v in _arg0_txt_89 for v in ("select ", "insert ", "update ", "delete ", "drop ", "alter ")):
+                                continue
+                    if cwe == "CWE-89" and call_name in (
                         "execute", "scalars", "scalar", "query", "filter", "filter_by", "where", "order_by",
                     ):
-                        # Suppress SQLAlchemy ORM model query helpers when no raw string interpolation / text(f"...") is present
-                        if not any(
-                            isinstance(n_89, ast.JoinedStr) or (isinstance(n_89, ast.Call) and self._callee_name(n_89.func) == "text")
-                            for n_89 in ast.walk(sub)
-                        ):
+                        _is_sa_orm_mod = any(
+                            (_b.source_module or "").split(".", 1)[0].lower() in ("sqlalchemy", "sqlmodel")
+                            for _b in (_bmap or {}).values()
+                        ) or any(
+                            (_smod or "").split(".", 1)[0].lower() in ("sqlalchemy", "sqlmodel")
+                            for _smod, _ in (local_imports or {}).values()
+                        )
+                        _is_sa_select_arg = bool(
+                            sub.args
+                            and isinstance(sub.args[0], ast.Call)
+                            and self._callee_name(sub.args[0].func) in ("select", "update", "delete", "insert")
+                        )
+                        _is_models_file = "/models/" in fp_sum_low or fp_sum_low.startswith("models/")
+                        if _is_models_file or (_is_sa_orm_mod and _is_sa_select_arg):
+                            # Suppress SQLAlchemy/SQLModel ORM query calls when no raw string interpolation / text() / literal_column() is present
+                            if not any(
+                                isinstance(n_89, ast.JoinedStr)
+                                or (isinstance(n_89, ast.Call) and self._callee_name(n_89.func) in ("text", "literal_column"))
+                                for n_89 in ast.walk(sub)
+                            ):
+                                continue
+                    if cwe == "CWE-94" and call_name == "exec" and isinstance(sub.func, ast.Attribute):
+                        # SQLModel/SQLAlchemy session.exec(select(...)) is NOT Python builtin exec().
+                        _is_sa_exec_mod = any(
+                            (_b.source_module or "").split(".", 1)[0].lower() in ("sqlalchemy", "sqlmodel")
+                            for _b in (_bmap or {}).values()
+                        ) or any(
+                            (_smod or "").split(".", 1)[0].lower() in ("sqlalchemy", "sqlmodel")
+                            for _smod, _ in (local_imports or {}).values()
+                        )
+                        _exec_recv = (ast.unparse(sub.func.value).lower() if hasattr(ast, "unparse") else "").rsplit(".", 1)[-1]
+                        if _is_sa_exec_mod and _exec_recv in ("session", "sess", "db", "async_session", "conn", "connection"):
+                            continue
+                        if (sub.args and isinstance(sub.args[0], ast.Call)
+                                and self._callee_name(sub.args[0].func) in ("select", "update", "delete", "insert")):
                             continue
                     if cwe in ("CWE-94", "CWE-95") and "local_interpreter_worker" not in fp_sum_low and (
                         "vllm/compilation/" in fp_sum_low

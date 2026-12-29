@@ -40,11 +40,11 @@ jobs:
 
       - name: Compile-check modified modules
         run: |
-          python -m py_compile ast_scanner.py cli.py symbol_indexer.py tcs/parallel_scanner.py scanners/sca_scanner.py tests/test_v524_regressions.py
+          python -m py_compile ast_scanner.py cli.py symbol_indexer.py tcs/parallel_scanner.py scanners/sca_scanner.py tests/test_v524_regressions.py tests/test_v530_audit_fixes.py
 
       - name: Run v5.2.4 regression suite
         run: |
-          python -m unittest -v tests/test_v524_regressions.py
+          python -m unittest -v tests/test_v524_regressions.py tests/test_v530_audit_fixes.py
 
       - name: Run verified parser, baseline, SCA, determinism, and hunt regression tests
         run: |

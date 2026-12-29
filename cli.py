@@ -167,11 +167,20 @@ VENDOR_DIRS = frozenset({"vendor", "_vendor", "third_party", "thirdparty", "_thi
 # Non-production filenames skipped inside an otherwise-production tree, and the auto-generated protobuf
 # suffix. A file named on the command line is never skipped -- only a directory walk applies these.
 NON_PRODUCTION_FILENAMES = ("test_*.py", "*_test.py", "*_tests.py", "*_testing.py", "conftest.py",
-                            "demo_*.py", "*_demo.py", "*_mock.py", "*.fixture.py", "*_fixture.py")
+                            "demo_*.py", "*_demo.py", "*_mock.py", "mock_*.py", "*.fixture.py", "*_fixture.py")
+# Multi-segment relative directory paths skipped during directory walks so e.g. `alembic/versions/`
+# is pruned without dropping `alembic/env.py`.
+_NON_PRODUCTION_REL_PATHS = (
+    ("alembic", "versions"),
+    (".agents", "evals"),
+    ("deploy", "manual-testing"),
+)
 # Directory-name markers for non-production trees whose full name varies by project: LiteLLM's
 # `tests/proxy_load_test/` and `example_config_yaml/` are load drivers and sample configs, not
 # shipped surface. Substring match, applied only while the non-production prune is active.
 NON_PRODUCTION_DIR_MARKERS = ("load_test", "example_config")
+# Suffix-matched non-production directory names (e.g. `*_testkit/`).
+_NON_PRODUCTION_DIR_SUFFIXES = ("_testkit",)
 VENDOR_FILENAMES = ("*_pb2.py",)
 
 # ── Persistent policy in the existing root `.tcs.yaml` ───────────────────────────────────────────
@@ -656,17 +665,31 @@ def _iter_tree_files(root, prune_dirs=None, count_pruned=False, nonprod_markers=
     `cli.py scan tests/` still walks it -- and `--include-tests`, which passes no set at all.
     """
     skip = IGNORED_DIRS if prune_dirs is None else prune_dirs
+    root_path = Path(root)
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        try:
+            rel_parts = Path(dirpath).relative_to(root_path).parts
+        except ValueError:
+            rel_parts = ()
         kept = []
         for name in sorted(dirnames):
             full_sub = os.path.join(dirpath, name)
+            sub_rel_parts = rel_parts + (name,)
             _is_t_test_root = (
                 nonprod_markers
                 and name == "t"
                 and not os.path.islink(full_sub)
                 and _is_test_root_t_dir(full_sub)
             )
-            if name in skip or _is_t_test_root or (nonprod_markers
+            _is_rel_nonprod = (
+                nonprod_markers
+                and any(sub_rel_parts[-len(seq):] == seq for seq in _NON_PRODUCTION_REL_PATHS)
+            )
+            _is_suffix_nonprod = (
+                nonprod_markers
+                and any(name.endswith(sfx) for sfx in _NON_PRODUCTION_DIR_SUFFIXES)
+            )
+            if name in skip or _is_t_test_root or _is_rel_nonprod or _is_suffix_nonprod or (nonprod_markers
                                 and any(marker in name for marker in NON_PRODUCTION_DIR_MARKERS)):
                 if count_pruned and name not in IGNORED_DIRS:
                     held = sum(
@@ -1813,6 +1836,13 @@ def _clean_default_keep(finding, hold_hygiene=True, hold_unreachable=True,
     if conf_ok and sev_floor <= SEVERITY_ORDER["HIGH"] and (
             cwe in EXPLOITABLE_MEDIUM_CWES or _is_reachable_sca(finding)):
         return True
+    exposure = str(finding.get("exposure") or "INTERNAL_NON_WEB").upper()
+    if (cwe in ("CWE-770", "CWE-614")
+            and exposure in ("EXPOSED_PUBLIC_ROUTE", "AUTH_PROTECTED_ROUTE")
+            and conf_ok and sev_floor <= SEVERITY_ORDER["HIGH"]):
+        return True
+    if hold_hygiene and cwe == "CWE-117" and exposure == "INTERNAL_NON_WEB":
+        return False
     if hold_hygiene and cwe in HYGIENE_AUDIT_CWES:
         return False
     if not conf_ok:
@@ -1903,13 +1933,25 @@ def _policy_banner(args):
     return "policy -> %s%s" % (detail, suffix)
 
 
+def _held_back_by_cwe(held) -> dict:
+    """Return a deterministic CWE -> count breakdown for held-back clean-default findings."""
+    counts = {}
+    for finding in held or ():
+        cwe = str(finding.get("cwe") or "UNKNOWN")
+        counts[cwe] = counts.get(cwe, 0) + 1
+    return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
 def clean_default_note(held) -> str:
     """One line naming what the clean-default report policy held back, so a short report is honest."""
     if not held:
         return ""
     noun = "finding" if len(held) == 1 else "findings"
+    by_cwe = _held_back_by_cwe(held)
+    breakdown = ", ".join(f"{cwe}: {cnt}" for cwe, cnt in list(by_cwe.items())[:8])
+    suffix = f" [{breakdown}]" if breakdown else ""
     return (f"Note: {len(held)} hygiene/low-severity/low-confidence/dormant-SCA {noun} "
-            f"held back by clean-default policy.")
+            f"held back by clean-default policy{suffix}.")
 
 
 def vendor_scope_note() -> str:
@@ -2549,16 +2591,33 @@ def _run_cross_scan(target_path, reuse_trees=None, ast_trees=None,
         raise SystemExit(1)
 
     results = []
+    cwd = Path.cwd()
+    _target_p = Path(target_path) if target_path else cwd
+    _base_dir = _target_p if _target_p.is_dir() else _target_p.parent
+
+    def _cf_key(raw_path):
+        if not raw_path:
+            return raw_path
+        p = Path(raw_path)
+        if not p.is_absolute():
+            cand = _base_dir / p
+            if cand.exists() or not p.exists():
+                p = cand
+        return _file_key(p, cwd)
+
     for cf in raw_findings:
-        msg = f"Cross-file leak: {cf.caller_func} flows into {cf.callee_func} ({cf.callee_sink_name}) at {cf.callee_file}:{cf.callee_sink_lineno}"
+        caller_file = _cf_key(cf.caller_file)
+        callee_file = _cf_key(cf.callee_file)
+        msg = f"Cross-file leak: {cf.caller_func} flows into {cf.callee_func} ({cf.callee_sink_name}) at {callee_file}:{cf.callee_sink_lineno}"
         results.append(CrossFinding(
             cwe=cf.cwe,
-            file_path=cf.caller_file,
+            file_path=caller_file,
             lineno=cf.caller_lineno,
             message=msg,
             severity="HIGH",
             flow_trace=[
-                {"role": hop.role, "file": hop.file_path, "line": hop.lineno, "label": hop.label}
+                {"role": hop.role, "file": _cf_key(hop.file_path),
+                 "line": hop.lineno, "label": hop.label}
                 for hop in getattr(cf, "flow_trace", None) or []
             ],
         ))
@@ -3619,6 +3678,7 @@ def _scan(args):
             "confidence_filter": confidence_minimum,
             "output_policy": policy_mode,
             "held_back_findings": len(held_back),
+            "held_back_by_cwe": _held_back_by_cwe(held_back),
             "total_discovered_files": total_discovered_files,
             "scanned_files": scanned_files,
             "scanned_files_by_scope": file_counts,

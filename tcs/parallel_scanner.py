@@ -583,6 +583,8 @@ def _parse_files_sequential(
         "parsed": len(modules),
         "fast_path_skipped": fast_path_skipped,
         "unparseable": len(skipped_files),
+        "workers_initial": 1,
+        "workers_final": 1,
         "workers_used": 1,
         "governor_events": 0,
         "parse_mode": "sequential",

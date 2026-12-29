@@ -1629,7 +1629,7 @@ class CrossFileTaintEngine:
             resolved_module = self._resolve_module_attribute_contract(value.func, caller_mod)
             if resolved_module is not None:
                 return resolved_module
-            call_name = value.func.attr
+            return None
         else:
             return None
 
