@@ -36,7 +36,7 @@ jobs:
 
       - name: Install runtime and test dependencies
         run: |
-          python -m pip install --upgrade pip pyyaml psutil tree-sitter tree-sitter-python pytest
+          python -m pip install --upgrade pip pyyaml psutil tree-sitter tree-sitter-python pytest flask fastapi httpx uvicorn SQLAlchemy pydantic requests python-dotenv 'bcrypt>=4.0.1,<5.0.0' PyJWT fpdf2 openai cohere google-generativeai
 
       - name: Compile-check modified modules
         run: |
