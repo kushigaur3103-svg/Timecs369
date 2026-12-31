@@ -641,6 +641,34 @@ def _docstring_line_numbers(text: str) -> Set[int]:
     return lines
 
 
+def _is_truncated_pem_doc_example(line: str, start: int, end: int) -> bool:
+    """True when a single-line PEM header is a truncated doc placeholder (ellipsis, no real body)."""
+    tail = line[end:end + 260]
+    end_pos = tail.find("-----END ")
+    if end_pos != -1:
+        body = tail[:end_pos]
+    else:
+        stop = len(tail)
+        i = 0
+        while i < len(tail):
+            ch = tail[i]
+            if ch == "\\" and i + 1 < len(tail):
+                i += 2
+                continue
+            if ch == '"':
+                stop = i
+                break
+            i += 1
+        body = tail[:stop]
+    if "..." not in body and "\u2026" not in body:
+        return False
+    normalized = body.replace("\\r", "\n").replace("\\n", "\n")
+    # Real PEM keys contain pure base64 runs (never dots); keep any >=32-char run loud.
+    if re.search(r"[A-Za-z0-9+/=]{32,}", normalized):
+        return False
+    return True
+
+
 def _is_quoted_bare_pem_header(line: str, start: int, end: int) -> bool:
     """True when the header is a self-delimited string token with no key payload.
 
@@ -822,6 +850,8 @@ def scan_text(text: str, filename: str = "<string>") -> List[SecretFinding]:
 
         # 1. Private Key (Precedence 1)
         for m in _REGEX_PRIVATE_KEY.finditer(clean_line):
+            if _is_truncated_pem_doc_example(clean_line, m.start(), m.end()):
+                continue
             if line_idx in pem_doc_lines and _is_quoted_bare_pem_header(
                 clean_line, m.start(), m.end()
             ):

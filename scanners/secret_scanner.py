@@ -352,6 +352,54 @@ def _redact(text: str) -> str:
     return text[:4] + "*" * 8 + text[-2:]
 
 
+_PEM_NEXT_LINE_BODY_RE = re.compile(r"[A-Za-z0-9+/=]{20,}")
+_PEM_BODY_B64_RE = re.compile(r"[A-Za-z0-9+/=]{32,}")
+
+
+def _is_truncated_pem_doc_example(
+    line: str, start: int, end: int, next_lines: Tuple[str, ...] = ()
+) -> bool:
+    """True only for a closed single-line truncated PEM doc placeholder with no real key body.
+
+    Never skips a header followed on the next 1-3 lines by base64 key material or `-----END `.
+    """
+    for nxt in next_lines[:3]:
+        if "-----END " in nxt or _PEM_NEXT_LINE_BODY_RE.search(nxt):
+            return False
+    tail = line[end:end + 260]
+    end_pos = tail.find("-----END ")
+    if end_pos != -1:
+        body = tail[:end_pos]
+    else:
+        # Match closing quote style (`\"` for JSON-escaped string inside JSON, else `"`).
+        escaped_quote = start >= 2 and line[start - 2:start] == '\\"'
+        stop = None
+        i = 0
+        while i < len(tail):
+            ch = tail[i]
+            if escaped_quote and ch == "\\" and i + 1 < len(tail) and tail[i + 1] == '"':
+                stop = i
+                break
+            if ch == "\\" and i + 1 < len(tail):
+                i += 2
+                continue
+            if ch == '"':
+                stop = i
+                break
+            i += 1
+        # Require a closing quote when no inline END marker exists (avoid skipping comment headers).
+        if stop is None:
+            return False
+        body = tail[:stop]
+    if "..." not in body and "\u2026" not in body:
+        return False
+    normalized = body.replace("\\r", "\n").replace("\\n", "\n")
+    # Real PEM keys contain pure base64 runs (never dots); keep any >=32-char run loud.
+    if _PEM_BODY_B64_RE.search(normalized):
+        return False
+    return True
+
+
 def _iter_hits(source: str) -> Iterator[Tuple[int, str, str, str, str]]:
     """(lineno, label, severity, redacted, kind) for every credential the line proves."""
     has_vendor = any(marker in source for marker in _VENDOR_MARKERS)
@@ -360,7 +408,8 @@ def _iter_hits(source: str) -> Iterator[Tuple[int, str, str, str, str]]:
     has_generic = any(word in upper_source for word in _SENSITIVE_WORDS)
     if not (has_vendor or has_url or has_generic):
         return
-    for lineno, line in enumerate(source.splitlines(), start=1):
+    lines = source.splitlines()
+    for lineno, line in enumerate(lines, start=1):
         if not line.strip():
             continue
         # A commented-out assignment configures nothing; the credential it shows is documentation.
@@ -369,11 +418,15 @@ def _iter_hits(source: str) -> Iterator[Tuple[int, str, str, str, str]]:
         if has_vendor:
             for label, marker, pattern, severity in _VENDOR_PATTERNS_WITH_MARKERS:
                 if marker in line:
-                    match = pattern.search(line)
-                    if match and not is_refused(match.group(0), named=True):
-                        if label == "PEM Private Key" and '"placeholder"' in line.lower() and "..." in line:
+                    for match in pattern.finditer(line):
+                        if is_refused(match.group(0), named=True):
+                            continue
+                        if label == "PEM Private Key" and _is_truncated_pem_doc_example(
+                            line, match.start(), match.end(), tuple(lines[lineno:lineno + 3])
+                        ):
                             continue
                         yield lineno, label, severity, _redact(match.group(0)), "vendor"
+                        break
         if has_url and "://" in line and "@" in line:
             for match in SERVICE_URL.finditer(line):
                 if is_refused(match.group(1), named=True):

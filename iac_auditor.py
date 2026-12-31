@@ -335,8 +335,8 @@ def _entrypoint_script_drops_privileges(
 
     _drop_re = _re.compile(
         r"""\bexec\s+(?:env\s+[^;\n]*\s+)?(?:setpriv\b[^;\n]*--reuid=(?!['"]?(?:0+|root)(?:\b|$))|"""
-        r"gosu\s+(?!(?:0|root)\b)|su-exec\s+(?!(?:0|root)\b)|s6-setuidgid\s+(?!(?:0|root)\b)|"
-        r"chpst\s+-u\s+(?!(?:0|root)\b))",
+        r"""gosu\s+(?!['"]?(?:0+|root)(?:\b|$))|su-exec\s+(?!['"]?(?:0+|root)(?:\b|$))|"""
+        r"""s6-setuidgid\s+(?!['"]?(?:0+|root)(?:\b|$))|chpst\s+-u\s+(?!['"]?(?:0+|root)(?:\b|$)))""",
         _re.IGNORECASE,
     )
     _chain_re = _re.compile(r"""\bexec\s+["']?(/[A-Za-z0-9_./-]*entrypoint[A-Za-z0-9_.-]*\.sh)""", _re.IGNORECASE)
