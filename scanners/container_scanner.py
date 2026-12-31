@@ -60,7 +60,7 @@ def _instructions(source: str) -> List[Tuple[int, str, str]]:
     out: List[Tuple[int, str, str]] = []
     logical: List[str] = []
     start = 0
-    for lineno, raw in enumerate(source.splitlines(), start=1):
+    for lineno, raw in enumerate(source.lstrip("\ufeff").splitlines(), start=1):
         line = raw.strip()
         if not logical:
             if not line or line.startswith("#"):
@@ -164,10 +164,36 @@ def _finding(file_path: str, line: int, cwe: str, category: str, severity: str, 
 
 
 # ── Dockerfile rules ──────────────────────────────────────────────────────
+def _is_known_non_root_base_image(image_ref: str) -> bool:
+    """True for official images guaranteed non-root unless a later USER root overrides."""
+    ref = (image_ref or "").strip().lower()
+    if not ref or ref == "scratch":
+        return False
+    ref = ref.split("@", 1)[0]
+    if ":" in ref.rsplit("/", 1)[-1]:
+        repo_part, tag_part = ref.rsplit(":", 1)
+    else:
+        repo_part, tag_part = ref, ""
+    if repo_part == "nginxinc/nginx-unprivileged" or repo_part.endswith("/nginxinc/nginx-unprivileged"):
+        return True
+    if tag_part and (
+        tag_part == "nonroot"
+        or tag_part.endswith(("-nonroot", "-unprivileged"))
+        or tag_part.startswith("nonroot-")
+    ):
+        return True
+    return False
+
+
 def _dockerfile_root_user(file_path: str, instructions: Sequence[Tuple[int, str, str]]) -> List[Dict[str, Any]]:
     stages = _stages(instructions)
     if not stages:
         return []
+    stage_by_alias: Dict[str, int] = {}
+    for idx, st in enumerate(stages):
+        _ref, _al = _from_target(st[0][2])
+        if _al:
+            stage_by_alias[_al] = idx
     final = stages[-1]
     from_line, _kw, from_args = final[0]
     reference, _alias = _from_target(from_args)
@@ -186,6 +212,22 @@ def _dockerfile_root_user(file_path: str, instructions: Sequence[Tuple[int, str,
             " escape inherits root on the host. Set USER to a non-root account or a numeric UID"
             " above 0",
             confidence="HIGH" if has_runtime_cmd else "MEDIUM")]
+    root_ref = reference.lower()
+    seen_idx: Set[int] = set()
+    cur_idx = len(stages) - 1
+    chain_has_root_user = False
+    while root_ref in stage_by_alias and stage_by_alias[root_ref] not in seen_idx:
+        cur_idx = stage_by_alias[root_ref]
+        seen_idx.add(cur_idx)
+        st = stages[cur_idx]
+        st_users = [entry for entry in st if entry[1] == "USER"]
+        if st_users:
+            st_val = st_users[-1][2].split()[0].lower() if st_users[-1][2].split() else ""
+            if st_val in ROOT_USER_VALUES:
+                chain_has_root_user = True
+        root_ref = _from_target(st[0][2])[0].lower()
+    if not chain_has_root_user and _is_known_non_root_base_image(root_ref):
+        return []
     return [_finding(
         file_path, from_line, "CWE-250", "CONTAINER_ROOT_USER", "HIGH",
         f"Final stage FROM {reference} declares no USER instruction, so the image runs as root."

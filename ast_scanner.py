@@ -2221,7 +2221,7 @@ def scope_module(scope_id: str) -> str:
     if not scope_id:
         return ""
     parts = scope_id.split(":")
-    if len(parts) >= 2 and len(parts[0]) == 1 and parts[0].isalpha() and parts[1].startswith("."):
+    if len(parts) >= 2 and len(parts[0]) == 1 and parts[0].isalpha() and parts[1].startswith((".", "\\", "/")):
         return f"{parts[0]}:{parts[1]}"
     return parts[0]
 
@@ -30926,6 +30926,13 @@ class TaintTracker:
                 return True
             if re.fullmatch(r"[A-Za-z]+(?:-[A-Za-z]+)+", stripped):
                 return True
+        if not low.startswith(_spfx) and "://" not in stripped and "=" not in stripped:
+            _m_cap_798 = re.fullmatch(
+                r"([a-z]+(?: [a-z]+)+) \(([a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+)\)",
+                stripped,
+            )
+            if _m_cap_798 and not any(ch.isdigit() for ch in _m_cap_798.group(1)):
+                return True
         return False
 
     @classmethod
@@ -33148,6 +33155,11 @@ class TaintTracker:
             ):
                 return True
             redacted = self._c532_redacted_subtrees(arg)
+            _c532_safe_resp_keys = frozenset({
+                "description", "error_code", "status", "status_code",
+                "code", "ok", "success", "reason", "type", "kind",
+            })
+            _c532_cred_words = ("token", "secret", "key", "pass", "cred", "auth", "jwt", "bearer", "session", "cookie")
             for sub in ast.walk(arg):
                 if id(sub) in redacted or not isinstance(sub, ast.Name):
                     continue
@@ -33156,6 +33168,26 @@ class TaintTracker:
                         and not any(w in _sub_low for w in ("token", "secret", "key", "pass", "cred", "auth", "jwt", "bearer"))):
                     continue
                 value = self._blindspot_latest_assignment(table, sub.id, call.lineno)
+                if (value is not None
+                        and not any(w in _sub_low for w in _c532_cred_words)
+                        and (isinstance(value, ast.Call)
+                             or (isinstance(value, ast.Await) and isinstance(value.value, ast.Call)))):
+                    _par532 = getattr(sub, "parent", None)
+                    _is_safe_meta_access = False
+                    if (isinstance(_par532, ast.Attribute) and _par532.value is sub and _par532.attr == "get"):
+                        _gp532 = getattr(_par532, "parent", None)
+                        if (isinstance(_gp532, ast.Call) and _gp532.func is _par532 and _gp532.args
+                                and isinstance(_gp532.args[0], ast.Constant)
+                                and isinstance(_gp532.args[0].value, str)
+                                and _gp532.args[0].value.lower() in _c532_safe_resp_keys):
+                            _is_safe_meta_access = True
+                    elif (isinstance(_par532, ast.Subscript) and _par532.value is sub
+                            and isinstance(_par532.slice, ast.Constant)
+                            and isinstance(_par532.slice.value, str)
+                            and _par532.slice.value.lower() in _c532_safe_resp_keys):
+                        _is_safe_meta_access = True
+                    if _is_safe_meta_access:
+                        continue
                 if value is not None and self._c532_live_compound_token_nodes(
                         value, table, call.lineno):
                     return True
@@ -37075,9 +37107,12 @@ class TaintTracker:
     @staticmethod
     def _c89_statement_template_text(statement) -> str:
         """Extract static SQL prefix/fragments from an interpolated statement AST."""
-        if isinstance(statement, ast.Call) and TaintTracker._c89_is_sqlalchemy_text(statement.func):
+        if isinstance(statement, ast.Call) and (
+            TaintTracker._c89_is_sqlalchemy_text(statement.func)
+            or TaintTracker._c89_is_sqlalchemy_ddl(statement.func)
+        ):
             statement = statement.args[0] if statement.args else next(
-                (kw.value for kw in statement.keywords if kw.arg in ("sql", "text", "statement")),
+                (kw.value for kw in statement.keywords if kw.arg in ("sql", "text", "statement", "ddl")),
                 statement,
             )
         raw = ""
@@ -37122,9 +37157,12 @@ class TaintTracker:
         resolved_stmt = statement
         seen_names: set[str] = set()
         for _ in range(5):
-            if isinstance(resolved_stmt, ast.Call) and self._c89_is_sqlalchemy_text(resolved_stmt.func):
+            if isinstance(resolved_stmt, ast.Call) and (
+                self._c89_is_sqlalchemy_text(resolved_stmt.func)
+                or self._c89_is_sqlalchemy_ddl(resolved_stmt.func)
+            ):
                 inner = resolved_stmt.args[0] if resolved_stmt.args else next(
-                    (kw.value for kw in resolved_stmt.keywords if kw.arg in ("sql", "text", "statement")),
+                    (kw.value for kw in resolved_stmt.keywords if kw.arg in ("sql", "text", "statement", "ddl")),
                     None,
                 )
                 if inner is None:
@@ -37310,6 +37348,17 @@ class TaintTracker:
         if parts[-1] != SQLALCHEMY_TEXT_NAME:
             return False
         return not parts[:-1] or bool(set(parts[:-1]) & SQLALCHEMY_TEXT_ALIASES)
+
+    @staticmethod
+    def _c89_is_sqlalchemy_ddl(func):
+        """True for `DDL(...)`, `sqlalchemy.DDL(...)`, `sa.DDL(...)` and `sqlalchemy.schema.DDL(...)`."""
+        if not isinstance(func, (ast.Name, ast.Attribute)):
+            return False
+        name = dotted_name(func) or ""
+        parts = name.split(".")
+        if parts[-1] != "DDL":
+            return False
+        return not parts[:-1] or bool(set(parts[:-1]) & (SQLALCHEMY_TEXT_ALIASES | {"schema"}))
 
     @staticmethod
     def _c89_interpolated_statement(statement):
@@ -45916,6 +45965,24 @@ class TaintTracker:
             candidate = mod_like[:-3].replace("/", ".").replace("\\", ".")
             if candidate in self.modules:
                 return candidate
+            _fp_map = getattr(self, "file_paths", None)
+            if _fp_map:
+                _norm_like = mod_like.replace("\\", "/").lower()
+                _exact = [
+                    _mk for _mk, _mfp in _fp_map.items()
+                    if _mk in self.modules and (_mfp or "").replace("\\", "/").lower() == _norm_like
+                ]
+                if len(_exact) == 1:
+                    return _exact[0]
+                _suffix_hits = []
+                for _mk, _mfp in _fp_map.items():
+                    if _mk not in self.modules or not _mfp:
+                        continue
+                    _mn = _mfp.replace("\\", "/").lower().lstrip("./")
+                    if _norm_like.endswith("/" + _mn):
+                        _suffix_hits.append(_mk)
+                if len(_suffix_hits) == 1:
+                    return _suffix_hits[0]
         return mod_like
 
     def _c89_owner_index(self) -> tuple:
@@ -53848,6 +53915,357 @@ class TaintTracker:
                     return False
         return True
 
+    def _c312_writer_is_tls_verified(self, node: ast.Call, fn: Optional[ast.AST], mod_name: str) -> bool:
+        """True when `<writer>.write(...)` writes to a socket/stream wrapped with verified TLS."""
+        if fn is None or not isinstance(node.func, ast.Attribute) or not isinstance(node.func.value, ast.Name):
+            return False
+        writer_name = node.func.value.id
+        tree = self.modules.get(mod_name) if mod_name else None
+        ssl_expr = None
+        wrapped_direct = False
+        for sub in ast.walk(fn):
+            if not isinstance(sub, ast.Assign):
+                continue
+            matched = False
+            for tgt in sub.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == writer_name:
+                    matched = True
+                elif isinstance(tgt, (ast.Tuple, ast.List)) and any(
+                    isinstance(el, ast.Name) and el.id == writer_name for el in tgt.elts
+                ):
+                    matched = True
+            if not matched:
+                continue
+            val = sub.value.value if isinstance(sub.value, ast.Await) else sub.value
+            if not isinstance(val, ast.Call):
+                continue
+            leaf = (dotted_name(val.func) or "").rsplit(".", 1)[-1]
+            if leaf == "wrap_socket":
+                wrapped_direct = True
+                ssl_expr = val.func.value if isinstance(val.func, ast.Attribute) else None
+                break
+            if leaf in ("open_connection", "open_unix_connection"):
+                skw = next((kw.value for kw in val.keywords if kw.arg == "ssl"), None)
+                if skw is not None:
+                    ssl_expr = skw
+                    break
+        if ssl_expr is None and not wrapped_direct:
+            return False
+        if isinstance(ssl_expr, ast.Constant) and not ssl_expr.value:
+            return False
+
+        def _check_ssl_source(src_node: Optional[ast.AST]) -> bool:
+            if src_node is None:
+                return False
+            src_txt = ast.unparse(src_node) if hasattr(ast, "unparse") else ""
+            src_low = src_txt.lower()
+            if "cert_none" in src_low:
+                return False
+            if re.search(r"verify\s*=\s*false", src_low):
+                return False
+            has_tls_ctor = any(tok in src_low for tok in (
+                "sslcontext", "protocol_tls_client", "create_default_context", "create_ssl_context",
+            ))
+            if not has_tls_ctor:
+                return False
+            if "create_ssl_context" in src_low and "verify=" in src_low and not re.search(r"verify\s*=\s*true", src_low):
+                return False
+            if re.search(r"check_hostname\s*=\s*false", src_low):
+                fn_low = (ast.unparse(fn) if hasattr(ast, "unparse") else "").lower()
+                if "getpeercert" not in fn_low or ("commonname" not in fn_low and "subjectaltname" not in fn_low):
+                    return False
+            return True
+
+        if isinstance(ssl_expr, ast.Call):
+            cname = (dotted_name(ssl_expr.func) or "")
+            leaf = cname.rsplit(".", 1)[-1]
+            if leaf in ("create_default_context", "create_ssl_context", "SSLContext"):
+                return _check_ssl_source(ssl_expr)
+            if tree is not None:
+                for item in tree.body:
+                    if isinstance(item, ast.FunctionDef) and item.name == leaf:
+                        return _check_ssl_source(item)
+            return False
+        if isinstance(ssl_expr, ast.Name):
+            _vals = []
+            for sub in ast.walk(fn):
+                if isinstance(sub, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == ssl_expr.id for t in sub.targets
+                ):
+                    _vals.append(sub.value)
+                elif (isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name)
+                        and sub.target.id == ssl_expr.id and sub.value is not None):
+                    _vals.append(sub.value)
+            if not _vals:
+                return False
+            for _v in _vals:
+                if not _check_ssl_source(_v):
+                    return False
+            _fn_low = (ast.unparse(fn) if hasattr(ast, "unparse") else "").lower()
+            _name_pat = re.escape(ssl_expr.id.lower())
+            if re.search(rf"{_name_pat}\.verify_mode\s*=\s*(?:ssl\.)?(?:verifymode\.)?(?:cert_none|cert_optional|false\b|0\b)", _fn_low):
+                return False
+            if re.search(rf"{_name_pat}\.check_hostname\s*=\s*(?:false\b|0\b)", _fn_low):
+                if "getpeercert" not in _fn_low or ("commonname" not in _fn_low and "subjectaltname" not in _fn_low):
+                    return False
+            return True
+        return False
+
+    @staticmethod
+    def _c89_validated_int_names(fn: Optional[ast.AST]) -> set[str]:
+        out: set[str] = set()
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return out
+        for sub in ast.walk(fn):
+            if not isinstance(sub, ast.If):
+                continue
+            body_raises = any(isinstance(st, ast.Raise) for st in sub.body)
+            if not body_raises:
+                continue
+            parts = sub.test.values if (isinstance(sub.test, ast.BoolOp) and isinstance(sub.test.op, ast.Or)) else [sub.test]
+            for p in parts:
+                if (isinstance(p, ast.Compare) and len(p.ops) == 1
+                        and isinstance(p.ops[0], ast.IsNot) and len(p.comparators) == 1
+                        and isinstance(p.comparators[0], ast.Name) and p.comparators[0].id == "int"
+                        and isinstance(p.left, ast.Call) and isinstance(p.left.func, ast.Name)
+                        and p.left.func.id == "type" and len(p.left.args) == 1
+                        and isinstance(p.left.args[0], ast.Name)):
+                    out.add(p.left.args[0].id)
+                elif (isinstance(p, ast.UnaryOp) and isinstance(p.op, ast.Not)
+                        and isinstance(p.operand, ast.Call)
+                        and isinstance(p.operand.func, ast.Name) and p.operand.func.id == "isinstance"
+                        and len(p.operand.args) == 2
+                        and isinstance(p.operand.args[0], ast.Name)
+                        and isinstance(p.operand.args[1], ast.Name) and p.operand.args[1].id == "int"):
+                    out.add(p.operand.args[0].id)
+        return out
+
+    def _c89_all_holes_provably_safe(self, stmt_expr: Optional[ast.AST], scope_id: str, lineno: int) -> bool:
+        """True when every dynamic hole in an SQL expression proves safe via deterministic provenance."""
+        if stmt_expr is None:
+            return False
+        mod_name = scope_module(scope_id) if scope_id else ""
+        tree = self.modules.get(mod_name) if mod_name else None
+        if tree is None:
+            return False
+        fn = self.functions.get(scope_id)
+        base_valid_ints = self._c89_validated_int_names(fn)
+        _safe_quote_leaves = frozenset({
+            "quote", "quote_schema", "quote_table", "quote_ident", "quote_identifier", "Identifier",
+        })
+
+        def _mod_def_map(mod_tree: ast.AST) -> dict[str, ast.AST]:
+            defs: dict[str, ast.AST] = {}
+            for item in getattr(mod_tree, "body", ()):
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    defs[item.name] = item
+                elif isinstance(item, ast.ClassDef):
+                    for m in item.body:
+                        if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            defs[f"{item.name}.{m.name}"] = m
+                            defs.setdefault(f"self.{m.name}", m)
+            return defs
+
+        def _mod_global_assigns(mod_tree: ast.AST) -> dict[str, list[ast.AST]]:
+            g: dict[str, list[ast.AST]] = {}
+            for item in getattr(mod_tree, "body", ()):
+                if isinstance(item, ast.Assign):
+                    for t in item.targets:
+                        if isinstance(t, ast.Name):
+                            g.setdefault(t.id, []).append(item.value)
+                elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name) and item.value is not None:
+                    g.setdefault(item.target.id, []).append(item.value)
+            return g
+
+        mod_defs = _mod_def_map(tree)
+        mod_globals = _mod_global_assigns(tree)
+
+        def _unwrap_sql(expr: ast.AST) -> ast.AST:
+            cur = expr
+            for _ in range(3):
+                if isinstance(cur, ast.Call) and (
+                    self._c89_is_sqlalchemy_text(cur.func) or self._c89_is_sqlalchemy_ddl(cur.func)
+                ) and cur.args:
+                    cur = cur.args[0]
+                    continue
+                break
+            return cur
+
+        def _is_safe_expr(expr: ast.AST, cur_scope: str, cur_line: int, valid_ints: set[str],
+                          extra_consts: dict[str, ast.AST], depth: int, seen_funcs: frozenset[str],
+                          in_fn: Optional[ast.AST]) -> bool:
+            if depth > 6 or expr is None:
+                return False
+            expr = _unwrap_sql(expr)
+            if isinstance(expr, ast.Constant):
+                return True
+            if isinstance(expr, ast.IfExp):
+                return (_is_safe_expr(expr.body, cur_scope, cur_line, valid_ints, extra_consts, depth + 1, seen_funcs, in_fn)
+                        and _is_safe_expr(expr.orelse, cur_scope, cur_line, valid_ints, extra_consts, depth + 1, seen_funcs, in_fn))
+            if isinstance(expr, ast.JoinedStr):
+                for part in expr.values:
+                    if isinstance(part, ast.FormattedValue):
+                        if not _is_safe_expr(part.value, cur_scope, cur_line, valid_ints, extra_consts, depth + 1, seen_funcs, in_fn):
+                            return False
+                return True
+            if isinstance(expr, ast.BinOp):
+                if isinstance(expr.op, ast.Add):
+                    return (_is_safe_expr(expr.left, cur_scope, cur_line, valid_ints, extra_consts, depth + 1, seen_funcs, in_fn)
+                            and _is_safe_expr(expr.right, cur_scope, cur_line, valid_ints, extra_consts, depth + 1, seen_funcs, in_fn))
+                if isinstance(expr.op, ast.Mod) and isinstance(expr.left, ast.Constant) and isinstance(expr.left.value, str):
+                    if isinstance(expr.right, ast.Tuple):
+                        return all(_is_safe_expr(e, cur_scope, cur_line, valid_ints, extra_consts, depth + 1, seen_funcs, in_fn) for e in expr.right.elts)
+                    return _is_safe_expr(expr.right, cur_scope, cur_line, valid_ints, extra_consts, depth + 1, seen_funcs, in_fn)
+                return False
+            if isinstance(expr, ast.Subscript):
+                container = expr.value
+                if isinstance(container, ast.Dict):
+                    return all(v is not None and _is_safe_expr(v, cur_scope, cur_line, valid_ints, extra_consts, depth + 1, seen_funcs, in_fn) for v in container.values)
+                if isinstance(container, (ast.Tuple, ast.List)):
+                    return all(_is_safe_expr(el, cur_scope, cur_line, valid_ints, extra_consts, depth + 1, seen_funcs, in_fn) for el in container.elts)
+                if isinstance(container, ast.Name) and container.id in mod_globals and len(mod_globals[container.id]) == 1:
+                    gval = mod_globals[container.id][0]
+                    if isinstance(gval, ast.Dict):
+                        return all(v is not None and _is_safe_expr(v, cur_scope, cur_line, valid_ints, extra_consts, depth + 1, seen_funcs, in_fn) for v in gval.values)
+                    if isinstance(gval, (ast.Tuple, ast.List)):
+                        return all(_is_safe_expr(el, cur_scope, cur_line, valid_ints, extra_consts, depth + 1, seen_funcs, in_fn) for el in gval.elts)
+                return False
+            if isinstance(expr, ast.Attribute):
+                # Enum member `.name` / `.value` (e.g., PrintJobState.FAILED.name)
+                if (expr.attr in ("name", "value")
+                        and isinstance(expr.value, ast.Attribute)
+                        and expr.value.attr.isupper()
+                        and isinstance(expr.value.value, ast.Name)
+                        and expr.value.value.id[:1].isupper()):
+                    return True
+                # Constant sqlalchemy text().text (e.g., ACTIVE_PRINT_STATE_PREDICATE.text)
+                if (expr.attr == "text" and isinstance(expr.value, ast.Name)
+                        and expr.value.id.isupper() and expr.value.id in mod_globals):
+                    return all(_is_safe_expr(gv, f"{mod_name}:global", cur_line, set(), {}, depth + 1, seen_funcs, None)
+                               for gv in mod_globals[expr.value.id])
+                return False
+            if isinstance(expr, ast.Name):
+                if expr.id in valid_ints:
+                    return True
+                if expr.id in extra_consts:
+                    return _is_safe_expr(extra_consts[expr.id], cur_scope, cur_line, valid_ints, extra_consts, depth + 1, seen_funcs, in_fn)
+                if expr.id in mod_globals and expr.id.isupper():
+                    return all(_is_safe_expr(gv, f"{mod_name}:global", cur_line, set(), {}, depth + 1, seen_funcs, None)
+                               for gv in mod_globals[expr.id])
+                if in_fn is not None and isinstance(in_fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    local_vals = []
+                    for st in ast.walk(in_fn):
+                        if isinstance(st, ast.Assign):
+                            for t in st.targets:
+                                if isinstance(t, ast.Name) and t.id == expr.id:
+                                    local_vals.append(st.value)
+                        elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.target.id == expr.id and st.value is not None:
+                            local_vals.append(st.value)
+                    if local_vals:
+                        fn_params = {a.arg for a in (*getattr(in_fn.args, "posonlyargs", ()), *in_fn.args.args, *getattr(in_fn.args, "kwonlyargs", ()))}
+                        if expr.id in fn_params:
+                            return False
+                        return all(_is_safe_expr(lv, cur_scope, cur_line, valid_ints, extra_consts, depth + 1, seen_funcs, in_fn) for lv in local_vals)
+                recs = _assignment_records(self.assignments_by_scope, expr.id, cur_scope, cur_line)
+                if recs:
+                    fn_params = set()
+                    if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        fn_params = {a.arg for a in (*getattr(fn.args, "posonlyargs", ()), *fn.args.args, *getattr(fn.args, "kwonlyargs", ()))}
+                    if expr.id in fn_params:
+                        return False
+                    return all(r.value_node is not None and _is_safe_expr(r.value_node, r.scope_id, r.lineno, valid_ints, extra_consts, depth + 1, seen_funcs, in_fn) for r in recs)
+                if expr.id in mod_globals:
+                    return all(_is_safe_expr(gv, f"{mod_name}:global", cur_line, set(), {}, depth + 1, seen_funcs, None)
+                               for gv in mod_globals[expr.id])
+                return False
+            if isinstance(expr, ast.Call):
+                if isinstance(expr.func, ast.Attribute) and expr.func.attr == "format" and isinstance(expr.func.value, ast.Constant):
+                    return (all(_is_safe_expr(a, cur_scope, cur_line, valid_ints, extra_consts, depth + 1, seen_funcs, in_fn) for a in expr.args)
+                            and all(_is_safe_expr(kw.value, cur_scope, cur_line, valid_ints, extra_consts, depth + 1, seen_funcs, in_fn) for kw in expr.keywords))
+                if isinstance(expr.func, ast.Attribute) and expr.func.attr == "join" and isinstance(expr.func.value, ast.Constant) and len(expr.args) == 1:
+                    seq = expr.args[0]
+                    if isinstance(seq, (ast.List, ast.Tuple, ast.Set)):
+                        return all(_is_safe_expr(e, cur_scope, cur_line, valid_ints, extra_consts, depth + 1, seen_funcs, in_fn) for e in seq.elts)
+                    if isinstance(seq, ast.Name) and seq.id in mod_globals and len(mod_globals[seq.id]) == 1:
+                        gv = mod_globals[seq.id][0]
+                        if isinstance(gv, (ast.List, ast.Tuple, ast.Set)):
+                            return all(_is_safe_expr(e, cur_scope, cur_line, valid_ints, extra_consts, depth + 1, seen_funcs, in_fn) for e in gv.elts)
+                    # Schema introspection: columns = [c["name"] for c in inspector.get_columns("const")]
+                    if isinstance(seq, ast.Name):
+                        recs = _assignment_records(self.assignments_by_scope, seq.id, cur_scope, cur_line)
+                        if len(recs) == 1 and isinstance(recs[0].value_node, ast.ListComp):
+                            comp = recs[0].value_node
+                            if (len(comp.generators) == 1
+                                    and isinstance(comp.generators[0].iter, ast.Call)
+                                    and isinstance(comp.generators[0].iter.func, ast.Attribute)
+                                    and comp.generators[0].iter.func.attr == "get_columns"
+                                    and comp.generators[0].iter.args
+                                    and isinstance(comp.generators[0].iter.args[0], ast.Constant)):
+                                return True
+                    return False
+                dname = dotted_name(expr.func) or ""
+                leaf = dname.rsplit(".", 1)[-1]
+                if leaf in _safe_quote_leaves and "AsIs" not in dname:
+                    return True
+                if leaf == "int":
+                    return True
+                if leaf == "str" and len(expr.args) == 1:
+                    return _is_safe_expr(expr.args[0], cur_scope, cur_line, valid_ints, extra_consts, depth + 1, seen_funcs, in_fn)
+                # Same-module helper function whose all returns prove safe
+                helper = mod_defs.get(dname) or mod_defs.get(leaf)
+                if helper is not None and helper.name not in seen_funcs and isinstance(helper, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    h_ints = self._c89_validated_int_names(helper)
+                    h_consts: dict[str, ast.AST] = {}
+                    # Bind literal default arguments (skip overridden non-constant positional args)
+                    h_args = list(helper.args.args)
+                    if h_args and h_args[0].arg in ("self", "cls"):
+                        h_args = h_args[1:]
+                    h_defs = helper.args.defaults
+                    for idx_a, a_obj in enumerate(h_args):
+                        def_idx = idx_a - (len(h_args) - len(h_defs))
+                        if idx_a < len(expr.args):
+                            if isinstance(expr.args[idx_a], ast.Constant):
+                                h_consts[a_obj.arg] = expr.args[idx_a]
+                        elif def_idx >= 0 and isinstance(h_defs[def_idx], ast.Constant):
+                            h_consts[a_obj.arg] = h_defs[def_idx]
+                    rets = [n.value for n in ast.walk(helper) if isinstance(n, ast.Return)]
+                    if not rets or any(rv is None for rv in rets):
+                        return False
+                    # Check helper assignments for local variables like `quote = ...quote_schema`
+                    h_safe_names = set(h_ints)
+                    for st in ast.walk(helper):
+                        if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+                            rtxt = dotted_name(st.value) or ""
+                            if rtxt.rsplit(".", 1)[-1] in _safe_quote_leaves:
+                                h_safe_names.add(st.targets[0].id)
+                    next_seen = seen_funcs | {helper.name}
+                    for rv in rets:
+                        # Allow calling a local quote alias (e.g. `quote(self.schema)`)
+                        if isinstance(rv, ast.JoinedStr) or isinstance(rv, ast.Constant) or isinstance(rv, ast.Subscript) or isinstance(rv, ast.BinOp):
+                            def _rv_safe(node_rv: ast.AST) -> bool:
+                                if isinstance(node_rv, ast.Call) and isinstance(node_rv.func, ast.Name) and node_rv.func.id in h_safe_names:
+                                    return True
+                                if isinstance(node_rv, ast.JoinedStr):
+                                    return all(_rv_safe(p.value) for p in node_rv.values if isinstance(p, ast.FormattedValue))
+                                if isinstance(node_rv, ast.BinOp) and isinstance(node_rv.op, ast.Add):
+                                    return _rv_safe(node_rv.left) and _rv_safe(node_rv.right)
+                                return _is_safe_expr(node_rv, f"{mod_name}:{helper.name}", helper.lineno, h_ints, h_consts, depth + 1, next_seen, helper)
+                            if not _rv_safe(rv):
+                                return False
+                        elif not _is_safe_expr(rv, f"{mod_name}:{helper.name}", helper.lineno, h_ints, h_consts, depth + 1, next_seen, helper):
+                            return False
+                    return True
+                return False
+            return False
+
+        unwrapped = _unwrap_sql(stmt_expr)
+        if isinstance(unwrapped, ast.Constant):
+            return True
+        if not isinstance(unwrapped, (ast.JoinedStr, ast.BinOp, ast.Call, ast.Name)):
+            return False
+        # Require stmt_expr to actually look like an interpolated SQL construction, not arbitrary non-SQL node
+        return _is_safe_expr(unwrapped, scope_id, lineno, base_valid_ints, {}, 0, frozenset(), fn)
+
     def _clean_default_precision_gate(self, record, sink: SecurityNode,
                                       target_expr: Optional[ast.AST]) -> bool:
         """Unified clean-default (`audit_all=False`) precision gate at the single cascade chokepoint.
@@ -54011,6 +54429,8 @@ class TaintTracker:
 
         if cwe in ("CWE-312", "CWE-287", "CWE-532"):
             if cwe == "CWE-312" and isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("write","writelines") and node.args:
+                if self._c312_writer_is_tls_verified(node, fn, mod_name or ""):
+                    return True
                 _rc312 = (dotted_name(node.func.value) or "").rsplit(".",1)[-1].lower()
                 _cv312 = (self.resolve_canonical_name(node.func, scope_id) or "").lower()
                 if _rc312 in ("st","streamlit","console","stdout","stderr") or _cv312.startswith("streamlit."): return True
@@ -54512,6 +54932,11 @@ class TaintTracker:
                 return False
             if self._expr_has_proven_external_taint(target_expr, scope_id, lineno, sink=sink):
                 return False
+            _stmt89 = target_expr if target_expr is not None else (
+                node.args[0] if isinstance(node, ast.Call) and node.args else node
+            )
+            if self._c89_all_holes_provably_safe(_stmt89, scope_id, lineno):
+                return True
             if self._c89_is_internal_db_or_sdk_query_builder(target_expr, scope_id, lineno):
                 return True
             if (isinstance(node, ast.Call) and self._c89_is_sqlalchemy_text(node.func)) or (

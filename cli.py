@@ -831,7 +831,7 @@ def _collect_auxiliary_files(scan_path, exclude_patterns=None, config_excludes=N
         # count_pruned stays off here: the note reports python files held back, and the Python
         # collection below walks the same tree -- counting twice would double the figure.
         paths = sorted(
-            path for path in _iter_tree_files(scan_path, prune, False)
+            path for path in _iter_tree_files(scan_path, prune, False, nonprod_markers=skip_non_production)
             if not any(part in IGNORED_DIRS for part in path.parts)
             and not _is_excluded(path, scan_path, exclude_patterns)
             and not (config_excludes and config_excludes(_file_key(path, cwd)))
@@ -1314,6 +1314,7 @@ def consolidate_findings(findings):
                 _fam = FAMILY_OF_CWE.get(_item.get("cwe")) or _item.get("cwe")
                 _sink_index[(_cf_canon_path(_item["file"]), _ln, _fam)] = _item
         _deduped = []
+        _cf_sink_index = {}
         for _item in rows:
             if _item.get("category") == "cross_file":
                 _trace = _item.get("flow_trace") or []
@@ -1325,7 +1326,22 @@ def consolidate_findings(findings):
                         _sln = None
                     if _sln is not None:
                         _fam = FAMILY_OF_CWE.get(_item.get("cwe")) or _item.get("cwe")
-                        _target = _sink_index.get((_cf_canon_path(_sink_hop["file"]), _sln, _fam))
+                        _cf_key = (_cf_canon_path(_sink_hop["file"]), _sln, _fam)
+                        _target = _sink_index.get(_cf_key)
+                        if _target is None:
+                            _cf_existing = _cf_sink_index.get(_cf_key)
+                            if _cf_existing is not None:
+                                if SEVERITY_RANK.get(_item.get("severity", "LOW"), 0) > SEVERITY_RANK.get(_cf_existing.get("severity", "LOW"), 0):
+                                    _cf_existing["severity"] = _item["severity"]
+                                if CONFIDENCE_ORDER.get(_item.get("confidence", "MEDIUM"), 0) > CONFIDENCE_ORDER.get(_cf_existing.get("confidence", "MEDIUM"), 0):
+                                    _cf_existing["confidence"] = _item["confidence"]
+                                _callers = _cf_existing.setdefault("additional_callers", [])
+                                _caller_ref = {"file": _item.get("file"), "line": _item.get("line")}
+                                if _caller_ref not in _callers and len(_callers) < 50:
+                                    _callers.append(_caller_ref)
+                                _cf_existing["caller_count"] = 1 + len(_callers)
+                                continue
+                            _cf_sink_index[_cf_key] = _item
                         if _target is not None:
                             if not _target.get("flow_trace") and _trace:
                                 _target["flow_trace"] = _trace

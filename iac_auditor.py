@@ -203,7 +203,7 @@ def _parse_dockerfile_instructions(source: str) -> List[Tuple[int, str, str]]:
     logical: List[str] = []
     start_line = 0
 
-    for lineno, raw in enumerate(source.splitlines(), start=1):
+    for lineno, raw in enumerate(source.lstrip("\ufeff").splitlines(), start=1):
         line = raw.strip()
         if not logical:
             if not line or line.startswith("#"):
@@ -251,6 +251,131 @@ def _declares_non_root_user(instructions: Sequence[Tuple[int, str, str]]) -> boo
     if effective in ROOT_USER_VALUES:
         return False
     return True
+
+
+def _is_known_non_root_base_image(image_ref: str) -> bool:
+    """True for official images guaranteed non-root unless a later USER root overrides."""
+    ref = (image_ref or "").strip().lower()
+    if not ref or ref == "scratch":
+        return False
+    ref = ref.split("@", 1)[0]
+    if ":" in ref.rsplit("/", 1)[-1]:
+        repo_part, tag_part = ref.rsplit(":", 1)
+    else:
+        repo_part, tag_part = ref, ""
+    if repo_part == "nginxinc/nginx-unprivileged" or repo_part.endswith("/nginxinc/nginx-unprivileged"):
+        return True
+    if tag_part and (
+        tag_part == "nonroot"
+        or tag_part.endswith(("-nonroot", "-unprivileged"))
+        or tag_part.startswith("nonroot-")
+    ):
+        return True
+    return False
+
+
+def _stage_declares_explicit_root_user(stage: Sequence[Tuple[int, str, str]]) -> bool:
+    last_user = None
+    for _, kw, val in stage:
+        if kw == "USER":
+            last_user = val.strip().lower().split()[0] if val.strip() else ""
+    if last_user is None:
+        return False
+    return last_user in ROOT_USER_VALUES or last_user.startswith(("root:", "0:"))
+
+
+def _entrypoint_script_drops_privileges(
+    dockerfile_path: str,
+    instructions: Sequence[Tuple[int, str, str]],
+    final_stage: Sequence[Tuple[int, str, str]],
+) -> bool:
+    """True when the final ENTRYPOINT script actively exec-drops to a non-root UID."""
+    import json as _json
+    import os as _os
+    import re as _re
+    from pathlib import Path as _Path
+
+    if not dockerfile_path or not _os.path.isfile(dockerfile_path):
+        return False
+    df_dir = _Path(dockerfile_path).resolve().parent
+    ep_vals = [val for _, kw, val in final_stage if kw == "ENTRYPOINT"]
+    if not ep_vals:
+        return False
+    raw_ep = ep_vals[-1].strip()
+    tokens: List[str] = []
+    if raw_ep.startswith("["):
+        try:
+            parsed = _json.loads(raw_ep)
+            if isinstance(parsed, list):
+                tokens = [str(x) for x in parsed]
+        except ValueError:
+            tokens = []
+    else:
+        tokens = raw_ep.split()
+    script_tok = ""
+    for t in reversed(tokens):
+        tl = t.lower()
+        if tl.endswith(".sh") or "entrypoint" in tl:
+            script_tok = t
+            break
+    if not script_tok:
+        return False
+    target_base = _os.path.basename(script_tok)
+
+    copy_sources: List[_Path] = []
+    for _, kw, val in instructions:
+        if kw not in ("COPY", "ADD"):
+            continue
+        parts = [p for p in val.split() if not p.startswith("--")]
+        if len(parts) >= 2 and _os.path.basename(parts[-1]) == target_base:
+            src_rel = parts[0].strip()
+            if src_rel and not src_rel.startswith(("/", "http://", "https://")) and ".." not in _Path(src_rel).parts:
+                copy_sources.append((df_dir / src_rel).resolve())
+    copy_sources.append((df_dir / target_base).resolve())
+
+    _drop_re = _re.compile(
+        r"""\bexec\s+(?:env\s+[^;\n]*\s+)?(?:setpriv\b[^;\n]*--reuid=(?!['"]?(?:0+|root)(?:\b|$))|"""
+        r"gosu\s+(?!(?:0|root)\b)|su-exec\s+(?!(?:0|root)\b)|s6-setuidgid\s+(?!(?:0|root)\b)|"
+        r"chpst\s+-u\s+(?!(?:0|root)\b))",
+        _re.IGNORECASE,
+    )
+    _chain_re = _re.compile(r"""\bexec\s+["']?(/[A-Za-z0-9_./-]*entrypoint[A-Za-z0-9_.-]*\.sh)""", _re.IGNORECASE)
+
+    def _read_checked(p: _Path, allowed_root: _Path) -> str:
+        try:
+            rp = p.resolve()
+            if not rp.is_relative_to(allowed_root) or not rp.is_file() or rp.stat().st_size > 65536:
+                return ""
+            return rp.read_text(encoding="utf-8", errors="ignore")
+        except (OSError, ValueError):
+            return ""
+
+    def _has_drop(txt: str) -> bool:
+        clean_lines = [ln for ln in txt.splitlines() if not ln.lstrip().startswith("#")]
+        joined = "\n".join(clean_lines)
+        # Join backslash-continued lines for multiline `exec setpriv ... \` commands
+        joined = _re.sub(r"\\\s*\n\s*", " ", joined)
+        return bool(_drop_re.search(joined))
+
+    visited = set()
+    for cand in copy_sources:
+        if cand in visited:
+            continue
+        visited.add(cand)
+        body = _read_checked(cand, df_dir)
+        if not body:
+            continue
+        if _has_drop(body):
+            return True
+        m_ch = _chain_re.search(body)
+        if m_ch:
+            next_base = _os.path.basename(m_ch.group(1))
+            parent_dir = df_dir.parent
+            for p_cand in (df_dir / next_base, parent_dir / next_base):
+                p_body = _read_checked(p_cand, parent_dir)
+                if p_body and _has_drop(p_body):
+                    return True
+    return False
 
 
 def audit_dockerfile(file_path: str, source: str, audit_all: bool = False) -> List[Dict[str, Any]]:
@@ -303,6 +428,17 @@ def audit_dockerfile(file_path: str, source: str, audit_all: bool = False) -> Li
     final_has_non_root_user = _stage_chain_has_non_root_user(len(stages) - 1) if stages else _declares_non_root_user(instructions)
     if final_has_non_root_user:
         return []
+    # Check base image chain for guaranteed non-root images (e.g. nginx-unprivileged, :nonroot)
+    if not _stage_declares_explicit_root_user(final_stage):
+        _root_ref = final_from_ref
+        _seen_st = set()
+        _st_idx = len(stages) - 1 if stages else -1
+        while _root_ref in stage_by_alias and _st_idx not in _seen_st:
+            _seen_st.add(_st_idx)
+            _st_idx = stage_by_alias[_root_ref]
+            _root_ref = _effective_stage_from_ref(stages[_st_idx])
+        if _is_known_non_root_base_image(_root_ref):
+            return []
 
     # If the file path indicates testing, examples, or local CI infrastructure,
     # suppress generic missing non-root USER warnings unless audit_all is set
@@ -337,17 +473,19 @@ def audit_dockerfile(file_path: str, source: str, audit_all: bool = False) -> Li
             cmd_lines[-1] if cmd_lines else entrypoint_lines[-1]
         )
     )
+    _ep_drops = (not audit_all) and _entrypoint_script_drops_privileges(file_path, instructions, final_stage)
+    _ep_note = " (entrypoint script drops privileges; LOW confidence hardening note)" if _ep_drops else ""
     findings.append({
         "file": file_path,
         "line": max(1, min(run_line, total_lines)),
         "cwe": "CWE-250",
         "severity": "HIGH",
-        "confidence": "HIGH" if is_final_root_runtime else "MEDIUM",
+        "confidence": "LOW" if _ep_drops else ("HIGH" if is_final_root_runtime else "MEDIUM"),
         "category": "EXECUTION_WITH_UNNECESSARY_PRIVILEGES",
         "message": (
             "CWE-250: Container service runs as root; missing non-root USER instruction."
             " Add USER <non-root> before the run instruction so a container escape does"
-            " not inherit UID 0"
+            " not inherit UID 0" + _ep_note
         ),
     })
 
@@ -358,10 +496,11 @@ def audit_dockerfile(file_path: str, source: str, audit_all: bool = False) -> Li
             "line": max(1, min(entrypoint_lines[-1], total_lines)),
             "cwe": "CWE-269",
             "severity": "HIGH",
+            "confidence": "LOW" if _ep_drops else ("HIGH" if is_final_root_runtime else "MEDIUM"),
             "category": "IMPROPER_PRIVILEGE_MANAGEMENT",
             "message": (
                 "CWE-269: Container service runs as root; missing non-root USER instruction."
-                " The ENTRYPOINT executes with UID 0 because no USER instruction precedes it"
+                " The ENTRYPOINT executes with UID 0 because no USER instruction precedes it" + _ep_note
             ),
         })
 
