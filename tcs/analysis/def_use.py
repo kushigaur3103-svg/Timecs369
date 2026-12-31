@@ -23,9 +23,9 @@ KNOWN_SANITIZERS: Set[str] = {
     "shlex.quote",           # Shell argument quoting
     "html.escape",           # HTML entity encoding
     "urllib.parse.quote",    # URL percent-encoding
-    "os.path.abspath",       # Path normalization (removes ..)
-    "os.path.realpath",      # Symlink-resolving path normalization
-    "pathlib.Path.resolve",  # Modern pathlib path resolution
+    # NOTE: os.path.abspath / os.path.realpath / Path.resolve only normalize paths;
+    # they do NOT enforce directory containment (is_relative_to / commonpath), so
+    # treating them as sanitizers hides real CWE-22 path traversal bugs.
 }
 
 

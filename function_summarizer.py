@@ -316,8 +316,8 @@ class FunctionSummarizer:
             takes_receiver=takes_receiver,
         )
 
-        # Sanitizer heuristic
-        if any(san in name.lower() for san in KNOWN_SANITIZERS):
+        # Sanitizer heuristic (exact normalized leaf match — never substring)
+        if name.rsplit(".", 1)[-1].lower() in KNOWN_SANITIZERS:
             summary.is_sanitizer = True
 
         # A test assertion compares two values, so it owns no sink obligation and returns no tainted

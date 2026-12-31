@@ -1394,6 +1394,89 @@ def _nearest_source_for_finding(sources_by_id, edge, sink_location, sources_by_f
     return max(candidates, key=lambda src: src.location.line_start) if candidates else None
 
 
+_CONTEXT_FREE_HIGH_SOURCE_IDS = frozenset({
+    "INSECURE_CONFIGURATION",
+    "HARDCODED_CREDENTIAL",
+    "HARDCODED_CREDENTIAL_LEAK",
+    "HARDCODED_AWS_TOKEN",
+    "HARDCODED_PASSWORD_DEFAULT",
+    "HARDCODED_JWT_SECRET",
+    "HARDCODED_CREDENTIAL_IN_PAYLOAD",
+    "SENSITIVE_DATA_LOGGING",
+    "LOGGER_CREDENTIAL_LEAK",
+    "WEAK_PASSWORD_HASH",
+    "UNSALTED_PASSWORD_HASH",
+    "WEAK_HASH_NEW",
+    "WEAK_HASH_CONSTRUCTOR",
+    "WEAK_HASH_PASSWORD_USAGE",
+    "WEAK_CRYPTO_KEY_SIZE",
+    "INSUFFICIENT_KEY_SIZE",
+    "WEAK_SSL_PROTOCOL",
+    "PYOPENSSL_INSECURE_METHOD",
+    "CRYPTOGRAPHY_LEGACY_ALGO",
+    "INSECURE_CIPHER_MODE_ECB",
+    "WEAK_CIPHER_LEGACY",
+    "EMPTY_CIPHER_KEY",
+    "INSECURE_TEMP_FILE",
+    "INSECURE_FILE_PERMISSIONS",
+    "INSECURE_FILE_MODE_RESIDUAL",
+    "INSECURE_SOCKET_BINDING",
+    "INSECURE_INTERFACE_BINDING",
+    "ACTIVE_DEBUG_CODE",
+    "XML_ENTITY_EXPANSION",
+    "CLEARTEXT_SENSITIVE_STORAGE",
+    "CLEARTEXT_HTTP_TRANSMISSION",
+    "CLEARTEXT_AUTH_TRANSPORT",
+    "DEPRECATED_INSECURE_PROTOCOL",
+    "DEPRECATED_TLS_WRAPPER_API",
+    "UNVERIFIED_HTTPS_CONNECTION",
+    "SSL_CONTEXT_GLOBAL_OVERRIDE",
+    "DISABLED_SSL_VERIFICATION",
+    "DISABLED_TLS_VERIFICATION",
+    "SESSION_FIXATION",
+    "INSECURE_DESERIALIZATION",
+    "UNSAFE_DESERIALIZATION",
+    "UNSAFE_YAML_LOADER",
+    "UNSAFE_RUAMEL_YAML",
+    "UNSAFE_PICKLE_USAGE",
+    "MARSHAL_USAGE",
+    "UNRESTRICTED_FILE_UPLOAD",
+    "IMPROPER_PRIVILEGE_MANAGEMENT",
+    "IMPROPER_AUTHENTICATION",
+    "INSECURE_COOKIE_FLAGS",
+    "INSECURE_COOKIE_SECURE_FLAG",
+    "INSECURE_COOKIE_SAMESITE",
+    "CSRF_MISSING_PROTECTION",
+    "CSRF_EXEMPT_VIEW",
+    "FLASK_CSRF_DISABLED",
+    "UNVERIFIED_JWT_DECODE",
+    "PERMISSIVE_CORS_POLICY",
+    "TEMPLATE_AUTOESCAPE_DISABLED",
+    "INSECURE_JINJA_CONFIG",
+    "EMPTY_PASSWORD_POLICY",
+    "UNBOUNDED_RESOURCE_ALLOCATION",
+    "DIAGNOSTIC_INFO_EXPOSURE",
+})
+
+
+def _classify_finding_confidence(edge, sink, sources_by_id):
+    """Return ``(confidence, proof_kind)`` honestly separating proven flows from patterns."""
+    sink_type = sink.metadata.get("sink_type") or sink.metadata.get("category")
+    if sink_type in LOW_CONFIDENCE_SINK_TYPES:
+        return "LOW", "HEURISTIC_LOW"
+    if edge.kind != "CONFIRMED_DATA_FLOW":
+        return "MEDIUM", "POTENTIAL"
+    if edge.proof_graph is not None and getattr(edge.proof_graph, "nodes", None):
+        return "HIGH", "TAINT_PROOF"
+    source_id = str(getattr(edge, "source_id", "") or "")
+    src_node = sources_by_id.get(source_id)
+    if src_node is not None and getattr(src_node, "symbol", "") not in _GENERIC_SOURCE_SYMBOLS:
+        return "HIGH", "TAINT_PROOF"
+    if source_id in _CONTEXT_FREE_HIGH_SOURCE_IDS:
+        return "HIGH", "CONTEXT_FREE"
+    return "MEDIUM", "SYNTHETIC_PATTERN"
+
+
 def _findings_for(tracker, edges):
     sinks = {sink.id: sink for sink in tracker.sinks}
     sources = {src.id: src for src in tracker.sources}
@@ -1421,13 +1504,7 @@ def _findings_for(tracker, edges):
         # synthetic source id (`OS_COMMAND_EXECUTION`, `WEAK_HASH_ALGORITHM`) and still say
         # CONFIRMED, so this over-claims rather than under-claims: a `--min-confidence high`
         # run may show a pattern row, but it can never hide a traced flow behind a filter.
-        sink_type = sink.metadata.get("sink_type") or sink.metadata.get("category")
-        if sink_type in LOW_CONFIDENCE_SINK_TYPES:
-            confidence = "LOW"
-        elif edge.kind == "CONFIRMED_DATA_FLOW":
-            confidence = "HIGH"
-        else:
-            confidence = "MEDIUM"
+        confidence, proof_kind = _classify_finding_confidence(edge, sink, sources)
         location = sink.location
         file_path = location.file.replace("\\", "/")
         finding = {
@@ -1436,6 +1513,7 @@ def _findings_for(tracker, edges):
             "cwe": cwe,
             "severity": severity,
             "confidence": confidence,
+            "proof_kind": proof_kind,
             "category": sink.metadata.get("category") or (rule.category if rule else "Security"),
             "message": sink.metadata.get("message") or \
                 f"{cwe}: {sink.metadata.get('operation') or sanitize_symbol_display(sink.symbol)}",

@@ -61,9 +61,7 @@ CONTRACT_SANITIZERS: Set[str] = {
     "shlex.quote",           # Shell argument quoting
     "html.escape",           # HTML entity encoding
     "urllib.parse.quote",    # URL percent-encoding
-    "os.path.abspath",       # Path normalization
-    "os.path.realpath",      # Symlink-resolving path normalization
-    "pathlib.Path.resolve",  # Modern pathlib resolution
+    # NOTE: abspath/realpath/resolve alone do not enforce base-dir containment.
 }
 
 
