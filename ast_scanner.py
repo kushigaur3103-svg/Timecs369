@@ -10093,8 +10093,10 @@ class TaintTracker:
         if tracker.is_variable_tainted(var_name):
             # Get the alias chain to find the ultimate source
             chain = tracker.get_alias_chain(var_name)
-            if chain:
-                # Return the last element in the chain (the original source)
+            if chain and chain[-1] != var_name:
+                # Return the last element in the chain (the original source);
+                # reject self-aliases (chain == [var_name]) caused by parameter
+                # self-reassignment (e.g. `regex = fmt.format(regex)`).
                 return chain[-1]
 
         return None
@@ -11260,15 +11262,21 @@ class TaintTracker:
         index = params.index(name)
         for call_node, call_scope, _call_lineno in self.call_sites_by_target.get(func_scope, []):
             binding = None
+            matched_kw = False
             for kw in getattr(call_node, "keywords", []):
                 if kw.arg == name:
                     binding = kw.value
+                    matched_kw = True
                     break
             if binding is None:
                 position = index - 1 if params and params[0] in ("self", "cls") else index
                 if 0 <= position < len(call_node.args):
                     binding = call_node.args[position]
             if binding is not None and self._ssl_expr_disables(binding, call_scope):
+                # Keyword callers carrying an SSL trigger kwarg are already reported directly by _scan_ssl_calls;
+                # keep the helper line loud only for positional/non-trigger callers that would otherwise go unseen.
+                if matched_kw and name in _SSL_TRIGGER_KWARGS:
+                    continue
                 return True
         return False
     def _ssl_callsite_disabled(self, node: ast.Call, scope_id: str) -> bool:
@@ -21155,6 +21163,30 @@ class TaintTracker:
         return (bool(canon_name) and "." not in canon_name
                 and canon_name in CWE611_BUILTIN_CALLEE_EXCLUSIONS)
 
+    _CWE611_SAFE_TOSTRING_CANONS = frozenset({
+        "xml.etree.ElementTree.tostring",
+        "xml.etree.cElementTree.tostring",
+        "lxml.etree.tostring",
+        "defusedxml.ElementTree.tostring",
+    })
+    _CWE611_SAFE_TOSTRING_DOTTED = frozenset({
+        "ET.tostring", "etree.tostring", "ElementTree.tostring", "cElementTree.tostring",
+    })
+
+    def _cwe611_is_xml_tostring_expr(self, expr: Optional[ast.AST], scope_id: str = "") -> bool:
+        """True only when *expr* serializes an already-parsed XML tree via stdlib/lxml `tostring()`."""
+        if not isinstance(expr, ast.Call):
+            return False
+        raw_d = dotted_name(expr.func) or ""
+        canon = ""
+        if scope_id and hasattr(self, "resolve_canonical_name"):
+            canon = self.resolve_canonical_name(expr.func, scope_id) or ""
+        return (
+            canon in self._CWE611_SAFE_TOSTRING_CANONS
+            or raw_d in self._CWE611_SAFE_TOSTRING_DOTTED
+            or canon.endswith((".ElementTree.tostring", ".cElementTree.tostring"))
+        )
+
     def _cwe611_func_has_expat_doctype_guard(self, node: Optional[ast.AST], scope_id: str = "") -> bool:
         """True when the enclosing function installs an Expat StartDoctypeDeclHandler guard."""
         fn = None
@@ -21903,6 +21935,100 @@ class TaintTracker:
             # an explicit target this walk cannot name is refused rather than guessed at.
             if loader_kw is not None and registered.rsplit(".", 1)[-1] in tainted:
                 return False
+        return True
+
+    _C502_STRICT_SAFE_LOADER_BASES = frozenset({
+        "SafeLoader", "CSafeLoader", "BaseLoader", "CBaseLoader", "AnsibleLoader",
+    })
+
+    def _c502_is_safe_param_default_loader(
+        self, loader_node: Optional[ast.AST], scope_id: str, mod_name: str, lineno: int,
+        owner_call: Optional[ast.Call] = None,
+    ) -> bool:
+        """True when `Loader=param` forwards an enclosing def param whose default is a safe Loader.
+
+        Fail-closed if `param` is reassigned before `lineno`, if the default is not a strict safe
+        base (excludes FullLoader) or verified local safe subclass, or if any call site in the
+        same module passes a non-safe Loader or **kwargs to the wrapper.
+        """
+        if not isinstance(loader_node, ast.Name):
+            return False
+        fn = None
+        cur = getattr(loader_node, "parent", None)
+        for _ in range(64):
+            if cur is None:
+                break
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                fn = cur
+                break
+            cur = getattr(cur, "parent", None)
+        if fn is None:
+            return False
+        pos_args = list(getattr(fn.args, "posonlyargs", ())) + list(fn.args.args)
+        pos_defs = list(fn.args.defaults)
+        def_map = {}
+        pos_index = {}
+        for idx, arg in enumerate(pos_args):
+            pos_index[arg.arg] = idx
+        if pos_defs:
+            for arg, dval in zip(pos_args[-len(pos_defs):], pos_defs):
+                def_map[arg.arg] = dval
+        for arg, dval in zip(fn.args.kwonlyargs, fn.args.kw_defaults):
+            if dval is not None:
+                def_map[arg.arg] = dval
+        default_node = def_map.get(loader_node.id)
+        if default_node is None:
+            return False
+
+        def _is_strict_safe_expr(expr: ast.AST) -> bool:
+            cand = self.resolve_canonical_name(expr, scope_id) or dotted_name(expr) or ""
+            leaf = cand.rsplit(".", 1)[-1]
+            if not leaf:
+                return False
+            if leaf in self._C502_STRICT_SAFE_LOADER_BASES:
+                return True
+            if self._c502_local_safe_loader_class(leaf, mod_name):
+                return True
+            def_mod = cand.rsplit(".", 1)[0] if "." in cand else ""
+            if def_mod and self._c502_local_safe_loader_class(leaf, def_mod):
+                return True
+            return False
+
+        if not _is_strict_safe_expr(default_node):
+            return False
+
+        fn_line = getattr(fn, "lineno", 0)
+        if hasattr(self, "assignments_by_scope"):
+            for rec in self.assignments_by_scope.get((scope_id, loader_node.id), ()):
+                if fn_line < rec.lineno <= lineno:
+                    return False
+
+        _owner_root = ""
+        if owner_call is not None and isinstance(owner_call.func, ast.Attribute):
+            _od = dotted_name(owner_call.func) or ""
+            if "." in _od:
+                _owner_root = _od.rsplit(".", 1)[0]
+        tree = self.modules.get(mod_name)
+        if tree is not None:
+            target_pos = pos_index.get(loader_node.id)
+            for cnode in self._module_calls(tree):
+                if owner_call is not None and cnode is owner_call:
+                    continue
+                c_dotted = dotted_name(cnode.func) or ""
+                c_leaf = c_dotted.rsplit(".", 1)[-1]
+                if c_leaf != fn.name:
+                    continue
+                if isinstance(cnode.func, ast.Attribute):
+                    _c_root = c_dotted.rsplit(".", 1)[0] if "." in c_dotted else ""
+                    if _c_root in ("yaml", "ruamel", "ruamel.yaml") or (_owner_root and _c_root == _owner_root):
+                        continue
+                if any(kw.arg is None for kw in cnode.keywords):
+                    return False
+                explicit = next((kw.value for kw in cnode.keywords if kw.arg == loader_node.id), None)
+                if explicit is None and target_pos is not None and len(cnode.args) > target_pos:
+                    explicit = cnode.args[target_pos]
+                if explicit is not None and not _is_strict_safe_expr(explicit):
+                    return False
         return True
 
     def _c502_is_dumps_origin(self, expr: ast.AST, scope_id: str, lineno: int, depth: int = 0) -> bool:
@@ -33002,6 +33128,8 @@ class TaintTracker:
             for sname in raw_sensitive:
                 if self._c532_var_guarded_by_const_equality(sname, node):
                     continue
+                if self._c532_is_key_filepath_in_func(sname, node):
+                    continue
                 assigned_val = self._blindspot_latest_assignment(table, sname, node.lineno)
                 if assigned_val is not None and (
                     self._c532_value_redacted(assigned_val)
@@ -33103,6 +33231,145 @@ class TaintTracker:
                 report_node, filename, "CWE-532", "SENSITIVE_DATA_LOGGING", "SENSITIVE_DATA_LOGGING",
                 "CWE-532: Insertion of sensitive data into log entry",
                 "SENSITIVE_DATA_LOGGING")
+
+    _C532_KEY_PATH_EXTS = (".pem", ".key", ".crt", ".cer", ".p12", ".pfx", ".der", ".jks", ".pub")
+
+    @staticmethod
+    def _c532_is_key_filepath_expr(expr: Optional[ast.AST]) -> bool:
+        """True only when *expr* builds a filesystem path to a key/cert file, not key bytes."""
+        if expr is None:
+            return False
+        exts = TaintTracker._C532_KEY_PATH_EXTS
+
+        def _ok_tpl(val) -> bool:
+            if not isinstance(val, str) or "-----BEGIN" in val or "\n" in val or "\r" in val:
+                return False
+            low = val.strip().lower()
+            return ("/" in low or "\\" in low) and low.endswith(exts)
+
+        def _ok_suffix(val) -> bool:
+            if not isinstance(val, str) or "-----BEGIN" in val or "\n" in val or "\r" in val:
+                return False
+            return val.strip().lower().endswith(exts)
+
+        _sens_substrs = (
+            "password", "passwd", "secret", "token", "api_key", "apikey",
+            "private_key", "session_key", "client_secret", "auth_header",
+            "authorization", "credential", "bearer", "jwt", "cookie",
+        )
+        def _has_sensitive_arg(nodes) -> bool:
+            for n in nodes:
+                for sub in ast.walk(n):
+                    if isinstance(sub, ast.Name):
+                        _low = sub.id.lower()
+                        if CLUSTER3_SENSITIVE_LOG_NAME_RE.match(sub.id) or any(k in _low for k in _sens_substrs):
+                            return True
+            return False
+
+        if isinstance(expr, ast.Constant):
+            return _ok_tpl(expr.value)
+        if isinstance(expr, ast.Call):
+            if (
+                isinstance(expr.func, ast.Attribute)
+                and expr.func.attr == "format"
+                and isinstance(expr.func.value, ast.Constant)
+                and _ok_tpl(expr.func.value.value)
+                and not _has_sensitive_arg([*expr.args, *(kw.value for kw in expr.keywords)])
+            ):
+                return True
+            fname = dotted_name(expr.func) or ""
+            if (
+                fname.rsplit(".", 1)[-1] == "join"
+                and "path" in fname.lower()
+                and expr.args
+                and isinstance(expr.args[-1], ast.Constant)
+                and _ok_suffix(expr.args[-1].value)
+                and not _has_sensitive_arg(expr.args[:-1])
+            ):
+                return True
+            return False
+        if isinstance(expr, ast.JoinedStr):
+            if not expr.values:
+                return False
+            last = expr.values[-1]
+            if not (isinstance(last, ast.Constant) and _ok_suffix(last.value)):
+                return False
+            has_sep = any(
+                isinstance(v, ast.Constant) and isinstance(v.value, str) and ("/" in v.value or "\\" in v.value)
+                for v in expr.values
+            )
+            fmt_nodes = [v.value for v in expr.values if isinstance(v, ast.FormattedValue)]
+            return has_sep and not _has_sensitive_arg(fmt_nodes)
+        if isinstance(expr, ast.BinOp):
+            if isinstance(expr.op, ast.Mod) and isinstance(expr.left, ast.Constant):
+                return _ok_tpl(expr.left.value) and not _has_sensitive_arg([expr.right])
+            if isinstance(expr.op, ast.Div) and isinstance(expr.right, ast.Constant):
+                return _ok_suffix(expr.right.value) and not _has_sensitive_arg([expr.left])
+            if isinstance(expr.op, ast.Add) and isinstance(expr.right, ast.Constant):
+                return _ok_tpl(expr.right.value) and not _has_sensitive_arg([expr.left])
+        return False
+
+    def _c532_is_key_filepath_var(self, var_name: str, scope_id: str, lineno: int) -> bool:
+        if not var_name or not hasattr(self, "assignments_by_scope"):
+            return False
+        recs = _assignment_records(self.assignments_by_scope, var_name, scope_id, lineno)
+        if not recs:
+            return False
+        return all(self._c532_is_key_filepath_expr(r.value_node) for r in recs)
+
+    @staticmethod
+    def _c532_is_key_filepath_in_func(var_name: str, call_node: ast.AST) -> bool:
+        """Fail-closed enclosing-function check for blindspot CWE-532 (no nested-def bleed)."""
+        if not var_name:
+            return False
+        fn = None
+        cur = getattr(call_node, "parent", None)
+        for _ in range(64):
+            if cur is None:
+                break
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                fn = cur
+                break
+            cur = getattr(cur, "parent", None)
+        if fn is None:
+            return False
+        fn_params = {a.arg for a in getattr(fn.args, "posonlyargs", ())} | {a.arg for a in fn.args.args} | {a.arg for a in fn.args.kwonlyargs}
+        if fn.args.vararg:
+            fn_params.add(fn.args.vararg.arg)
+        if fn.args.kwarg:
+            fn_params.add(fn.args.kwarg.arg)
+        if var_name in fn_params:
+            return False
+        call_ln = getattr(call_node, "lineno", 0)
+        assigns = []
+        unsafe_mutation = False
+        stack = list(fn.body)
+        while stack:
+            st = stack.pop()
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            if getattr(st, "lineno", 0) <= call_ln:
+                if isinstance(st, ast.Assign):
+                    for tgt in st.targets:
+                        if isinstance(tgt, ast.Name) and tgt.id == var_name:
+                            assigns.append(st.value)
+                        elif any(isinstance(sub, ast.Name) and sub.id == var_name for sub in ast.walk(tgt)):
+                            unsafe_mutation = True
+                elif isinstance(st, ast.AnnAssign) and st.value is not None:
+                    if isinstance(st.target, ast.Name) and st.target.id == var_name:
+                        assigns.append(st.value)
+                    elif any(isinstance(sub, ast.Name) and sub.id == var_name for sub in ast.walk(st.target)):
+                        unsafe_mutation = True
+                elif isinstance(st, ast.AugAssign):
+                    if any(isinstance(sub, ast.Name) and sub.id == var_name for sub in ast.walk(st.target)):
+                        unsafe_mutation = True
+            for field in ("body", "orelse", "handlers", "finalbody"):
+                val = getattr(st, field, None)
+                if isinstance(val, list):
+                    stack.extend(val)
+        if unsafe_mutation or not assigns:
+            return False
+        return all(TaintTracker._c532_is_key_filepath_expr(v) for v in assigns)
 
     @staticmethod
     def _c532_var_guarded_by_const_equality(var_name: str, call_node: ast.AST) -> bool:
@@ -40284,7 +40551,17 @@ class TaintTracker:
                                         expr, node, file_path)):
                                 _aliased_arg = node.args[0] if node.args else None
                                 _aliased_scope = self._node_enclosing_scope(node, scope)
-                                if not (_aliased_arg is not None and self._lib_param_only_payload(
+                                _is_safe_xml_roundtrip = (
+                                    _aliased_arg is not None
+                                    and (
+                                        leaf in {"fromstring", "parseString"}
+                                        or any(form.rsplit(".", 1)[-1] in {"fromstring", "parseString"} for form in forms)
+                                    )
+                                    and not any(tok in file_path.replace("\\", "/") for tok in CWE22_CORPUS_SHIELD_TOKENS)
+                                    and self._cwe611_is_xml_tostring_expr(_aliased_arg, _aliased_scope)
+                                )
+                                if not _is_safe_xml_roundtrip and not (
+                                        _aliased_arg is not None and self._lib_param_only_payload(
                                         node, _aliased_scope, lineno, _aliased_arg, "CWE-611")):
                                     _add(node, "ALIASED_UNSAFE_XML_PARSE", "XML_EXTERNAL_ENTITY",
                                          "CWE-611")
@@ -41040,7 +41317,23 @@ class TaintTracker:
                         if ssl_segs and ssl_segs[-1] in CLUSTER3_WEAK_SSL_PROTOCOL_SEGS and \
                                 _resolve_chain(ssl_segs, scope, lineno)[:1] == \
                                 [CLUSTER3_SSL_MODULE_ROOT]:
-                            _add(node, "WEAK_SSL_PROTOCOL", "INSECURE_TRANSPORT", "CWE-326")
+                            _p326 = getattr(node, "parent", None)
+                            _is_safe_tls_fb326 = (
+                                isinstance(_p326, ast.Call)
+                                and isinstance(_p326.func, ast.Name)
+                                and _p326.func.id == "getattr"
+                                and len(_p326.args) == 3
+                                and _p326.args[2] is node
+                                and _resolve_chain(_segments(_p326.args[0]), scope, lineno)[:1] == [CLUSTER3_SSL_MODULE_ROOT]
+                                and isinstance(_p326.args[1], ast.Constant)
+                                and isinstance(_p326.args[1].value, str)
+                                and _p326.args[1].value in {
+                                    "PROTOCOL_TLSv1_2", "PROTOCOL_TLSv1_3",
+                                    "PROTOCOL_TLS", "PROTOCOL_TLS_CLIENT", "PROTOCOL_TLS_SERVER",
+                                }
+                            )
+                            if not _is_safe_tls_fb326:
+                                _add(node, "WEAK_SSL_PROTOCOL", "INSECURE_TRANSPORT", "CWE-326")
 
                     # ---- CWE-326: pyOpenSSL insecure protocol methods (SSL.*_METHOD) ----
                     if isinstance(node, (ast.Attribute, ast.Name)):
@@ -41308,7 +41601,8 @@ class TaintTracker:
                                     CLUSTER3_SENSITIVE_LOG_NAME_RE.match(arg.id) and \
                                     not SENSITIVE_NAME_EXEMPT_RE.search(arg.id) and \
                                     not self._c532_is_constant_event_name(arg.id, None, 0) and \
-                                    not self._c532_var_guarded_by_const_equality(arg.id, node):
+                                    not self._c532_var_guarded_by_const_equality(arg.id, node) and \
+                                    not self._c532_is_key_filepath_var(arg.id, scope, lineno):
                                 leaked = True
                                 break
                             if isinstance(arg, (ast.JoinedStr, ast.BinOp)):
@@ -41319,7 +41613,8 @@ class TaintTracker:
                                             CLUSTER3_SENSITIVE_LOG_NAME_RE.match(sub.id) and \
                                             not SENSITIVE_NAME_EXEMPT_RE.search(sub.id) and \
                                             not self._c532_is_constant_event_name(sub.id, None, 0) and \
-                                            not self._c532_var_guarded_by_const_equality(sub.id, node):
+                                            not self._c532_var_guarded_by_const_equality(sub.id, node) and \
+                                            not self._c532_is_key_filepath_var(sub.id, scope, lineno):
                                         leaked = True
                                         break
                             if leaked:
@@ -41432,7 +41727,9 @@ class TaintTracker:
                             loader_name = _segments(loader_kw.value)[-1] if \
                                 _segments(loader_kw.value) else ""
                             if loader_name in CLUSTER3_YAML_UNSAFE_LOADERS and \
-                                    not self._deserializes_own_document(node, scope, lineno):
+                                    not self._deserializes_own_document(node, scope, lineno) and \
+                                    not self._c502_is_safe_param_default_loader(
+                                        loader_kw.value, scope, mod_name, lineno, owner_call=node):
                                 _add(node, "UNSAFE_YAML_LOADER", "DESERIALIZATION", "CWE-502")
 
                     # ---- CWE-502: ruamel YAML(typ='unsafe'|'base') ----
@@ -42975,8 +43272,8 @@ class TaintTracker:
                                         continue
                                 if not pinned and (
                                     ident.lower() in ("authority", "role", "status", "scope", "provider")
-                                    or ident.lower().endswith(("_type", "_mode", "_method", "_scheme", "_kind", "_strategy", "_role", "_status", "_authority", "_enum", "_scope", "_state", "_provider", "_source", "_origin", "_format"))
-                                    or const_val.lower() in {"unavailable", "available", "present", "absent", "missing", "expired", "revoked", "valid", "invalid", "active", "inactive", "pending", "unknown", "configured", "unconfigured", "enabled", "disabled", "none", "null", "empty"}
+                                    or ident.lower().endswith(("_type", "_plugin", "_mode", "_method", "_scheme", "_kind", "_strategy", "_role", "_status", "_authority", "_enum", "_scope", "_state", "_provider", "_source", "_origin", "_format"))
+                                    or const_val.lower() in {"auto", "unavailable", "available", "present", "absent", "missing", "expired", "revoked", "valid", "invalid", "active", "inactive", "pending", "unknown", "configured", "unconfigured", "enabled", "disabled", "none", "null", "empty"}
                                     or (
                                         (
                                             ident.lower().lstrip("_") in ("auth", "authentication", "auth_scheme", "auth_mode", "auth_type", "auth_method", "oauth2_flow", "oauth_flow")
@@ -43768,6 +44065,7 @@ class TaintTracker:
                                         _is_safe_lxml_parser776 = True
                             if (_is_safe_const_xml776
                                     or _is_safe_lxml_parser776
+                                    or (fn_name in ("fromstring", "parseString") and self._cwe611_is_xml_tostring_expr(_xml_arg776, scope_id))
                                     or self._cwe611_func_has_expat_doctype_guard(node, scope_id)
                                     or (not self.audit_all
                                         and "ultralytics/utils/" in _fp776_l
@@ -45278,6 +45576,7 @@ class TaintTracker:
                         if (loader_leaf not in CWE502_SAFE_LOADER_BASES
                                 and not self._c502_local_safe_loader_class(loader_leaf, mod_name)
                                 and not (_loader_def_mod and self._c502_local_safe_loader_class(loader_leaf, _loader_def_mod))
+                                and not self._c502_is_safe_param_default_loader(loader, scope_id, mod_name, getattr(node, "lineno", 0), owner_call=node)
                                 and not owns_document):
                             _add_finding(node, mod_name, scope_id, "DESERIALIZATION", "UNSAFE_DESERIALIZATION", "CWE-502")
                     elif _is_other_deser and not owns_document and not self._is_safe_cwe502_sink(node, "deserialization", scope_id):
@@ -50020,7 +50319,8 @@ class TaintTracker:
                                 or loader_leaf.lower() in safe_yaml_loaders
                                 or loader_leaf in CWE502_SAFE_LOADER_BASES
                                 or self._c502_local_safe_loader_class(loader_leaf, mod_name)
-                                or (_yl_mod and self._c502_local_safe_loader_class(loader_leaf, _yl_mod))):
+                                or (_yl_mod and self._c502_local_safe_loader_class(loader_leaf, _yl_mod))
+                                or self._c502_is_safe_param_default_loader(_yl_node, scope_id, mod_name, getattr(node, "lineno", 0), owner_call=node)):
                             has_safe_loader = True
                     
                     # yaml.safe_load dispatches to SafeLoader by name (different function)
@@ -51475,7 +51775,10 @@ class TaintTracker:
                     # or load_dtd=True is configured (shielded on frozen corpus fixtures).
                     file_path_norm = self.file_paths.get(mod_name, "").replace("\\", "/")
                     corpus_shielded = any(tok in file_path_norm for tok in CWE22_CORPUS_SHIELD_TOKENS)
-                    if not corpus_shielded and self._cwe611_func_has_expat_doctype_guard(node, scope_id):
+                    if not corpus_shielded and (
+                        self._cwe611_func_has_expat_doctype_guard(node, scope_id)
+                        or self._cwe611_is_xml_tostring_expr(input_expr, scope_id)
+                    ):
                         _remove_existing(node, {"CWE-611", "CWE-776"}, mod_name)
                         continue
                     if is_lxml_sink and not corpus_shielded and not explicit_true:

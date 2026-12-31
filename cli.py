@@ -1147,6 +1147,19 @@ def _family_message(family, primary, members_by_cwe):
     return f"{primary}: {operation}{suffix}"
 
 
+_PROOF_KIND_RANK = {"TAINT_PROOF": 4, "CONTEXT_FREE": 3, "SYNTHETIC_PATTERN": 2, "POTENTIAL": 1, "HEURISTIC_LOW": 0}
+
+
+def _best_confidence_member(group):
+    return max(
+        group,
+        key=lambda m: (
+            CONFIDENCE_ORDER.get(m.get("confidence", "MEDIUM"), 0),
+            _PROOF_KIND_RANK.get(m.get("proof_kind"), -1),
+        ),
+    )
+
+
 def _consolidate_family(family, group):
     members_by_cwe = {}
     for finding in group:
@@ -1154,10 +1167,11 @@ def _consolidate_family(family, group):
     priority = FAMILY_PRIORITY[family]
     primary = next(cwe for cwe in priority if cwe in members_by_cwe)
     representative = members_by_cwe[primary][0]
+    best_conf = _best_confidence_member(group)
     consolidated = []
     for cwe in priority:
         consolidated.extend(member for member in members_by_cwe.get(cwe, []) if member is not representative)
-    return {
+    merged = {
         **representative,
         "cwe": primary,
         "line": min(member["line"] for member in group),
@@ -1165,13 +1179,15 @@ def _consolidate_family(family, group):
             (member["severity"] for member in group),
             key=lambda value: SEVERITY_RANK.get(value, 0),
         ),
-        "confidence": max(
-            (member.get("confidence", "MEDIUM") for member in group),
-            key=lambda value: CONFIDENCE_ORDER.get(value, 0),
-        ),
+        "confidence": best_conf.get("confidence", "MEDIUM"),
         "message": _family_message(family, primary, members_by_cwe),
         "consolidated_from": [f"{member['cwe']}@{member['line']}" for member in consolidated],
     }
+    if best_conf.get("proof_kind") is not None:
+        merged["proof_kind"] = best_conf["proof_kind"]
+    else:
+        merged.pop("proof_kind", None)
+    return merged
 
 
 def _norm_dedup_path(path_text):
@@ -1200,7 +1216,12 @@ def _merge_exact_site(group):
     merged = dict(best)
     merged["file"] = _norm_dedup_path(merged.get("file", ""))
     merged["severity"] = max((m.get("severity", "LOW") for m in group), key=lambda v: SEVERITY_RANK.get(v, 0))
-    merged["confidence"] = max((m.get("confidence", "MEDIUM") for m in group), key=lambda v: CONFIDENCE_ORDER.get(v, 0))
+    _best_c = _best_confidence_member(group)
+    merged["confidence"] = _best_c.get("confidence", "MEDIUM")
+    if _best_c.get("proof_kind") is not None:
+        merged["proof_kind"] = _best_c["proof_kind"]
+    else:
+        merged.pop("proof_kind", None)
     for member in group:
         if not merged.get("proof_graph") and member.get("proof_graph"):
             merged["proof_graph"] = member["proof_graph"]
