@@ -427,7 +427,7 @@ def check_enterprise_regression() -> bool:
     suite = unittest.defaultTestLoader.loadTestsFromName(
         "tests.test_enterprise_cwe_dedup_and_secrets"
     )
-    result = unittest.TextTestRunner(verbosity=1).run(suite)
+    result = unittest.TextTestRunner(verbosity=1, stream=sys.stdout).run(suite)
     if not result.wasSuccessful():
         raise AssertionError(
             f"Enterprise regression suite failed: {len(result.failures)} failures, "

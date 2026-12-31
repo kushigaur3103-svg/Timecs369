@@ -90,6 +90,21 @@ class TestV533UniversalGates(unittest.TestCase):
         real_multi = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END PRIVATE KEY-----\n"
         self.assertEqual(len(scan_text(real_multi, "server.key")), 1)
 
+        # Multi-line `# ...` comment header followed by real body line MUST stay loud.
+        real_comment_multi = (
+            "-----BEGIN PRIVATE KEY----- # ...\n"
+            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n"
+            "-----END PRIVATE KEY-----\n"
+        )
+        self.assertEqual(len(scan_text(real_comment_multi, "server.py")), 1)
+
+        # Placeholder followed by a real key on the same JSON line must still report the real key.
+        placeholder_then_real = (
+            '{"doc": "-----BEGIN PRIVATE KEY-----\\n...\\n", '
+            '"real": "-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\\n-----END PRIVATE KEY-----"}'
+        )
+        self.assertEqual(len(scan_text(placeholder_then_real, "mixed.json")), 1)
+
     def test_cli_confidence_truth_gate(self):
         def mk_sink(cat="SQL_INJECTION"):
             return SimpleNamespace(metadata={"sink_type": cat, "category": cat})

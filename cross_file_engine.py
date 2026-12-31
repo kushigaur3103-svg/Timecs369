@@ -17,7 +17,15 @@ from pathlib import Path
 from typing import Dict, List, NamedTuple, Optional, Set
 
 from symbol_indexer import GlobalSymbolIndex
-from function_summarizer import KNOWN_SANITIZERS, FunctionSummarizer, FunctionSummary, ParamSinkEdge, expr_is_boolean_valued
+from function_summarizer import (
+    KNOWN_SANITIZERS,
+    KNOWN_SINKS,
+    FunctionSummarizer,
+    FunctionSummary,
+    ParamSinkEdge,
+    expr_is_boolean_valued,
+    sanitizer_cwes_for_call,
+)
 
 
 # Common web entrypoint sources
@@ -467,6 +475,19 @@ def _deco_facts(decorator: ast.AST) -> DecoFacts:
     return DecoFacts(label, is_call, bare, kind, sys.intern(name), sys.intern(prefix), bare_inner)
 
 
+def _callee_dotted(func: ast.AST) -> str:
+    """Full dotted callee name (e.g. `shlex.quote`, `html.escape`), '' when unsupported."""
+    parts: List[str] = []
+    cur = func
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        return ".".join(reversed(parts))
+    return ""
+
+
 def _wrapper_shape(node: ast.FunctionDef | ast.AsyncFunctionDef) -> Optional[WrapperShape]:
     """Precompute the decorator-wrapper result `_wrapper_sanitized_slots` used to walk for."""
     wrapper = None
@@ -491,7 +512,7 @@ def _wrapper_shape(node: ast.FunctionDef | ast.AsyncFunctionDef) -> Optional[Wra
     fargs = tuple(
         (tuple(sorted(sys.intern(name) for name in _name_uses(argument))),
          isinstance(argument, ast.Call),
-         sys.intern(_callee_tail(argument.func)) if isinstance(argument, ast.Call) else "")
+         sys.intern(_callee_dotted(argument.func)) if isinstance(argument, ast.Call) else "")
         for argument in forwarded.args
     )
     return WrapperShape(True, wrapper_params, len(forwarded.args), fargs)
@@ -1090,7 +1111,7 @@ class CrossFileTaintEngine:
                 continue
             # A slot the callee's decorator sanitises carries no sink obligation, so it must
             # not lift either; otherwise the same leak would reappear one layer further out.
-            neutralized = self._decorator_sanitized_params(callee_mod, callee_summary)
+            neutralized_cwes = self._decorator_sanitized_param_cwes(callee_mod, callee_summary)
 
             for arg_idx, arg_name in sorted(
                 self._bind_site_args(
@@ -1099,8 +1120,6 @@ class CrossFileTaintEngine:
                     self._receiver_offset_site(caller_mod, call, callee_summary, receivers),
                 ).items()
             ):
-                if arg_idx in neutralized:
-                    continue
                 # Only a bare name forwards a parameter; the AST walk this replaces tested
                 # isinstance(arg, ast.Name) for exactly the same reason.
                 if arg_name is None:
@@ -1109,8 +1128,11 @@ class CrossFileTaintEngine:
                 if caller_param_idx is None:
                     continue
 
+                arg_san_cwes = neutralized_cwes.get(arg_idx, frozenset())
                 for edge in callee_summary.param_sinks:
                     if edge.param_idx != arg_idx:
+                        continue
+                    if edge.sink_cwe in arg_san_cwes:
                         continue
                     key = (caller_param_idx, edge.sink_cwe, edge.sink_name, edge.lineno)
                     if key in known:
@@ -1403,7 +1425,7 @@ class CrossFileTaintEngine:
             # receiver map is skipped with it: the Assign branch is its only reader here.
             return sites
         assigned: Set[str] = set()
-        sanitized: Set[str] = set()
+        sanitized_cwes_by_var: dict[str, frozenset[str]] = {}
         # One walk of the body for both loops instead of the two the same nodes used to pay.
         own_assigns, productive = _record_productive(func_node)
         receivers = self._instance_bindings(mod_name, caller_func, func_node, own_assigns=own_assigns)
@@ -1411,22 +1433,38 @@ class CrossFileTaintEngine:
         for node in productive:
             if isinstance(node, ast.Assign):
                 summary = self._resolve_call_summary(mod_name, node.value, receivers)
-                neutralized = bool(summary and summary.is_sanitizer)
+                neut_cwes = (
+                    summary.sanitized_cwes
+                    if (summary and summary.is_sanitizer)
+                    else frozenset()
+                )
                 for target in node.targets:
                     if isinstance(target, ast.Name):
                         assigned.add(target.id)
-                        if neutralized:
-                            sanitized.add(target.id)
+                        if neut_cwes:
+                            sanitized_cwes_by_var[target.id] = neut_cwes
                         else:
-                            sanitized.discard(target.id)
+                            sanitized_cwes_by_var.pop(target.id, None)
 
             elif isinstance(node, ast.Call):
+                sink_cwe = KNOWN_SINKS.get(_callee_tail(node.func))
+                if sink_cwe:
+                    sink_cwes = {sink_cwe}
+                else:
+                    callee_sum = self._resolve_call_summary(mod_name, node, receivers)
+                    sink_cwes = {e.sink_cwe for e in callee_sum.param_sinks} if (callee_sum and callee_sum.param_sinks) else set()
+                if not sink_cwes:
+                    continue
                 relevant = {
                     n.id
                     for n in ast.walk(node)
                     if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in assigned
                 }
-                if relevant and relevant <= sanitized:
+                if relevant and all(
+                    c in sanitized_cwes_by_var.get(v, frozenset())
+                    for c in sink_cwes
+                    for v in relevant
+                ):
                     sites.add((file_key, node.lineno))
 
         return sites
@@ -1516,6 +1554,12 @@ class CrossFileTaintEngine:
     ) -> None:
         # Step A: Identify tainted variables inside caller function
         tainted_vars: set[str] = set()
+        sanitized_by_var: dict[str, frozenset[str]] = {}
+        caller_local_imports: dict[str, tuple[str, str]] = {}
+        _cmod_idx = self.indexer.modules.get(caller_mod)
+        if _cmod_idx is not None:
+            for _lk, _bd in _cmod_idx.imports.items():
+                caller_local_imports[_lk] = (_bd.source_module, _bd.imported_name or _lk)
 
         # Check function parameters (e.g. 'request')
         for arg in func_node.args.args:
@@ -1545,21 +1589,42 @@ class CrossFileTaintEngine:
                     # Contract-aware propagation: a resolved callee summary is authoritative
                     # for whether its return value carries the taint of an argument.
                     summary = self._resolve_call_summary(caller_mod, stmt.value, receivers)
+                    assigned_san_cwes: frozenset[str] = frozenset()
                     if summary is not None:
-                        if summary.is_sanitizer:
-                            is_derived = False
+                        if summary.is_sanitizer and summary.sanitized_cwes:
+                            is_derived = self._returns_tainted_arg(
+                                stmt.value, summary.params,
+                                set(range(len(summary.params))), tainted_vars,
+                                self._receiver_offset(caller_mod, stmt.value, summary, receivers),
+                            ) or self._cfe_expr_has_taint(stmt.value, tainted_vars, TAINT_SOURCE_PATTERNS, check_sources=True)
+                            assigned_san_cwes = summary.sanitized_cwes
+                        elif summary.is_sanitizer:
+                            # Conservative: sanitizer name with empty CWE coverage cannot suppress sinks.
+                            is_derived = self._cfe_expr_has_taint(stmt.value, tainted_vars, TAINT_SOURCE_PATTERNS, check_sources=False)
                         else:
                             is_derived = self._returns_tainted_arg(
                                 stmt.value, summary.params, summary.tainted_returns, tainted_vars,
                                 self._receiver_offset(caller_mod, stmt.value, summary, receivers),
                             )
                     else:
+                        if isinstance(stmt.value, ast.Call):
+                            assigned_san_cwes = sanitizer_cwes_for_call(
+                                _callee_dotted(stmt.value.func), caller_local_imports
+                            )
                         is_derived = self._cfe_expr_has_taint(stmt.value, tainted_vars, TAINT_SOURCE_PATTERNS, check_sources=False)
 
                 if is_source or is_derived:
                     for target in stmt.targets:
                         if isinstance(target, ast.Name):
                             tainted_vars.add(target.id)
+                            if assigned_san_cwes:
+                                sanitized_by_var[target.id] = assigned_san_cwes
+                            else:
+                                sanitized_by_var.pop(target.id, None)
+                else:
+                    for target in stmt.targets:
+                        if isinstance(target, ast.Name):
+                            sanitized_by_var.pop(target.id, None)
 
             # Step B: Check external calls in this statement
             for call_node in ast.walk(stmt):
@@ -1572,6 +1637,7 @@ class CrossFileTaintEngine:
                     call_node,
                     tainted_vars,
                     receivers,
+                    sanitized_by_var=sanitized_by_var,
                 )
                 for callee_mod, summary, dispatch_call in self._resolve_event_emission(
                     caller_mod, call_node
@@ -1585,6 +1651,7 @@ class CrossFileTaintEngine:
                         summary,
                         tainted_vars,
                         receivers,
+                        sanitized_by_var=sanitized_by_var,
                     )
 
     def _bind_call_args(
@@ -1822,24 +1889,16 @@ class CrossFileTaintEngine:
         self._ensure_symbol_tables()
         return self._mod_import_aliases.get(caller_mod, {}).get(name)
 
-    def _decorator_sanitized_params(self, callee_mod: str, summary: FunctionSummary) -> Set[int]:
-        """Parameter indices that a validating decorator neutralises before the body runs.
-
-        ``@validated def view(record_id)`` whose wrapper calls ``func(int(record_id))`` can
-        never observe a raw value in that slot, so a tainted argument there is not injectable
-        and the call site must not be reported. Only one shape is trusted, because it is the
-        only one that is provable: the decorator declares a nested wrapper, that wrapper takes
-        the decorated function's parameters positionally without ``*args``/``**kwargs``, and
-        its call to the wrapped function passes, per position, either the parameter untouched
-        or a known sanitizer applied to exactly that parameter. A passthrough decorator
-        therefore stays transparent, which is what keeps a timed or logged sink reportable.
-        """
+    def _decorator_sanitized_param_cwes(
+        self, callee_mod: str, summary: FunctionSummary
+    ) -> Dict[int, frozenset[str]]:
+        """Map parameter index -> exact CWEs neutralized by validating decorators."""
         key = (callee_mod, summary.qualname)
         cached = self._decorator_slots.get(key)
-        if cached is not None:
+        if cached is not None and isinstance(cached, dict):
             return cached
 
-        sanitized: Set[int] = set()
+        sanitized: Dict[int, frozenset[str]] = {}
         facts = self.module_facts.get(callee_mod)
         func = facts.funcs.get(summary.qualname) if facts is not None else None
         if func is not None and summary.params:
@@ -1857,26 +1916,49 @@ class CrossFileTaintEngine:
                               if definition_facts is not None else None)
                 if definition is None or definition.wrapper is None:
                     continue
-                sanitized |= self._wrapper_slots(definition.wrapper, summary.params)
+                dec_imports: dict[str, tuple[str, str]] = {}
+                dec_mod_idx = self.indexer.modules.get(decorator_mod)
+                if dec_mod_idx is not None:
+                    for _lk, _bd in dec_mod_idx.imports.items():
+                        dec_imports[_lk] = (_bd.source_module, _bd.imported_name or _lk)
+                for idx, cwes in self._wrapper_slot_cwes(
+                    definition.wrapper, summary.params, dec_imports
+                ).items():
+                    sanitized[idx] = sanitized.get(idx, frozenset()) | cwes
         self._decorator_slots[key] = sanitized
         return sanitized
+
+    def _decorator_sanitized_params(self, callee_mod: str, summary: FunctionSummary) -> Set[int]:
+        """Parameter indices that a validating decorator neutralises before the body runs."""
+        return set(self._decorator_sanitized_param_cwes(callee_mod, summary).keys())
+
+    @staticmethod
+    def _wrapper_slot_cwes(
+        shape: WrapperShape,
+        decorated_params: List[str],
+        local_imports: Optional[dict[str, tuple[str, str]]] = None,
+    ) -> Dict[int, frozenset[str]]:
+        """Slots the decorator's wrapper rebuilds through a sanitizer -> neutralized CWEs."""
+        if not shape.ok:
+            return {}
+        if len(shape.wparams) != len(decorated_params):
+            return {}
+        if shape.flen != len(decorated_params):
+            return {}
+        slots: Dict[int, frozenset[str]] = {}
+        for index, (used, is_call, callee_name) in enumerate(shape.fargs):
+            if set(used) - {shape.wparams[index]}:
+                continue
+            if is_call:
+                cwes = sanitizer_cwes_for_call(callee_name, local_imports)
+                if cwes:
+                    slots[index] = cwes
+        return slots
 
     @staticmethod
     def _wrapper_slots(shape: WrapperShape, decorated_params: List[str]) -> Set[int]:
         """Slots the decorator's wrapper rebuilds through a sanitizer before calling through."""
-        if not shape.ok:
-            return set()
-        if len(shape.wparams) != len(decorated_params):
-            return set()
-        if shape.flen != len(decorated_params):
-            return set()
-        slots: Set[int] = set()
-        for index, (used, is_call, tail) in enumerate(shape.fargs):
-            if set(used) - {shape.wparams[index]}:
-                continue
-            if is_call and tail in KNOWN_SANITIZERS:
-                slots.add(index)
-        return slots
+        return set(CrossFileTaintEngine._wrapper_slot_cwes(shape, decorated_params).keys())
 
     def _class_of_name(self, name: str, caller_mod: str) -> Optional[tuple[str, str]]:
         """(class name, defining module) when `name` resolves to an indexed class."""
@@ -1978,6 +2060,7 @@ class CrossFileTaintEngine:
         call: ast.Call,
         tainted_vars: set[str],
         receivers: Dict[str, tuple[str, str]],
+        sanitized_by_var: Optional[Dict[str, frozenset[str]]] = None,
     ) -> None:
         # Resolve callee symbol and contract (module-level call or class instance method)
         resolved = self._resolve_call_contract(caller_mod, call, receivers)
@@ -1985,7 +2068,8 @@ class CrossFileTaintEngine:
             return
         callee_mod, summary = resolved
         self._emit_contract_findings(caller_mod, caller_file, caller_func_name, call,
-                                     callee_mod, summary, tainted_vars, receivers)
+                                     callee_mod, summary, tainted_vars, receivers,
+                                     sanitized_by_var=sanitized_by_var)
 
     def _emit_contract_findings(
         self,
@@ -1997,6 +2081,7 @@ class CrossFileTaintEngine:
         summary: FunctionSummary,
         tainted_vars: set[str],
         receivers: Dict[str, tuple[str, str]],
+        sanitized_by_var: Optional[Dict[str, frozenset[str]]] = None,
     ) -> None:
         """Report every sink the callee reaches from an argument the caller passed tainted.
 
@@ -2007,20 +2092,35 @@ class CrossFileTaintEngine:
             return
         sink_param_indices = {sink.param_idx for sink in summary.param_sinks}
         # Check if caller passed tainted arguments into callee's sink parameters
-        neutralized = self._decorator_sanitized_params(callee_mod, summary)
+        neutralized_cwes = self._decorator_sanitized_param_cwes(callee_mod, summary)
         for arg_idx, arg in sorted(
             self._bind_call_args(call, summary.params, self._receiver_offset(caller_mod, call, summary, receivers)).items()
         ):
-            if arg_idx not in sink_param_indices or arg_idx in neutralized:
+            if arg_idx not in sink_param_indices:
                 continue
             if isinstance(arg, ast.Constant):
                 continue
             is_tainted_arg = self._cfe_expr_has_taint(arg, tainted_vars, TAINT_SOURCE_PATTERNS, check_sources=True)
 
             if is_tainted_arg:
+                dec_cwes = neutralized_cwes.get(arg_idx, frozenset())
+                arg_tainted_vars = (
+                    {n.id for n in ast.walk(arg) if isinstance(n, ast.Name) and n.id in tainted_vars}
+                    if sanitized_by_var
+                    else set()
+                )
                 # Check target sinks
                 for sink in summary.param_sinks:
                     if sink.param_idx != arg_idx:
+                        continue
+                    if sink.sink_cwe in dec_cwes:
+                        continue
+                    if (
+                        sanitized_by_var
+                        and arg_tainted_vars
+                        and all(sink.sink_cwe in sanitized_by_var.get(v, frozenset()) for v in arg_tainted_vars)
+                        and not self._cfe_expr_has_taint(arg, set(), TAINT_SOURCE_PATTERNS, check_sources=True)
+                    ):
                         continue
 
                     trace_key = (callee_mod, summary.qualname, sink.param_idx,
