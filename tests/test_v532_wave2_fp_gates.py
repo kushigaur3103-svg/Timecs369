@@ -404,5 +404,261 @@ class TestWave2Audit60xFixes(unittest.TestCase):
         self.assertFalse(_is_truncated_pem_doc_example(line, second, end2, ()))
 
 
+
+class TestSaltStackFPBatch1(unittest.TestCase):
+    def test_cwe326_getattr_tls12_fallback_vs_direct_tlsv1(self):
+        import tempfile
+        from pathlib import Path
+        from ast_scanner import TaintTracker
+
+        src = "\n".join([
+            "import ssl",
+            "def safe_fb():",
+            "    return getattr(ssl, 'PROTOCOL_TLSv1_2', ssl.PROTOCOL_TLSv1)  # FP",
+            "def bad_ctx():",
+            "    return ssl.SSLContext(ssl.PROTOCOL_TLSv1)  # TP",
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / "tls_app.py"
+            fp.write_text(src, encoding="utf-8")
+            tr = TaintTracker(files={str(fp): src}, audit_all=False)
+            _, sinks, edges = tr.analyze()
+            smap = {s.id: s for s in sinks}
+            lines = {smap[e.target_id].location.line_start for e in edges if e.target_id in smap and smap[e.target_id].metadata.get("cwe") == "CWE-326"}
+        self.assertNotIn(3, lines)
+        self.assertIn(5, lines)
+
+    def test_cwe287_auth_plugin_name_vs_password_compare(self):
+        import tempfile
+        from pathlib import Path
+        from ast_scanner import TaintTracker
+
+        src = "\n".join([
+            "def pick_plugin(auth_plugin):",
+            "    if auth_plugin == 'mysql_native_password':  # FP",
+            "        return True",
+            "    return False",
+            "def bad_login(password):",
+            "    if password == 'supersecret':  # TP",
+            "        return True",
+            "    return False",
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / "auth_app.py"
+            fp.write_text(src, encoding="utf-8")
+            tr = TaintTracker(files={str(fp): src}, audit_all=False)
+            _, sinks, edges = tr.analyze()
+            smap = {s.id: s for s in sinks}
+            lines = {smap[e.target_id].location.line_start for e in edges if e.target_id in smap and smap[e.target_id].metadata.get("cwe") == "CWE-287"}
+        self.assertNotIn(2, lines)
+        self.assertIn(6, lines)
+
+    def test_cli_consolidate_keeps_confidence_and_proof_kind_paired(self):
+        import cli
+
+        group = [
+            {"cwe": "CWE-611", "file": "a.py", "line": 10, "severity": "HIGH", "confidence": "MEDIUM", "proof_kind": "SYNTHETIC_PATTERN", "message": "x"},
+            {"cwe": "CWE-776", "file": "a.py", "line": 10, "severity": "MEDIUM", "confidence": "HIGH", "proof_kind": "CONTEXT_FREE", "message": "y"},
+        ]
+        out = cli.consolidate_findings(group)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["cwe"], "CWE-611")
+        self.assertEqual(out[0]["confidence"], "HIGH")
+        self.assertEqual(out[0]["proof_kind"], "CONTEXT_FREE")
+
+
+
+class TestSaltStackFPBatch2(unittest.TestCase):
+    def _edge_lines(self, src: str, filename: str, cwe: str) -> set[int]:
+        import tempfile
+        from pathlib import Path
+        from ast_scanner import TaintTracker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / filename
+            fp.write_text(src, encoding="utf-8")
+            tr = TaintTracker(files={str(fp): src}, audit_all=False)
+            _, sinks, edges = tr.analyze()
+            smap = {s.id: s for s in sinks}
+            return {
+                smap[e.target_id].location.line_start
+                for e in edges
+                if e.target_id in smap and smap[e.target_id].metadata.get("cwe") == cwe
+            }
+
+    def test_cwe287_auto_sentinel_vs_password_literal(self):
+        src = "\n".join([
+            "def wait_win(win_passwd):",
+            "    if win_passwd and win_passwd == 'auto':  # FP",
+            "        return True",
+            "    if win_passwd == 'admin123':  # TP",
+            "        return True",
+            "    return False",
+        ])
+        lines = self._edge_lines(src, "ec2_win.py", "CWE-287")
+        self.assertNotIn(2, lines)
+        self.assertIn(4, lines)
+
+    def test_cwe502_safe_param_default_wrapper_vs_rebind_and_unsafe_caller(self):
+        safe_src = "\n".join([
+            "import yaml",
+            "class SaltYamlSafeLoader(yaml.SafeLoader):",
+            "    pass",
+            "def load(stream, Loader=SaltYamlSafeLoader):",
+            "    return yaml.load(stream, Loader=Loader)  # FP",
+            "def safe_load(stream, Loader=SaltYamlSafeLoader):",
+            "    return yaml.load(stream, Loader=Loader)  # FP",
+        ])
+        self.assertEqual(self._edge_lines(safe_src, "safe_yl.py", "CWE-502"), set())
+
+        rebind_src = "\n".join([
+            "import yaml",
+            "class SaltYamlSafeLoader(yaml.SafeLoader):",
+            "    pass",
+            "def bad_rebind(stream, Loader=SaltYamlSafeLoader):",
+            "    Loader = yaml.UnsafeLoader",
+            "    return yaml.load(stream, Loader=Loader)  # TP",
+        ])
+        self.assertIn(6, self._edge_lines(rebind_src, "rebind_yl.py", "CWE-502"))
+
+        caller_src = "\n".join([
+            "import yaml",
+            "class SaltYamlSafeLoader(yaml.SafeLoader):",
+            "    pass",
+            "def wrap_load(stream, Loader=SaltYamlSafeLoader):",
+            "    return yaml.load(stream, Loader=Loader)  # TP (unsafe caller)",
+            "def run(data):",
+            "    return wrap_load(data, Loader=yaml.UnsafeLoader)",
+        ])
+        self.assertIn(5, self._edge_lines(caller_src, "caller_yl.py", "CWE-502"))
+
+    def test_cwe532_key_filepath_vs_key_bytes_and_secret_format_arg(self):
+        src = "\n".join([
+            "import logging",
+            "log = logging.getLogger(__name__)",
+            "def sign_fp(pki_dir, role):",
+            "    if role == 'minion':",
+            "        private_key = '{0}/minion.pem'.format(pki_dir)",
+            "        log.debug('Signing with key %s', private_key)  # FP",
+            "    else:",
+            "        private_key = '{0}/master.pem'.format(pki_dir)",
+            "        log.debug('Signing with key %s', private_key)  # FP",
+            "def leak_bytes(path):",
+            "    private_key = open(path).read()",
+            "    log.debug('Signing with key %s', private_key)  # TP",
+            "def leak_fmt(api_token):",
+            "    private_key = '{0}/minion.pem'.format(api_token)",
+            "    log.debug('Signing with key %s', private_key)  # TP",
+        ])
+        lines = self._edge_lines(src, "vault_log.py", "CWE-532")
+        self.assertNotIn(6, lines)
+        self.assertNotIn(9, lines)
+        self.assertIn(12, lines)
+        self.assertIn(15, lines)
+
+
+
+class TestSaltStackFPBatch3(unittest.TestCase):
+    def _edge_lines(self, src: str, filename: str, cwe: str) -> set[int]:
+        import tempfile
+        from pathlib import Path
+        from ast_scanner import TaintTracker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / filename
+            fp.write_text(src, encoding="utf-8")
+            tr = TaintTracker(files={str(fp): src}, audit_all=False)
+            _, sinks, edges = tr.analyze()
+            smap = {s.id: s for s in sinks}
+            return {
+                smap[e.target_id].location.line_start
+                for e in edges
+                if e.target_id in smap and smap[e.target_id].metadata.get("cwe") == cwe
+            }
+
+    def test_cwe611_tostring_reparse_vs_external_and_spoof(self):
+        src = "\n".join([
+            "import xml.etree.ElementTree as ET",
+            "from xml.dom import minidom",
+            "def tostring(x):",
+            "    return x",
+            "def fp_roundtrip(root):",
+            "    return minidom.parseString(ET.tostring(root))  # FP",
+            "def tp_network(r):",
+            "    return minidom.parseString(r.text)  # TP",
+            "def tp_spoof(r):",
+            "    return minidom.parseString(tostring(r.text))  # TP",
+        ])
+        c611 = self._edge_lines(src, "xml_rt.py", "CWE-611")
+        c776 = self._edge_lines(src, "xml_rt.py", "CWE-776")
+        self.assertNotIn(6, c611 | c776)
+        self.assertIn(8, c611 | c776)
+        self.assertIn(10, c611 | c776)
+
+    def test_cwe295_helper_default_true_vs_kw_and_positional_false(self):
+        kw_src = "\n".join([
+            "import requests",
+            "def _make_post(url, data, verify=True):",
+            "    return requests.post(url, data=data, verify=verify)  # FP dup",
+            "def caller_kw(u, d):",
+            "    return _make_post(u, d, verify=False)  # TP",
+        ])
+        kw_lines = self._edge_lines(kw_src, "asam_kw.py", "CWE-295")
+        self.assertNotIn(3, kw_lines)
+        self.assertIn(5, kw_lines)
+
+        pos_src = "\n".join([
+            "import requests",
+            "def _make_post(url, data, verify=True):",
+            "    return requests.post(url, data=data, verify=verify)  # TP (only site)",
+            "def caller_pos(u, d):",
+            "    return _make_post(u, d, False)",
+        ])
+        pos_lines = self._edge_lines(pos_src, "asam_pos.py", "CWE-295")
+        self.assertIn(3, pos_lines)
+
+    def test_cwe400_comment_line_self_reassign_vs_web_and_redos(self):
+        fp_src = "\n".join([
+            "import re",
+            "def comment_line(path, regex, char='#', cmnt=True, backup='.bak'):",
+            "    regex = '{0}({1}){2}'.format('^' if regex.startswith('^') else '', regex.lstrip('^').rstrip('$'), '$' if regex.endswith('$') else '')",
+            "    regex = r'^{0}\\s*({1}){2}'.format(char, regex.lstrip('^').rstrip('$'), '$' if regex.endswith('$') else '')",
+            "    with open(path) as fh:",
+            "        for line in fh:",
+            "            if re.match(regex, line):  # FP",
+            "                return True",
+            "    return False",
+        ])
+        fp_c400 = self._edge_lines(fp_src, "file_mod.py", "CWE-400")
+        fp_c1333 = self._edge_lines(fp_src, "file_mod.py", "CWE-1333")
+        self.assertNotIn(7, fp_c400 | fp_c1333)
+
+        tp_web_src = "\n".join([
+            "import re",
+            "from flask import Flask, request",
+            "app = Flask(__name__)",
+            "@app.route('/search')",
+            "def search():",
+            "    pat = request.args['pat']",
+            "    return str(bool(re.match(pat, 'abc')))  # TP",
+        ])
+        tp_web = (
+            self._edge_lines(tp_web_src, "web_re.py", "CWE-400")
+            | self._edge_lines(tp_web_src, "web_re.py", "CWE-1333")
+        )
+        self.assertIn(7, tp_web)
+
+        tp_redos_src = "\n".join([
+            "import re",
+            "def check(s):",
+            "    return bool(re.match(r'(a+)+', s))  # TP",
+        ])
+        tp_redos = (
+            self._edge_lines(tp_redos_src, "redos_lit.py", "CWE-400")
+            | self._edge_lines(tp_redos_src, "redos_lit.py", "CWE-1333")
+        )
+        self.assertIn(3, tp_redos)
+
+
 if __name__ == "__main__":
     unittest.main()
