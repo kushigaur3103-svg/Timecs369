@@ -1440,6 +1440,73 @@ class CrossFileTaintEngine:
                     if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         self._analyze_function_body(mod_name, str(file_path), f"{stmt.name}.{item.name}", item)
 
+    @staticmethod
+    def _cfe_dotted_attr(node: ast.AST) -> str:
+        parts = []
+        cur = node
+        while isinstance(cur, ast.Attribute):
+            parts.append(cur.attr)
+            cur = cur.value
+        if isinstance(cur, ast.Name):
+            parts.append(cur.id)
+            return ".".join(reversed(parts))
+        return ""
+
+    @classmethod
+    def _cfe_is_source_attr(cls, node: ast.AST, source_patterns: set[str]) -> bool:
+        d = cls._cfe_dotted_attr(node)
+        if not d:
+            return False
+        padded = f".{d}."
+        for src in source_patterns:
+            if f".{src}." in padded:
+                return True
+        return False
+
+    @classmethod
+    def _cfe_expr_has_taint(cls, expr: ast.AST, tainted_vars: set[str],
+                            source_patterns: set[str], check_sources: bool = True) -> bool:
+        if expr is None or isinstance(expr, ast.Constant):
+            return False
+        if isinstance(expr, ast.Name):
+            return expr.id in tainted_vars
+        for sub in ast.walk(expr):
+            if isinstance(sub, ast.Constant):
+                continue
+            if isinstance(sub, ast.Name) and sub.id in tainted_vars:
+                return True
+            if check_sources and isinstance(sub, ast.Attribute) and cls._cfe_is_source_attr(sub, source_patterns):
+                return True
+        return False
+
+    @staticmethod
+    def _cfe_is_non_http_request_dto(arg: ast.arg, func_node: ast.AST) -> bool:
+        import re as _re_dto
+        if arg.annotation is None or not hasattr(ast, "unparse"):
+            return False
+        _route_leaves = {
+            "route", "get", "post", "put", "patch", "delete", "head", "options",
+            "api_view", "endpoint", "websocket", "http", "view", "action", "handler",
+        }
+        for deco in getattr(func_node, "decorator_list", ()):
+            target = deco.func if isinstance(deco, ast.Call) else deco
+            leaf = target.attr if isinstance(target, ast.Attribute) else (target.id if isinstance(target, ast.Name) else "")
+            if leaf.lower() in _route_leaves:
+                return False
+        ann = ast.unparse(arg.annotation).lower()
+        tokens = [t for t in _re_dto.split(r"[^a-z0-9_]+", ann) if t]
+        if not tokens:
+            return False
+        _http_req_tokens = {
+            "request", "httprequest", "webrequest", "apirequest",
+            "starletterequest", "flaskrequest", "djangorequest",
+            "fastapirequest", "sanicrequest", "quartrequest",
+            "aiohttprequest", "clientrequest", "any", "object",
+        }
+        if any(t in _http_req_tokens for t in tokens):
+            return False
+        return True
+
     def _analyze_function_body(
         self,
         caller_mod: str,
@@ -1453,6 +1520,8 @@ class CrossFileTaintEngine:
         # Check function parameters (e.g. 'request')
         for arg in func_node.args.args:
             if arg.arg == "request":
+                if self._cfe_is_non_http_request_dto(arg, func_node):
+                    continue
                 tainted_vars.add(arg.arg)
             elif arg.arg == "req":
                 if arg.annotation is not None and hasattr(ast, "unparse"):
@@ -1469,10 +1538,9 @@ class CrossFileTaintEngine:
                     is_derived = False
                 elif isinstance(stmt.value, ast.Name):
                     is_source = False
-                    is_derived = any(t_var in stmt.value.id for t_var in tainted_vars)
+                    is_derived = stmt.value.id in tainted_vars
                 else:
-                    rhs_repr = ast.unparse(stmt.value) if hasattr(ast, "unparse") else ""
-                    is_source = any(src in rhs_repr for src in TAINT_SOURCE_PATTERNS)
+                    is_source = self._cfe_expr_has_taint(stmt.value, set(), TAINT_SOURCE_PATTERNS, check_sources=True)
 
                     # Contract-aware propagation: a resolved callee summary is authoritative
                     # for whether its return value carries the taint of an argument.
@@ -1486,7 +1554,7 @@ class CrossFileTaintEngine:
                                 self._receiver_offset(caller_mod, stmt.value, summary, receivers),
                             )
                     else:
-                        is_derived = any(t_var in rhs_repr for t_var in tainted_vars)
+                        is_derived = self._cfe_expr_has_taint(stmt.value, tainted_vars, TAINT_SOURCE_PATTERNS, check_sources=False)
 
                 if is_source or is_derived:
                     for target in stmt.targets:
@@ -1947,11 +2015,7 @@ class CrossFileTaintEngine:
                 continue
             if isinstance(arg, ast.Constant):
                 continue
-            if isinstance(arg, ast.Name):
-                is_tainted_arg = any(t in arg.id for t in tainted_vars) or any(src in arg.id for src in TAINT_SOURCE_PATTERNS)
-            else:
-                arg_repr = ast.unparse(arg) if hasattr(ast, "unparse") else ""
-                is_tainted_arg = any(t in arg_repr for t in tainted_vars) or any(src in arg_repr for src in TAINT_SOURCE_PATTERNS)
+            is_tainted_arg = self._cfe_expr_has_taint(arg, tainted_vars, TAINT_SOURCE_PATTERNS, check_sources=True)
 
             if is_tainted_arg:
                 # Check target sinks

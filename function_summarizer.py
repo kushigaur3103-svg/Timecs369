@@ -339,6 +339,62 @@ class FunctionSummarizer:
         returns: list[ast.Return] = []
         sanitized: Set[str] = set()
         local_imports: dict[str, tuple[str, str]] = {}
+        sa_orm_vars: Set[str] = set()
+        non_sa_orm_vars: Set[str] = set()
+        _v532_sa_builders = frozenset({"select", "update", "delete", "insert"})
+        _v532_sa_chain = frozenset({
+            "where", "filter", "filter_by", "order_by", "group_by", "having",
+            "join", "outerjoin", "select_from", "limit", "offset", "distinct",
+            "options", "values", "returning", "with_for_update", "correlate",
+            "correlate_except", "on_conflict_do_nothing", "on_conflict_do_update",
+            "on_duplicate_key_update", "prefix_with", "suffix_with",
+            "execution_options", "params", "label", "alias", "subquery",
+            "scalar_subquery", "cte", "union", "union_all", "intersect", "except_",
+            "add_columns", "with_only_columns", "slice", "fetch",
+        })
+        _v532_sa_raw = frozenset({
+            "text", "literal_column", "textclause", "from_statement", "exec_driver_sql",
+        })
+
+        def _v532_has_unsafe_sql(expr: ast.AST) -> bool:
+            for _n89 in ast.walk(expr):
+                if isinstance(_n89, ast.JoinedStr):
+                    return True
+                if (isinstance(_n89, ast.BinOp) and isinstance(_n89.op, ast.Mod)
+                        and isinstance(_n89.left, ast.Constant) and isinstance(_n89.left.value, str)):
+                    return True
+                if isinstance(_n89, ast.Call):
+                    if self._callee_name(_n89.func) in _v532_sa_raw:
+                        return True
+                    if (isinstance(_n89.func, ast.Attribute) and _n89.func.attr == "format"
+                            and isinstance(_n89.func.value, ast.Constant)
+                            and isinstance(_n89.func.value.value, str)):
+                        return True
+            return False
+
+        def _v532_is_safe_sa_orm_expr(expr: ast.AST) -> bool:
+            if expr is None or _v532_has_unsafe_sql(expr):
+                return False
+            if isinstance(expr, ast.Name):
+                return expr.id in sa_orm_vars and expr.id not in non_sa_orm_vars
+            cur = expr
+            saw_call = False
+            while isinstance(cur, ast.Call):
+                saw_call = True
+                if isinstance(cur.func, ast.Name):
+                    return cur.func.id in _v532_sa_builders
+                if isinstance(cur.func, ast.Attribute):
+                    if cur.func.attr in _v532_sa_builders:
+                        return (isinstance(cur.func.value, ast.Name)
+                                and cur.func.value.id in ("sa", "sqlalchemy", "sqlmodel"))
+                    if cur.func.attr not in _v532_sa_chain:
+                        return False
+                    cur = cur.func.value
+                    continue
+                return False
+            if saw_call and isinstance(cur, ast.Name):
+                return cur.id in sa_orm_vars and cur.id not in non_sa_orm_vars
+            return False
 
         _ast_cls = ast.AST
         _leaf_types = (ast.Constant, ast.Name, ast.Load, ast.Store, ast.Del, ast.Pass, ast.Break, ast.Continue)
@@ -395,6 +451,23 @@ class FunctionSummarizer:
                         for target in sub.targets:
                             if isinstance(target, ast.Name):
                                 alias_map.setdefault(target.id, set()).update(val_params)
+                    _is_sa_val = _v532_is_safe_sa_orm_expr(sub.value)
+                    for target in sub.targets:
+                        if isinstance(target, ast.Name):
+                            if _is_sa_val:
+                                sa_orm_vars.add(target.id)
+                            else:
+                                non_sa_orm_vars.add(target.id)
+                        elif isinstance(target, (ast.Tuple, ast.List)):
+                            for _tn in ast.walk(target):
+                                if isinstance(_tn, ast.Name):
+                                    non_sa_orm_vars.add(_tn.id)
+
+                elif isinstance(sub, ast.AnnAssign) and sub.value is not None and isinstance(sub.target, ast.Name):
+                    if _v532_is_safe_sa_orm_expr(sub.value):
+                        sa_orm_vars.add(sub.target.id)
+                    else:
+                        non_sa_orm_vars.add(sub.target.id)
 
                 # 2. Track Returns: return param / return expr(param)
                 elif isinstance(sub, ast.Return) and sub.value is not None:
@@ -506,6 +579,32 @@ class FunctionSummarizer:
                             _arg0_is_sql_var = any(tok in _arg0_txt_89 for tok in ("sql", "query", "stmt", "statement"))
                             if not _arg0_is_sql_var and not any(v in _arg0_txt_89 for v in ("select ", "insert ", "update ", "delete ", "drop ", "alter ")):
                                 continue
+                    if cwe == "CWE-89" and call_name in ("execute", "executemany") and isinstance(sub.func, ast.Name):
+                        _src_mod_89 = ""
+                        if call_name in local_imports:
+                            _src_mod_89 = local_imports[call_name][0] or ""
+                        elif _bmap and call_name in _bmap:
+                            _src_mod_89 = getattr(_bmap[call_name], "source_module", "") or ""
+                        _src_toks_89 = set("".join(ch if ch.isalnum() else " " for ch in _src_mod_89.lower()).split())
+                        _db_mod_toks_89 = {
+                            "sqlalchemy", "sqlmodel", "sqlite", "sqlite3", "psycopg", "psycopg2", "psycopg3",
+                            "asyncpg", "pymysql", "mysql", "aiomysql", "aiosqlite", "duckdb", "pyodbc",
+                            "cx", "oracle", "oracledb", "mariadb", "sql", "db", "database", "dao",
+                            "repo", "repository", "query", "cursor", "conn", "connection", "session",
+                            "engine", "pg", "postgres", "postgresql",
+                        }
+                        if _src_mod_89 and not (_src_toks_89 & _db_mod_toks_89):
+                            _arg0_txt_b89 = (ast.unparse(sub.args[0]).lower() if sub.args and hasattr(ast, "unparse") else "")
+                            _has_sql_b89 = (
+                                any(tok in _arg0_txt_b89 for tok in ("sql", "query", "stmt", "statement"))
+                                or any(v in _arg0_txt_b89 for v in (
+                                    "select ", "insert ", "update ", "delete ",
+                                    "drop ", "alter ", "create ", "pragma ", "with ",
+                                ))
+                                or _v532_has_unsafe_sql(sub)
+                            )
+                            if not _has_sql_b89:
+                                continue
                     if cwe == "CWE-89" and call_name in (
                         "execute", "scalars", "scalar", "query", "filter", "filter_by", "where", "order_by",
                     ):
@@ -518,8 +617,7 @@ class FunctionSummarizer:
                         )
                         _is_sa_select_arg = bool(
                             sub.args
-                            and isinstance(sub.args[0], ast.Call)
-                            and self._callee_name(sub.args[0].func) in ("select", "update", "delete", "insert")
+                            and _v532_is_safe_sa_orm_expr(sub.args[0])
                         )
                         _is_models_file = "/models/" in fp_sum_low or fp_sum_low.startswith("models/")
                         if _is_models_file or (_is_sa_orm_mod and _is_sa_select_arg):
