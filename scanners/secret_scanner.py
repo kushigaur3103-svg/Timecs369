@@ -361,14 +361,21 @@ def _is_truncated_pem_doc_example(
 ) -> bool:
     """True only for a closed single-line truncated PEM doc placeholder with no real key body.
 
-    Never skips a header followed on the next 1-3 lines by base64 key material or `-----END `.
+    Never skips a header followed on the next 3 non-empty lines by base64 key material or `-----END `.
     """
-    for nxt in next_lines[:3]:
+    checked = 0
+    for nxt in next_lines:
+        if not nxt.strip():
+            continue
         if "-----END " in nxt or _PEM_NEXT_LINE_BODY_RE.search(nxt):
             return False
+        checked += 1
+        if checked >= 3:
+            break
     tail = line[end:end + 260]
     end_pos = tail.find("-----END ")
-    if end_pos != -1:
+    next_begin = tail.find("-----BEGIN ")
+    if end_pos != -1 and (next_begin == -1 or end_pos < next_begin):
         body = tail[:end_pos]
     else:
         # Match closing quote style (`\"` for JSON-escaped string inside JSON, else `"`).
@@ -422,7 +429,7 @@ def _iter_hits(source: str) -> Iterator[Tuple[int, str, str, str, str]]:
                         if is_refused(match.group(0), named=True):
                             continue
                         if label == "PEM Private Key" and _is_truncated_pem_doc_example(
-                            line, match.start(), match.end(), tuple(lines[lineno:lineno + 3])
+                            line, match.start(), match.end(), tuple(lines[lineno:lineno + 64])
                         ):
                             continue
                         yield lineno, label, severity, _redact(match.group(0)), "vendor"

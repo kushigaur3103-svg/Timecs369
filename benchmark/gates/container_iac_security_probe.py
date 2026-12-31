@@ -322,7 +322,7 @@ def aux_scan(files, audit_all=False):
 SCANNER_MODULES = ("__init__.py", "container_scanner.py", "iac_scanner.py", "yaml_lite.py")
 FORBIDDEN_IMPORTS = ("ast_scanner", "cli", "iac_auditor", "cross_file_engine", "yaml", "psutil")
 MERGE_CONTRACT = (
-    ("cli.py", "audit_iac_files(iac, audit_all="),
+    ("cli.py", "audit_iac_files(sub_iac, audit_all="),
     ("cli.py", "audit_security_files(iac, legacy_findings=legacy_iac)"),
     ("scanners/__init__.py", "already_root_reported"),
     ("scanners/__init__.py", 'item.get("cwe") == "CWE-250"'),
@@ -385,6 +385,8 @@ def expected_bad():
     add((ci, pin_raw(BAD_WORKFLOW, "permissions: write-all"), "CWE-269", cat_269))
     add((ci, pin_raw(BAD_WORKFLOW, "    permissions: write-all"), "CWE-269", cat_269))
     add((ci, pin(BAD_WORKFLOW, "head.sha"), "CWE-269", cat_269))
+    add((ci, pin(BAD_WORKFLOW, "actions/checkout@v4"), "CWE-353", "GHA_UNPINNED_ACTION"))
+    add((ci, pin(BAD_WORKFLOW, "someorg/some-action@main"), "CWE-353", "GHA_UNPINNED_ACTION"))
     add((ci, pin(BAD_WORKFLOW, 'run: echo "${{ github.event.issue.title }}"'), "CWE-78",
          "GHA_SCRIPT_INJECTION"))
     for needle in ("hostNetwork: true", "privileged: true", "allowPrivilegeEscalation: true",

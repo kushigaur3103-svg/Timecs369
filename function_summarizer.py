@@ -43,6 +43,69 @@ KNOWN_SANITIZERS = {
     "startswith", "endswith", "isinstance", "issubclass",
 }
 
+_STRING_INJECTION_CWES = frozenset({
+    "CWE-89", "CWE-78", "CWE-79", "CWE-1336", "CWE-22",
+    "CWE-90", "CWE-611", "CWE-94", "CWE-117", "CWE-918",
+    "CWE-601", "CWE-93",
+})
+_XSS_CWES = frozenset({"CWE-79", "CWE-1336"})
+_URL_CWES = frozenset({"CWE-601", "CWE-918", "CWE-93", "CWE-113"})
+
+# Qualifier-aware mapping from normalized callee name to exact neutralized CWEs.
+# Unqualified `escape` covers XSS only; unqualified `quote` is conservative (empty set)
+# so only `shlex.quote` neutralizes CWE-78 and `urllib.parse.quote*` neutralizes URL/header CWEs.
+# `sha256`/`md5` neutralize string-injection CWEs only — never crypto CWEs (327/328/916/759).
+SANITIZER_CWES: dict[str, frozenset[str]] = {
+    "html.escape": _XSS_CWES,
+    "markupsafe.escape": _XSS_CWES,
+    "cgi.escape": _XSS_CWES,
+    "escape": _XSS_CWES,
+    "re.escape": frozenset({"CWE-1333"}),
+    "shlex.quote": frozenset({"CWE-78"}),
+    "urllib.parse.quote": _URL_CWES,
+    "urllib.parse.quote_plus": _URL_CWES,
+    "int": _STRING_INJECTION_CWES,
+    "float": _STRING_INJECTION_CWES,
+    "bool": _STRING_INJECTION_CWES,
+    "len": _STRING_INJECTION_CWES,
+    "startswith": _STRING_INJECTION_CWES,
+    "endswith": _STRING_INJECTION_CWES,
+    "isinstance": _STRING_INJECTION_CWES,
+    "issubclass": _STRING_INJECTION_CWES,
+    "sha256": _STRING_INJECTION_CWES,
+    "md5": _STRING_INJECTION_CWES,
+}
+
+
+def sanitizer_cwes_for_call(
+    callee_full: str,
+    local_imports: Optional[dict[str, tuple[str, str]]] = None,
+) -> frozenset[str]:
+    """Return the exact frozenset of CWEs neutralized by a callee name (qualifier-aware)."""
+    if not callee_full:
+        return frozenset()
+    norm = callee_full.strip()
+    if norm in SANITIZER_CWES:
+        return SANITIZER_CWES[norm]
+    if local_imports:
+        parts = norm.split(".")
+        if parts[0] in local_imports:
+            mod, orig = local_imports[parts[0]]
+            if not orig or mod == orig or mod.endswith("." + orig):
+                resolved = ".".join([mod] + parts[1:])
+            else:
+                resolved = ".".join([mod, orig] + parts[1:])
+            if resolved in SANITIZER_CWES:
+                return SANITIZER_CWES[resolved]
+            if resolved.rsplit(".", 1)[-1].lower() == "quote":
+                return frozenset()
+    leaf = norm.rsplit(".", 1)[-1].lower()
+    if leaf == "quote":
+        return frozenset()
+    if leaf == "escape":
+        return _XSS_CWES
+    return SANITIZER_CWES.get(leaf, frozenset())
+
 BOOLEAN_RESULT_LEAVES = {"startswith", "endswith", "isinstance", "issubclass", "bool"}
 
 
@@ -119,6 +182,7 @@ class FunctionSummary:
     tainted_returns: set[int] = field(default_factory=set)  # indices of params that reach 'return'
     param_sinks: list[ParamSinkEdge] = field(default_factory=list)  # params that hit an internal sink
     is_sanitizer: bool = False
+    sanitized_cwes: frozenset[str] = field(default_factory=frozenset)
     # True when the signature opens with self/cls, i.e. params excludes a bound receiver.
     # Callers that invoke the method unbound (Class.method(instance, ...)) must skip one
     # positional argument so parameter indices stay aligned with params.
@@ -143,6 +207,7 @@ class FunctionSummary:
                 for e in self.param_sinks
             ],
             "is_sanitizer": self.is_sanitizer,
+            "sanitized_cwes": sorted(self.sanitized_cwes),
             "takes_receiver": self.takes_receiver,
         }
 
@@ -166,6 +231,7 @@ class FunctionSummary:
                 for e in (data.get("param_sinks") or ())
             ],
             is_sanitizer=bool(data.get("is_sanitizer", False)),
+            sanitized_cwes=frozenset(str(c) for c in (data.get("sanitized_cwes") or ())),
             takes_receiver=bool(data.get("takes_receiver", False)),
         )
 
@@ -319,6 +385,7 @@ class FunctionSummarizer:
         # Sanitizer heuristic (exact normalized leaf match — never substring)
         if name.rsplit(".", 1)[-1].lower() in KNOWN_SANITIZERS:
             summary.is_sanitizer = True
+            summary.sanitized_cwes = sanitizer_cwes_for_call(name)
 
         # A test assertion compares two values, so it owns no sink obligation and returns no tainted
         # value. Declaring the contract empty -- rather than pruning its callers -- is what stops an
@@ -337,7 +404,7 @@ class FunctionSummarizer:
         # so the add/discard sequence for `sanitized` is unchanged and every Return is still
         # evaluated against the finished alias_map by the post-loop check.
         returns: list[ast.Return] = []
-        sanitized: Set[str] = set()
+        sanitized_cwes_by_var: dict[str, frozenset[str]] = {}
         local_imports: dict[str, tuple[str, str]] = {}
         sa_orm_vars: Set[str] = set()
         non_sa_orm_vars: Set[str] = set()
@@ -433,18 +500,18 @@ class FunctionSummarizer:
                         local_imports[local_key] = (sub.module, alias.name)
                 # 1. Track assignments: local_var = param
                 if isinstance(sub, ast.Assign):
-                    callee = (
-                        self._callee_name(sub.value.func)
+                    callee_full = (
+                        self._dotted_callee_name(sub.value.func)
                         if isinstance(sub.value, ast.Call)
-                        else None
+                        else ""
                     )
-                    produced_by_sanitizer = callee in KNOWN_SANITIZERS
+                    produced_cwes = sanitizer_cwes_for_call(callee_full, local_imports) if callee_full else frozenset()
                     for target in sub.targets:
                         if isinstance(target, ast.Name):
-                            if produced_by_sanitizer:
-                                sanitized.add(target.id)
+                            if produced_cwes:
+                                sanitized_cwes_by_var[target.id] = produced_cwes
                             else:
-                                sanitized.discard(target.id)
+                                sanitized_cwes_by_var.pop(target.id, None)
 
                     val_params = self._resolve_referenced_params(sub.value, alias_map, kw_containers)
                     if val_params and not expr_is_boolean_valued(sub.value):
@@ -702,18 +769,25 @@ class FunctionSummarizer:
                                 )
                                 summary.param_sinks.append(edge)
 
-        # Body-level sanitizer evidence: the name heuristic above misses helpers such as
-        # `format_command` that sanitize through a call rather than through their own name.
-        if not summary.is_sanitizer and params and not summary.param_sinks:
+        # Body-level sanitizer evidence: intersect exact CWEs neutralized across propagating returns.
+        if params and not summary.param_sinks:
             propagating = [
                 ret.value
                 for ret in returns
                 if self._resolve_referenced_params(ret.value, alias_map, kw_containers)
             ]
-            if propagating and all(
-                self._is_sanitized_expr(expr, sanitized) for expr in propagating
-            ):
-                summary.is_sanitizer = True
+            if propagating:
+                per_ret = [
+                    self._sanitized_cwes_for_expr(expr, sanitized_cwes_by_var, local_imports)
+                    for expr in propagating
+                ]
+                if all(per_ret):
+                    common_cwes = per_ret[0]
+                    for cset in per_ret[1:]:
+                        common_cwes = common_cwes & cset
+                    if common_cwes:
+                        summary.is_sanitizer = True
+                        summary.sanitized_cwes = common_cwes
 
         return summary
 
@@ -867,6 +941,18 @@ class FunctionSummarizer:
                          or binding.source_module.rsplit(".", 1)[-1] in JSON_PARSER_MODULES)
                     and binding.imported_name in JSON_LEAF_SINKS)
         return False
+
+    @staticmethod
+    def _dotted_callee_name(node: ast.AST) -> str:
+        parts: list[str] = []
+        cur = node
+        while isinstance(cur, ast.Attribute):
+            parts.append(cur.attr)
+            cur = cur.value
+        if isinstance(cur, ast.Name):
+            parts.append(cur.id)
+            return ".".join(reversed(parts))
+        return ""
 
     @staticmethod
     def _callee_name(node: ast.AST) -> Optional[str]:
@@ -1036,9 +1122,23 @@ class FunctionSummarizer:
                     return False
         return True
 
+    def _sanitized_cwes_for_expr(
+        self,
+        expr: ast.AST,
+        sanitized_cwes_by_var: dict[str, frozenset[str]],
+        local_imports: Optional[dict[str, tuple[str, str]]] = None,
+    ) -> frozenset[str]:
+        if isinstance(expr, ast.Call):
+            return sanitizer_cwes_for_call(self._dotted_callee_name(expr.func), local_imports)
+        if isinstance(expr, ast.Name):
+            return sanitized_cwes_by_var.get(expr.id, frozenset())
+        if isinstance(expr, ast.Compare):
+            return _STRING_INJECTION_CWES
+        return frozenset()
+
     def _is_sanitized_expr(self, expr: ast.AST, sanitized_locals: Set[str]) -> bool:
         if isinstance(expr, ast.Call):
-            return self._callee_name(expr.func) in KNOWN_SANITIZERS
+            return bool(sanitizer_cwes_for_call(self._dotted_callee_name(expr.func)))
         if isinstance(expr, ast.Name):
             return expr.id in sanitized_locals
         return isinstance(expr, ast.Compare)

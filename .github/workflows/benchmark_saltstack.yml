@@ -60,14 +60,15 @@ jobs:
 
       - name: Gate 1 Hard Verification (552 cases, 0 FP, 0 FN)
         # No "|| true" and no continue-on-error: a red engine makes every number in this report
-        # worthless, so the job halts before any third-party tool runs. Actions uses
-        # `bash -eo pipefail`, so a non-zero gate fails the step through the tee pipe, and the three
-        # greps below pin the exact scoreboard rather than trusting a green checkmark.
+        # worthless, so the job halts before any third-party tool runs. Explicit `set -eo pipefail`
+        # plus the 5/5 GREEN grep below prevent Check 1/4 lines from passing if Check 5/5 fails.
         run: |
+          set -eo pipefail
           python scripts/run_all_checks.py | tee benchmark_results/gate1.txt
           grep -Eq "Cases Evaluated[[:space:]]*:[[:space:]]*552" benchmark_results/gate1.txt
           grep -Eq "False Positives[[:space:]]*:[[:space:]]*0" benchmark_results/gate1.txt
           grep -Eq "False Negatives[[:space:]]*:[[:space:]]*0" benchmark_results/gate1.txt
+          grep -Eq "ALL VERIFICATION CHECKS PASSED \(5/5 GREEN\)" benchmark_results/gate1.txt
           echo "GATE1_PASSED=true" >> "$GITHUB_ENV"
 
       - name: Clone SaltStack v3000.1 (shallow, single branch)

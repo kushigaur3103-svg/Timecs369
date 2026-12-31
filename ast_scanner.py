@@ -3477,7 +3477,6 @@ CWE22_NAMESPACE_PURE_FIELD_CASTS = frozenset({"Path", "PurePath", "PurePosixPath
 # included because every corpus case that uses it pairs it with a `startswith` root check.
 PATH_SANITIZER_SEGMENTS = frozenset({
     "secure_filename", "sanitize_filename", "basename", "normpath",
-    "abspath", "realpath", "commonpath",
 })
 # Django's "trust this string as HTML" wrappers: whatever they return is written into the page
 # unescaped, so a value the source does not spell out in full is an XSS sink.
@@ -4661,6 +4660,8 @@ CLUSTER3_STRUCTURAL_SOURCE_IDS = {
     "UNVERIFIED_JWT_DECODE": "UNVERIFIED_JWT_DECODE",
     "EMPTY_CIPHER_KEY": "EMPTY_CIPHER_KEY",
     "HARDCODED_CONFIG": "HARDCODED_CONFIG",
+    "HARDCODED_SECRET_KEY": "HARDCODED_SECRET_KEY",
+    "HARDCODED_ENV_CONFIG": "HARDCODED_ENV_CONFIG",
     "ACTIVE_DEBUG_CODE": "ACTIVE_DEBUG_CODE",
     "MUTABLE_DEFAULT_ARGUMENT": "MUTABLE_DEFAULT_ARGUMENT",
     "HARDCODED_CREDENTIAL_IN_PAYLOAD": "HARDCODED_CREDENTIAL_IN_PAYLOAD",
@@ -9621,7 +9622,7 @@ class TaintTracker:
                 self._collect_cwe94_ai_repl_tools(_bs_tree, _bs_file, _bs_lines, _bs_mod)
         except Exception as _bs_exc:
             print(f"TimeCodeSecurity [WARN] blindspot pass failed on {_bs_file} "
-                  f"({type(_bs_exc).__name__}: {_bs_exc}); skipping file.", file=_sys.stderr)
+                  f"({type(_bs_exc).__name__}: {_bs_exc}); skipping file.", file=sys.stderr)
         finally:
             _bs_tree.__dict__.pop("_cached_all_nodes", None)
             _bs_tree.__dict__.pop("_cached_node_buckets", None)
@@ -26213,6 +26214,19 @@ class TaintTracker:
     def _extract_containment_pairs(self, test_node: ast.AST) -> list[tuple[str, ast.AST]]:
         pairs = []
         if isinstance(test_node, ast.Compare):
+            if len(test_node.ops) == 1 and len(test_node.comparators) == 1 and isinstance(test_node.ops[0], (ast.Eq, ast.NotEq)):
+                for _lhs, _rhs in ((test_node.left, test_node.comparators[0]), (test_node.comparators[0], test_node.left)):
+                    if isinstance(_lhs, ast.Call):
+                        _lseg = _lhs.func.attr if isinstance(_lhs.func, ast.Attribute) else (
+                            _lhs.func.id if isinstance(_lhs.func, ast.Name) else ""
+                        )
+                        if _lseg == "commonpath" and _lhs.args and isinstance(_lhs.args[0], (ast.List, ast.Tuple)) and len(_lhs.args[0].elts) >= 2:
+                            _rhs_name = dotted_name(_rhs) or (_rhs.id if isinstance(_rhs, ast.Name) else None)
+                            _elt_names = [dotted_name(_el) or (_el.id if isinstance(_el, ast.Name) else None) for _el in _lhs.args[0].elts]
+                            if _rhs_name and _rhs_name in _elt_names:
+                                for _el_name in _elt_names:
+                                    if _el_name and _el_name != _rhs_name:
+                                        pairs.append((_el_name, _rhs))
             for op, comp in zip(test_node.ops, test_node.comparators):
                 if isinstance(op, (ast.In, ast.NotIn)):
                     target_name = self._extract_target_from_parents_attr(comp)
@@ -26284,6 +26298,11 @@ class TaintTracker:
                         )
                     if is_safe_prefix:
                         pairs.append((target_name, None))
+                    elif TaintTracker._c22_is_sep_guarded_startswith(test_node):
+                        _base_expr = prefix_arg.left if isinstance(prefix_arg, ast.BinOp) else (
+                            prefix_arg.args[0] if isinstance(prefix_arg, ast.Call) and prefix_arg.args else None
+                        )
+                        pairs.append((target_name, _base_expr))
             else:
                 fn_name = dotted_name(test_node.func) or ""
                 canon = self.resolve_canonical_name(test_node.func) if hasattr(self, "resolve_canonical_name") else ""
@@ -32872,7 +32891,8 @@ class TaintTracker:
                         self.sink_records.append(SinkRecord(node=call_node, security_node=ssl_sink, lineno=lineno, scope_id=caller_scope))
 
     def _add_blindspot_sink(self, node, filename, cwe, operation, category, message, source_id,
-                            reuse_existing=False, edge_kind=None, edge_confidence=None):
+                            reuse_existing=False, edge_kind=None, edge_confidence=None,
+                            scope_id=None):
         """Append a structural sink plus the synthetic source id that makes it reportable.
 
         A sink on its own is invisible to the report: only an edge makes `_findings_for` emit it.
@@ -32921,7 +32941,7 @@ class TaintTracker:
             node=node,
             security_node=sink_node,
             lineno=lineno,
-            scope_id=f"{filename}:global",
+            scope_id=scope_id or f"{filename}:global",
         ))
 
     # ── 1. CWE-78: subprocess with shell=True on a command built at runtime ────────
@@ -34110,12 +34130,37 @@ class TaintTracker:
                     return True
         return False
     @staticmethod
+    def _c22_is_sep_guarded_startswith(call: ast.Call) -> bool:
+        """True only for `x.startswith(base + os.sep)` / `base + '/'` / `os.path.join(base, '')`.
+
+        Rejects bare `x.startswith(base)` which permits prefix-collision escapes like `/app/data_evil`.
+        """
+        if not call.args:
+            return False
+        arg = call.args[0]
+        if isinstance(arg, ast.BinOp) and isinstance(arg.op, ast.Add):
+            rhs = arg.right
+            if isinstance(rhs, ast.Constant) and isinstance(rhs.value, str) and rhs.value in ("/", "\\"):
+                return True
+            if isinstance(rhs, ast.Attribute) and rhs.attr == "sep":
+                return True
+        if isinstance(arg, ast.Call) and len(arg.args) >= 2:
+            leaf = arg.func.attr if isinstance(arg.func, ast.Attribute) else (
+                arg.func.id if isinstance(arg.func, ast.Name) else ""
+            )
+            last = arg.args[-1]
+            if leaf == "join" and isinstance(last, ast.Constant) and last.value == "":
+                return True
+        return False
+
+    @staticmethod
     def _c22_guarded_names(tree, nodes=None):
-        """Names compared with `.startswith(root)` - an explicit allowlist of a base directory."""
+        """Names compared with separator-safe `.startswith(root + os.sep)`."""
         out = set()
         for node in (nodes if nodes is not None else _cached_module_nodes(tree)):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
-                    and node.func.attr == "startswith":
+                    and node.func.attr == "startswith" \
+                    and TaintTracker._c22_is_sep_guarded_startswith(node):
                 root = node.func.value
                 while isinstance(root, (ast.Attribute, ast.Subscript)):
                     root = root.value
@@ -35741,7 +35786,8 @@ class TaintTracker:
                 "CWE-117: Unsanitized user input written to log file",
                 "LOG_INJECTION", reuse_existing=True,
                 edge_kind=None if (has_proven_http and not is_debug) else "POTENTIAL_DATA_FLOW",
-                edge_confidence=None if (has_proven_http and not is_debug) else 0.35)
+                edge_confidence=None if (has_proven_http and not is_debug) else 0.35,
+                scope_id=node_scope)
 
     # Root cause A, measured on apache/airflow 2.7.3: a public CRUD / model method gets its
     # identifiers straight from an API caller, and logs them unsanitized -
@@ -41159,16 +41205,12 @@ class TaintTracker:
                                         and isinstance(default.value, str):
                                     url_value = default.value
                                     break
-                        # One fetch, one finding: when this very line already carries the SSRF report of
-                        # the same call AND the source fixes which authority that call reaches, CWE-939
-                        # is that call named from the protocol angle and the developer sees two alerts for
-                        # one `urlopen`. Where no authority is fixed -- a variable, an input-chosen host,
-                        # a half-spelled scheme -- the protocol question is a different question and the
-                        # row stays, which is the shape `benchmark/gates/sentry_tier3_precision_probe.py`
-                        # and `benchmark/gates/django_auth_redirect_uri_fp_probe.py` book loud. The two
-                        # sealed baseline keys that read the fixed-authority shape deliberately are
-                        # pinned keep-only beside this rule, so parity is untouched while every other
-                        # same-call pair -- the LangChain shape -- goes.
+                        # One fetch, one finding: when this very line already carries CWE-918 on the
+                        # same call, suppress duplicate CWE-939 for fixed-authority URLs and for
+                        # module-level `urllib.request.urlopen(...)` (intentional dedup since a770668;
+                        # Phase 7 only drops CWE-918 for static-authority, trusted self-attr, or
+                        # non-web CLI base URLs, and L57870 drops trusted/CLI URLs on both CWEs).
+                        # Keep-listed baseline keys in CWE939_SAME_CALL_KEEP_LOUD remain exempt.
                         duplicate_of_this_call = (
                             self._sink_index_find(file_path, lineno, "CWE-918") is not None
                             and (p3_url_authority_is_fixed(url_expr) or fetch_via_module)
@@ -41369,7 +41411,12 @@ class TaintTracker:
                                     _add(kw.value, "ACTIVE_DEBUG_CODE", "ACTIVE_DEBUG_CODE",
                                          "CWE-489")
                                 elif kw.arg in _STRING_CONFIG_KEYS:
-                                    _add(kw.value, "HARDCODED_CONFIG", "HARDCODED_CONFIG",
+                                    _cfg_src_id = (
+                                        "HARDCODED_SECRET_KEY"
+                                        if kw.arg == "SECRET_KEY"
+                                        else "HARDCODED_ENV_CONFIG"
+                                    )
+                                    _add(kw.value, _cfg_src_id, "HARDCODED_CONFIG",
                                          "CWE-489")
 
                     # ---- CWE-502: yaml unsafe loaders ----
@@ -42796,11 +42843,13 @@ class TaintTracker:
                                     }
                                     break
                             elif slice_str in _BATCH3A_STRING_CONFIG_KEYS or t_str.endswith(".SECRET_KEY") or t_str.endswith(".ENV"):
-                                # SECRET_KEY/ENV: flag any literal value
+                                # Split SECRET_KEY (HIGH) from ENV config literal (MEDIUM) via p7_source_id.
+                                _is_secret_key = (slice_str == "SECRET_KEY" or t_str.endswith(".SECRET_KEY"))
                                 cwe_meta = {
                                     "operation": "HARDCODED_CONFIG",
                                     "category": "HARDCODED_CONFIG",
                                     "cwe": "CWE-489",
+                                    "p7_source_id": "HARDCODED_SECRET_KEY" if _is_secret_key else "HARDCODED_ENV_CONFIG",
                                 }
                                 break
 
@@ -43676,11 +43725,50 @@ class TaintTracker:
                     # ─── CWE-776: XML Bomb / Billion Laughs ───
                     elif not has_defusedxml and (fn_name in ("fromstring", "parseString") or (fn_name == "parse" and not name.startswith("urllib"))):
                         _canon776 = self.resolve_canonical_name(node.func, scope_id) or name
-                        if _canon776.startswith(XML_NON_ENTITY_PARSER_ROOTS) or name.startswith(XML_NON_ENTITY_PARSER_ROOTS):
+                        if (
+                            _canon776.startswith(XML_NON_ENTITY_PARSER_ROOTS)
+                            or name.startswith(XML_NON_ENTITY_PARSER_ROOTS)
+                            or _canon776.startswith("defusedxml.")
+                            or name.startswith("defusedxml.")
+                        ):
                             cwe_meta = None
                         elif any(name.startswith(p) for p in ("xml.etree", "xml.dom", "xml.sax", "ET.", "md.", "minidom.", "sax.")) or name in ("fromstring", "parseString", "ET.parse", "ET.fromstring", "md.parse"):
                             _fp776_l = file_path.replace("\\", "/").lower()
-                            if (self._cwe611_func_has_expat_doctype_guard(node, scope_id)
+                            _xml_arg776 = node.args[0] if node.args else None
+                            _xml_const776 = (
+                                _eval_static_constant(_xml_arg776, self.assignments_by_scope, scope_id, lineno)
+                                if _xml_arg776 is not None
+                                else None
+                            )
+                            # Only fromstring/parseString take literal XML text; parse(path) reads a file on disk.
+                            _xml_text776 = (
+                                _xml_const776.decode("utf-8", "ignore")
+                                if isinstance(_xml_const776, bytes)
+                                else _xml_const776
+                            )
+                            _is_safe_const_xml776 = (
+                                fn_name in ("fromstring", "parseString")
+                                and isinstance(_xml_text776, str)
+                                and "<!ENTITY" not in _xml_text776.upper()
+                                and "<!DOCTYPE" not in _xml_text776.upper()
+                            )
+                            _parser_arg776 = next((kw.value for kw in node.keywords if kw.arg == "parser"), None)
+                            if _parser_arg776 is None and len(node.args) > 1:
+                                _parser_arg776 = node.args[1]
+                            if isinstance(_parser_arg776, ast.Name):
+                                _prec776 = _assignment_records(self.assignments_by_scope, _parser_arg776.id, scope_id, lineno)
+                                _parser_arg776 = _prec776[-1].value_node if len(_prec776) == 1 else None
+                            _is_safe_lxml_parser776 = False
+                            if isinstance(_parser_arg776, ast.Call):
+                                _pcanon776 = self.resolve_canonical_name(_parser_arg776.func, scope_id) or (dotted_name(_parser_arg776.func) or "")
+                                _pleaf776 = _pcanon776.rsplit(".", 1)[-1]
+                                if _pleaf776 == "XMLParser" and "xml.etree" not in _pcanon776:
+                                    _pkw776 = {kw.arg: _eval_static_constant(kw.value, self.assignments_by_scope, scope_id, lineno) for kw in _parser_arg776.keywords if kw.arg}
+                                    if _pkw776.get("resolve_entities") is False and _pkw776.get("no_network") is True:
+                                        _is_safe_lxml_parser776 = True
+                            if (_is_safe_const_xml776
+                                    or _is_safe_lxml_parser776
+                                    or self._cwe611_func_has_expat_doctype_guard(node, scope_id)
                                     or (not self.audit_all
                                         and "ultralytics/utils/" in _fp776_l
                                         and not any(tok in _fp776_l for tok in CWE22_CORPUS_SHIELD_TOKENS)
@@ -43688,7 +43776,12 @@ class TaintTracker:
                                         and not self._c78_expr_has_request_taint(node))):
                                 cwe_meta = None
                             else:
-                                cwe_meta = {"operation": "XML_ENTITY_EXPANSION", "category": "XML_ENTITY_EXPANSION", "cwe": "CWE-776"}
+                                cwe_meta = {
+                                    "operation": "XML_ENTITY_EXPANSION",
+                                    "category": "XML_ENTITY_EXPANSION",
+                                    "cwe": "CWE-776",
+                                    "callee": _canon776 or name,
+                                }
 
                     # ─── CWE-770: Unbounded Read ───
                     elif fn_name in ("read", "recv") and len(node.args) == 0 and not getattr(node, "keywords", []):
@@ -43962,13 +44055,22 @@ class TaintTracker:
                         continue
                     seen.add(dedupe_key)
                     sink_id = self.next_sink_id()
+                    _meta_b3b = {
+                        "sink_type": cwe_meta["category"],
+                        "category": cwe_meta["category"],
+                        "cwe": cwe_meta["cwe"],
+                    }
+                    if "callee" in cwe_meta:
+                        _callee_b3b = cwe_meta["callee"]
+                        _meta_b3b["callee"] = _callee_b3b
+                        _meta_b3b["message"] = f"{cwe_meta['cwe']}: {cwe_meta['operation']} ({_callee_b3b})"
                     sink_node = SecurityNode(
                         id=sink_id,
                         node_type=NodeType.SINK,
                         symbol=cwe_meta["operation"],
                         operation=cwe_meta["operation"],
                         location=location(node, file_path),
-                        metadata={"sink_type": cwe_meta["category"], "category": cwe_meta["category"], "cwe": cwe_meta["cwe"]},
+                        metadata=_meta_b3b,
                     )
                     self.sinks.append(sink_node)
                     self.sink_records.append(SinkRecord(
@@ -47943,10 +48045,23 @@ class TaintTracker:
                     continue
                 node_location = CodeLocation(file_path, line, line, 0, 0)
                 bucket = cwe89_by_location.get((node_location.file, node_location.line_start))
-                match = (
-                    next((r for r in bucket if self._node_identity(r.node) == self._node_identity(call)), None)
-                    or bucket[0]
-                ) if bucket else None
+                match = None
+                if bucket:
+                    call_id = self._node_identity(call)
+                    match = next((r for r in bucket if self._node_identity(r.node) == call_id), None)
+                    if match is None and len(bucket) == 1:
+                        only = bucket[0]
+                        if (
+                            (
+                                getattr(only.node, "lineno", None) == getattr(call, "lineno", None)
+                                and getattr(only.node, "col_offset", None) == getattr(call, "col_offset", None)
+                            )
+                            or (
+                                query_expr is not None
+                                and self._node_identity(only.node) == self._node_identity(query_expr)
+                            )
+                        ):
+                            match = only
                 if match is not None:
                     meta = match.security_node.metadata
                     if not any(key.endswith("source_id") for key in meta):
@@ -49032,7 +49147,7 @@ class TaintTracker:
         pruned: set[str] = set()
         buffer_records: list = []
         kept_sinks = []
-        sanitizer_segments = {"secure_filename", "basename", "abspath", "realpath", "commonpath"}
+        sanitizer_segments = {"secure_filename", "basename"}
 
         def _assigned_before(name: str, scope_id: str, lineno: int):
             records = self.assignments_by_scope.get((scope_id, name), [])
@@ -49534,9 +49649,12 @@ class TaintTracker:
                 if self._c22_cleanup_is_temp_teardown(node, path_arg, scope_id, lineno):
                     continue
 
-                # Proven canonical containment: `<target> = (...).resolve()` followed by
-                # `if not <target>.is_relative_to(<base>): raise/return/continue/break`
-                # (with no reassignment of `<target>` before this sink).
+                # Proven canonical containment: `<target> = (...).resolve()` or `realpath/abspath(...)`
+                # followed by a dominating guard:
+                #   1. `<target>.is_relative_to(<base>)`
+                #   2. `os.path.commonpath([<base>, <target>]) == <base>`
+                #   3. `<target>.startswith(<base> + os.sep)` (strictly rejects bare `.startswith(base)`)
+                # with no reassignment of `<target>` before this sink.
                 def _is_canonical_is_relative_to_guarded(_parg: ast.AST, _sid: str, _ln: int) -> bool:
                     if not isinstance(_parg, ast.Name):
                         return False
@@ -49545,26 +49663,63 @@ class TaintTracker:
                         return False
                     _tname = _parg.id
                     _assign_rec = _assigned_before(_tname, _sid, _ln)
-                    _is_resolved_assign = (
-                        _assign_rec is not None
-                        and isinstance(_assign_rec.value_node, ast.Call)
-                        and isinstance(_assign_rec.value_node.func, ast.Attribute)
-                        and _assign_rec.value_node.func.attr == "resolve"
-                    )
+                    _is_resolved_assign = False
+                    if _assign_rec is not None and isinstance(_assign_rec.value_node, ast.Call):
+                        _af = _assign_rec.value_node.func
+                        _aseg = _af.attr if isinstance(_af, ast.Attribute) else (_af.id if isinstance(_af, ast.Name) else "")
+                        _is_resolved_assign = _aseg in ("resolve", "realpath", "abspath")
 
-                    def _matches_rel_to(_call: ast.AST) -> bool:
-                        if not (isinstance(_call, ast.Call) and isinstance(_call.func, ast.Attribute)
-                                and _call.func.attr == "is_relative_to" and _call.args):
-                            return False
-                        _recv = _call.func.value
-                        if isinstance(_recv, ast.Name) and _recv.id == _tname and _is_resolved_assign:
+                    def _references_target(_expr: ast.AST) -> bool:
+                        if isinstance(_expr, ast.Name) and _expr.id == _tname and _is_resolved_assign:
                             return True
-                        if (isinstance(_recv, ast.Call) and isinstance(_recv.func, ast.Attribute)
-                                and _recv.func.attr == "resolve"
-                                and isinstance(_recv.func.value, ast.Name)
-                                and _recv.func.value.id == _tname):
+                        if (isinstance(_expr, ast.Call) and isinstance(_expr.func, ast.Attribute)
+                                and _expr.func.attr in ("resolve", "realpath", "abspath")
+                                and any(isinstance(a, ast.Name) and a.id == _tname for a in _expr.args)):
+                            return True
+                        if (isinstance(_expr, ast.Call) and isinstance(_expr.func, ast.Attribute)
+                                and _expr.func.attr == "resolve"
+                                and isinstance(_expr.func.value, ast.Name)
+                                and _expr.func.value.id == _tname):
                             return True
                         return False
+
+                    def _is_commonpath_guard(_expr: ast.AST, negated: bool) -> bool:
+                        if not isinstance(_expr, ast.Compare) or len(_expr.ops) != 1 or len(_expr.comparators) != 1:
+                            return False
+                        _op_ok = isinstance(_expr.ops[0], ast.NotEq) if negated else isinstance(_expr.ops[0], ast.Eq)
+                        if not _op_ok:
+                            return False
+                        for _lhs, _rhs in ((_expr.left, _expr.comparators[0]), (_expr.comparators[0], _expr.left)):
+                            if not isinstance(_lhs, ast.Call):
+                                continue
+                            _lseg = _lhs.func.attr if isinstance(_lhs.func, ast.Attribute) else (
+                                _lhs.func.id if isinstance(_lhs.func, ast.Name) else ""
+                            )
+                            if _lseg != "commonpath" or not _lhs.args:
+                                continue
+                            _seq = _lhs.args[0]
+                            _elts = _seq.elts if isinstance(_seq, (ast.List, ast.Tuple)) else []
+                            _rhs_dump = ast.dump(_rhs, include_attributes=False)
+                            _elt_dumps = [ast.dump(_e, include_attributes=False) for _e in _elts]
+                            if (
+                                len(_elts) >= 2
+                                and any(_references_target(_e) for _e in _elts)
+                                and _rhs_dump in _elt_dumps
+                                and not _references_target(_rhs)
+                            ):
+                                return True
+                        return False
+
+                    def _matches_containment(_test: ast.AST, negated: bool) -> bool:
+                        if isinstance(_test, ast.Call) and isinstance(_test.func, ast.Attribute):
+                            if _test.func.attr == "is_relative_to" and _test.args:
+                                return _references_target(_test.func.value)
+                            if _test.func.attr == "startswith" and _test.args:
+                                return (
+                                    _references_target(_test.func.value)
+                                    and TaintTracker._c22_is_sep_guarded_startswith(_test)
+                                )
+                        return _is_commonpath_guard(_test, negated)
 
                     def _reassigned_between(_start_ln: int, _end_ln: int) -> bool:
                         for _rec in self.assignments_by_scope.get((_sid, _tname), ()):
@@ -49576,15 +49731,19 @@ class TaintTracker:
                         if not isinstance(_st, ast.If) or not _st.body:
                             continue
                         _if_ln = getattr(_st, "lineno", 0)
-                        if (isinstance(_st.test, ast.UnaryOp) and isinstance(_st.test.op, ast.Not)
-                                and _matches_rel_to(_st.test.operand)):
+                        _neg_hit = (
+                            (isinstance(_st.test, ast.UnaryOp) and isinstance(_st.test.op, ast.Not)
+                             and _matches_containment(_st.test.operand, negated=False))
+                            or _is_commonpath_guard(_st.test, negated=True)
+                        )
+                        if _neg_hit:
                             _terminates = any(
                                 isinstance(_b, (ast.Raise, ast.Return, ast.Continue, ast.Break))
                                 for _b in _st.body
                             )
                             if _terminates and _if_ln < _ln and not _reassigned_between(_if_ln, _ln):
                                 return True
-                        elif _matches_rel_to(_st.test):
+                        elif _matches_containment(_st.test, negated=False):
                             _b_start = _st.body[0].lineno
                             _b_end = max((getattr(_b, "end_lineno", None) or _b.lineno) for _b in _st.body)
                             if _b_start <= _ln <= _b_end and not _reassigned_between(_if_ln, _ln):
@@ -57720,27 +57879,54 @@ class TaintTracker:
                         continue
 
                 def _emit_phase_edge(src_fallback, tf_fallback, edge_kind="CONFIRMED_DATA_FLOW", edge_conf=1.0):
-                    if target_expr is not None and edge_kind == "CONFIRMED_DATA_FLOW":
-                        _pt = self.resolve_expression(
-                            target_expr, sink, record.scope_id, record.lineno,
-                            call_context=record.call_context,
-                        )
-                        if (
-                            _pt.state == TaintState.TAINTED
-                            and _pt.source_id
-                            and _pt.confidence >= 1.0
-                        ):
-                            _pg = self._build_proof_graph(_pt, sink, record, cwe or "")
-                            _tf = " -> ".join(_pt.path) if _pt.path else (_pt.last_operation or tf_fallback)
-                            self.edges.append(DataFlowEdge(
-                                source_id=_pt.source_id,
-                                target_id=sink.id,
-                                kind="CONFIRMED_DATA_FLOW",
-                                confidence=_pt.confidence,
-                                transform=_tf,
-                                proof_graph=_pg,
-                            ))
-                            return
+                    is_debug_c117 = (
+                        cwe == "CWE-117"
+                        and isinstance(record.node, ast.Call)
+                        and isinstance(record.node.func, ast.Attribute)
+                        and record.node.func.attr == "debug"
+                    )
+                    if is_debug_c117:
+                        self.edges.append(DataFlowEdge(
+                            source_id=src_fallback,
+                            target_id=sink.id,
+                            kind="POTENTIAL_DATA_FLOW",
+                            confidence=0.35,
+                            transform=tf_fallback,
+                        ))
+                        return
+                    if edge_kind == "CONFIRMED_DATA_FLOW" and (
+                        target_expr is not None
+                        or (cwe == "CWE-117" and isinstance(record.node, ast.Call))
+                    ):
+                        _candidates = [target_expr] if target_expr is not None else []
+                        if cwe == "CWE-117" and isinstance(record.node, ast.Call):
+                            for _a117 in record.node.args:
+                                if _a117 is not target_expr:
+                                    _candidates.append(_a117)
+                            for _kw117 in record.node.keywords:
+                                if _kw117.value is not target_expr:
+                                    _candidates.append(_kw117.value)
+                        for _cand in _candidates:
+                            _pt = self.resolve_expression(
+                                _cand, sink, record.scope_id, record.lineno,
+                                call_context=record.call_context,
+                            )
+                            if (
+                                _pt.state == TaintState.TAINTED
+                                and _pt.source_id
+                                and _pt.confidence >= 1.0
+                            ):
+                                _pg = self._build_proof_graph(_pt, sink, record, cwe or "")
+                                _tf = " -> ".join(_pt.path) if _pt.path else (_pt.last_operation or tf_fallback)
+                                self.edges.append(DataFlowEdge(
+                                    source_id=_pt.source_id,
+                                    target_id=sink.id,
+                                    kind="CONFIRMED_DATA_FLOW",
+                                    confidence=_pt.confidence,
+                                    transform=_tf,
+                                    proof_graph=_pg,
+                                ))
+                                return
                     self.edges.append(DataFlowEdge(
                         source_id=src_fallback,
                         target_id=sink.id,
@@ -57763,17 +57949,12 @@ class TaintTracker:
 
                 p10_source_id = sink.metadata.get("p10_source_id")
                 if p10_source_id:
-                    self.edges.append(DataFlowEdge(
-                        source_id=p10_source_id,
-                        target_id=sink.id,
-                        kind="CONFIRMED_DATA_FLOW",
-                        confidence=1.0,
-                        transform=op or "HTTP_RESPONSE_WRITE",
-                    ))
+                    _emit_phase_edge(p10_source_id, op or "HTTP_RESPONSE_WRITE")
                     continue
 
                 p9_source_id = sink.metadata.get("p9_source_id")
                 if p9_source_id:
+                    # Structural-only (CWE-798 hardcoded credential literal, CWE-1333 ReDoS pattern).
                     self.edges.append(DataFlowEdge(
                         source_id=p9_source_id,
                         target_id=sink.id,
@@ -57785,24 +57966,37 @@ class TaintTracker:
 
                 p8_source_id = sink.metadata.get("p8_source_id")
                 if p8_source_id:
-                    self.edges.append(DataFlowEdge(
-                        source_id=p8_source_id,
-                        target_id=sink.id,
-                        kind="CONFIRMED_DATA_FLOW",
-                        confidence=1.0,
-                        transform=op or f"{cwe.lower()}_phase8_violation",
-                    ))
+                    if cwe == "CWE-601":
+                        _emit_phase_edge(p8_source_id, op or f"{cwe.lower()}_phase8_violation")
+                    else:
+                        # Structural-only (CWE-328 weak hash, CWE-614/1004 missing cookie flags).
+                        self.edges.append(DataFlowEdge(
+                            source_id=p8_source_id,
+                            target_id=sink.id,
+                            kind="CONFIRMED_DATA_FLOW",
+                            confidence=1.0,
+                            transform=op or f"{cwe.lower()}_phase8_violation",
+                        ))
                     continue
 
                 p7_source_id = sink.metadata.get("p7_source_id")
                 if p7_source_id:
-                    self.edges.append(DataFlowEdge(
-                        source_id=p7_source_id,
-                        target_id=sink.id,
-                        kind="CONFIRMED_DATA_FLOW",
-                        confidence=1.0,
-                        transform=op or f"{cwe.lower()}_phase7_violation",
-                    ))
+                    _p7_leaf = (
+                        (dotted_name(record.node.func) or "").rsplit(".", 1)[-1]
+                        if isinstance(record.node, ast.Call)
+                        else ""
+                    )
+                    if cwe in ("CWE-611", "CWE-1336") and _p7_leaf not in ("XMLParser", "Environment"):
+                        _emit_phase_edge(p7_source_id, op or f"{cwe.lower()}_phase7_violation")
+                    else:
+                        # Structural-only (CWE-319 cleartext scheme, XMLParser/Environment config).
+                        self.edges.append(DataFlowEdge(
+                            source_id=p7_source_id,
+                            target_id=sink.id,
+                            kind="CONFIRMED_DATA_FLOW",
+                            confidence=1.0,
+                            transform=op or f"{cwe.lower()}_phase7_violation",
+                        ))
                     continue
 
                 p6_source_id = sink.metadata.get("p6_source_id")
