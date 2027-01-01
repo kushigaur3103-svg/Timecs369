@@ -128,17 +128,49 @@ jobs:
 
 
           def rule_catalog(run_data):
-              """ruleId -> rule object.
+              """ruleId -> rule object across driver.rules and tool.extensions[].rules.
 
-              Measured on real output: Semgrep OSS 1.178 SARIF results carry `ruleIndex: None`, so an
-              index-based lookup returns {} and every CWE in the rule metadata is lost - the scoreboard
-              then says Semgrep covered 0 CWEs even when it reported findings. Joining on `ruleId` is
-              the reliable lookup; `ruleIndex` stays as a fallback for tools that do emit it.
+              Semgrep OSS 1.178 SARIF results carry `ruleIndex: None` (join on `ruleId`);
+              CodeQL SARIF keeps `driver.rules = []` and stores rules in `tool.extensions[i].rules`,
+              referenced via `result.rule = {"id": ..., "index": ..., "toolComponent": {"index": i}}`.
               """
-              rules = run_data.get("tool", {}).get("driver", {}).get("rules", []) or []
-              catalog = {rule.get("id"): rule for rule in rules
-                         if isinstance(rule, dict) and rule.get("id")}
-              return catalog, rules
+              tool = run_data.get("tool", {}) or {}
+              rules = (tool.get("driver", {}) or {}).get("rules", []) or []
+              ext_rules = [
+                  (ext.get("rules", []) or []) if isinstance(ext, dict) else []
+                  for ext in (tool.get("extensions", []) or [])
+              ]
+              catalog = {}
+              for rule in rules:
+                  if isinstance(rule, dict) and rule.get("id"):
+                      catalog[rule.get("id")] = rule
+              for erules in ext_rules:
+                  for rule in erules:
+                      if isinstance(rule, dict) and rule.get("id") and rule.get("id") not in catalog:
+                          catalog[rule.get("id")] = rule
+              return catalog, rules, ext_rules
+
+
+          def resolve_rule(res, catalog, rules, ext_rules):
+              rule = catalog.get(res.get("ruleId", ""))
+              if rule is not None:
+                  return rule
+              res_rule = res.get("rule") if isinstance(res.get("rule"), dict) else None
+              if res_rule is not None:
+                  rule = catalog.get(res_rule.get("id", ""))
+                  if rule is not None:
+                      return rule
+                  tc = res_rule.get("toolComponent")
+                  tc_idx = tc.get("index") if isinstance(tc, dict) else None
+                  r_idx = res_rule.get("index")
+                  if isinstance(tc_idx, int) and 0 <= tc_idx < len(ext_rules):
+                      erules = ext_rules[tc_idx]
+                      if isinstance(r_idx, int) and 0 <= r_idx < len(erules):
+                          return erules[r_idx] or {}
+                  elif tc_idx is None and isinstance(r_idx, int) and 0 <= r_idx < len(rules):
+                      return rules[r_idx] or {}
+              index = res.get("ruleIndex", -1)
+              return (rules[index] if isinstance(index, int) and 0 <= index < len(rules) else {}) or {}
 
 
           def _cwe_numbers(*values):
@@ -187,12 +219,9 @@ jobs:
           def cwe_ids(data):
               ids = set()
               for run in data.get("runs", []):
-                  catalog, rules = rule_catalog(run)
+                  catalog, rules, ext_rules = rule_catalog(run)
                   for res in run.get("results", []):
-                      rule = catalog.get(res.get("ruleId"))
-                      if rule is None:
-                          index = res.get("ruleIndex", -1)
-                          rule = rules[index] if isinstance(index, int) and 0 <= index < len(rules) else {}
+                      rule = resolve_rule(res, catalog, rules, ext_rules)
                       ids |= extract_cwes(res, rule)
               return ids
 
@@ -201,7 +230,7 @@ jobs:
               """One (file, line, rule, category, message) tuple per SARIF result."""
               out = []
               for run in data.get("runs", []):
-                  catalog, rules = rule_catalog(run)
+                  catalog, rules, ext_rules = rule_catalog(run)
                   for res in run.get("results", []):
                       uri, line = "?", "?"
                       for loc in res.get("locations", []):
@@ -209,11 +238,7 @@ jobs:
                           uri = place.get("artifactLocation", {}).get("uri", uri)
                           line = place.get("region", {}).get("startLine", line)
                           break
-                      rule = catalog.get(res.get("ruleId", ""))
-                      if rule is None:
-                          index = res.get("ruleIndex", -1)
-                          rule = rules[index] if isinstance(index, int) and 0 <= index < len(rules) else {}
-                      rule = rule or {}
+                      rule = resolve_rule(res, catalog, rules, ext_rules)
                       category = rule.get("shortDescription", {}).get("text", "") or rule.get("name", "")
                       message = (res.get("message", {}).get("text", "") or "").replace("|", "/")[:90]
                       out.append((uri, line, res.get("ruleId", "") or rule.get("id", "") or "?",

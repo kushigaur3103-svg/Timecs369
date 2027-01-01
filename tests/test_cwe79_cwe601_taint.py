@@ -128,9 +128,9 @@ def txt_view():
     user_input = request.args.get('name')
     return render_template('memo.txt', name=user_input)
 
-def csv_view():
-    data = request.args.get('data')
-    return render_template('export.csv', content=data)
+def svg_view():
+    label = request.args.get('label')
+    return render_template('card.svg', label=label)
 
 def xml_view():
     payload = request.args.get('xml')

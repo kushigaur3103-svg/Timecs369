@@ -769,6 +769,8 @@ SOURCE_REGISTRY = {
     "request.get_json": {"operation": "HTTP_BODY_JSON_ACCESS", "source_type": "USER_CONTROLLED"},
     "request.get_data": {"operation": "HTTP_BODY_ACCESS", "source_type": "USER_CONTROLLED"},
     "request.headers.get": {"operation": "HTTP_HEADER_ACCESS", "source_type": "USER_CONTROLLED"},
+    "request.referrer": {"operation": "HTTP_HEADER_ACCESS", "source_type": "USER_CONTROLLED"},
+    "request.referer": {"operation": "HTTP_HEADER_ACCESS", "source_type": "USER_CONTROLLED"},
     "request.cookies.get": {"operation": "HTTP_COOKIE_ACCESS", "source_type": "USER_CONTROLLED"},
     "request.files.get": {"operation": "HTTP_FILE_UPLOAD_ACCESS", "source_type": "USER_CONTROLLED"},
     "request.files.getlist": {"operation": "HTTP_FILE_UPLOAD_ACCESS", "source_type": "USER_CONTROLLED"},
@@ -21183,7 +21185,10 @@ class TaintTracker:
             canon = self.resolve_canonical_name(expr.func, scope_id) or ""
         return (
             canon in self._CWE611_SAFE_TOSTRING_CANONS
-            or raw_d in self._CWE611_SAFE_TOSTRING_DOTTED
+            or (
+                raw_d in self._CWE611_SAFE_TOSTRING_DOTTED
+                and (not canon or canon.startswith(("xml.", "lxml.", "defusedxml.")))
+            )
             or canon.endswith((".ElementTree.tostring", ".cElementTree.tostring"))
         )
 
@@ -30965,6 +30970,67 @@ class TaintTracker:
             return True
         return bool(cls._C798_ENGLISH_WORD_TOKEN_RE.match(token))
 
+    # SQL format clauses (e.g. `,password=PASSWORD(%s)`, `PASSWORD('%s')`, `IDENTIFIED BY %s`)
+    # describe query templates rather than embedded credentials; concrete quoted literals stay loud.
+    _C798_SQL_FORMAT_PLACEHOLDER = r"""['"]?(?:%s|%\([A-Za-z_][A-Za-z0-9_]*\)s|\{[A-Za-z0-9_]*\}|\?)['"]?"""
+    _C798_SQL_FORMAT_CLAUSE_RE = re.compile(
+        r"^\s*,?\s*(?:"
+        r"(?:authentication_string|password|passwd)\s*=\s*(?:password\s*\(\s*"
+        + _C798_SQL_FORMAT_PLACEHOLDER
+        + r"\s*\)|"
+        + _C798_SQL_FORMAT_PLACEHOLDER
+        + r")"
+        r"|set\s+password(?:\s+for\s+[^=]+)?\s*=\s*(?:password\s*\(\s*"
+        + _C798_SQL_FORMAT_PLACEHOLDER
+        + r"\s*\)|"
+        + _C798_SQL_FORMAT_PLACEHOLDER
+        + r")"
+        r"|(?:alter\s+user\s+\S+\s+)?identified\s+by\s+"
+        + _C798_SQL_FORMAT_PLACEHOLDER
+        + r"|password\s*\(\s*"
+        + _C798_SQL_FORMAT_PLACEHOLDER
+        + r"\s*\))\s*[,;]?\s*$",
+        re.IGNORECASE,
+    )
+
+    _C798_SERVICE_URL_RE = re.compile(
+        r"(?:postgres|postgresql|mysql|mongodb|redis|amqp)://([^:/\s'\"?#]+):([^@/\s'\"]{6,})@([^:/\s'\"?#]+)",
+        re.IGNORECASE,
+    )
+    _C798_URL_PLACEHOLDER_WORDS = (
+        "example", "changeme", "placeholder", "dummy", "test", "sample",
+        "your_", "xxxx", "123456", "password", "secret", "fake", "mock",
+        "replace_me", "redacted",
+    )
+    _C798_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "0.0.0.0", "::1"})
+
+    @classmethod
+    def _c798_has_service_url_password(cls, value: str) -> bool:
+        """True only for a concrete DB/broker URL carrying a non-placeholder embedded password."""
+        if not value or any(ch.isspace() for ch in value.strip()):
+            return False
+        m = cls._C798_SERVICE_URL_RE.search(value)
+        if not m:
+            return False
+        user, pwd, host = m.group(1), m.group(2), m.group(3).lower()
+        if any(tok in pwd for tok in ("%", "{", "}", "$", "<", ">", "*", "...")):
+            return False
+        if re.fullmatch(r"[*xX._-]+", pwd):
+            return False
+        pwd_low = pwd.lower()
+        if any(w in pwd_low for w in cls._C798_URL_PLACEHOLDER_WORDS):
+            return False
+        if user.lower() == pwd_low and host in cls._C798_LOOPBACK_HOSTS:
+            return False
+        return True
+
+    @classmethod
+    def _c798_is_sql_format_clause(cls, value: str) -> bool:
+        """True only for SQL password assignment/auth clauses whose value is a format placeholder."""
+        if not value or CWE798_SECRET_FINGERPRINT_RE.search(value):
+            return False
+        return bool(cls._C798_SQL_FORMAT_CLAUSE_RE.match(value))
+
     @staticmethod
     def _c798_is_regex_or_scanner_definition(
         value: str,
@@ -31338,15 +31404,17 @@ class TaintTracker:
                             if not registry_target_name and t_str:
                                 registry_target_name = t_str
                         _is_vendor_literal_798 = bool(CWE798_VENDOR_LITERAL_RE.match(value_node.value.strip()))
-                        if not _is_vendor_literal_798 and not any(t and CWE798_TARGET_RE.match(t) for t in target_strs):
+                        _is_service_url_798 = self._c798_has_service_url_password(value_node.value)
+                        if not _is_vendor_literal_798 and not _is_service_url_798 and not any(t and CWE798_TARGET_RE.match(t) for t in target_strs):
                             continue
                         # Suppress known test/dummy strings, non-credential UI constants, and regex/scanner definitions
                         if _is_cwe798_dummy_string(value_node.value, registry_target_name) \
+                                or self._c798_is_sql_format_clause(value_node.value) \
                                 or self._c798_is_regex_or_scanner_definition(
                                     value_node.value, registry_target_name, file_path,
                                     tree=tree, value_node=value_node) \
                                 or self._c798_value_is_non_credential_constant(value_node.value, registry_target_name, file_path) \
-                                or self._c798_is_clean_default_const_key(value_node.value, registry_target_name, file_path):
+                                or (not _is_service_url_798 and self._c798_is_clean_default_const_key(value_node.value, registry_target_name, file_path)):
                             pass  # Skip this assignment - it's a test placeholder, UI message, or regex pattern
                         else:
                             cwe_meta = {"operation": "HARDCODED_CREDENTIAL", "category": "HARDCODED_CREDENTIALS", "cwe": "CWE-798"}
@@ -36148,7 +36216,7 @@ class TaintTracker:
     @staticmethod
     def _c117_is_opaque_id_arg(arg: ast.AST, call: ast.Call) -> bool:
         """True for structured logger args that only log opaque IDs (*_id, sid, scope)."""
-        if not isinstance(call.args[0], ast.Constant) or not isinstance(call.args[0].value, str):
+        if not call.args or not isinstance(call.args[0], ast.Constant) or not isinstance(call.args[0].value, str):
             return False
         fmt = call.args[0].value
         if "%s" not in fmt and "{" not in fmt:
@@ -36632,6 +36700,7 @@ class TaintTracker:
 
     _C601_RAW_HTTP_INPUT_ATTRS = frozenset({
         "args", "GET", "form", "POST", "query_params", "values", "data", "json",
+        "referrer", "referer",
     })
     _C601_RAW_HTTP_INPUT_CALLS = frozenset({
         "get_argument", "get_arguments", "get_query_argument", "get_query_arguments",
@@ -36809,6 +36878,7 @@ class TaintTracker:
             for arm in arms:
                 resolved = self._c22_path_expression(arm, table, use_lineno)
                 if self._c117_request_read(arm) or self._c117_request_read(resolved) \
+                        or self._c601_has_raw_http_redirect_input(arm) \
                         or self._blindspot_reads_client_input(arm, table, use_lineno):
                     return arm
         return None
@@ -40009,6 +40079,7 @@ class TaintTracker:
                 consumed_ssrf: dict[str, set[str]] = {}
                 validated: dict[str, set[str]] = {}
                 nan_guarded: dict[str, set[str]] = {}
+                nan_self_taint_calls: set[int] = set()
 
                 for node in reachable:
                     # Two proofs that a converted number is vouched for inside the same function,
@@ -40081,6 +40152,15 @@ class TaintTracker:
                         is_taint = _is_request_taint_expr(value, scope)
                         if not is_taint and isinstance(value, ast.Name):
                             is_taint = value.id in route_params.get(owner_scope, set())
+                        if (not is_taint
+                                and isinstance(value, ast.Call)
+                                and isinstance(value.func, ast.Name)
+                                and value.func.id in CLUSTER2_NAN_CONVERSIONS
+                                and len(value.args) == 1
+                                and isinstance(value.args[0], ast.Name)
+                                and value.args[0].id in names
+                                and (scope, value.args[0].id) in taint_vars):
+                            nan_self_taint_calls.add(id(value))
                         for name in names:
                             if is_taint:
                                 taint_vars[(scope, name)] = node
@@ -40579,7 +40659,8 @@ class TaintTracker:
                                             and arg.func.id in CLUSTER2_NAN_SAFE_WRAPPERS)
                         tainted_arg = False
                         if isinstance(arg, ast.Name):
-                            tainted_arg = ((scope, arg.id) in taint_vars or
+                            tainted_arg = (id(node) in nan_self_taint_calls or
+                                           (scope, arg.id) in taint_vars or
                                            arg.id in route_params.get(fn_scope or "", set()) or
                                            arg.id in route_params.get(scope, set()))
                         elif isinstance(arg, (ast.Call, ast.Subscript, ast.Attribute)):
@@ -53312,6 +53393,7 @@ class TaintTracker:
                         )
                         _ku_set, _ld_set = _ensure_c798_usage()
                         if (_credential_is_concrete(cred_literal, cred_name)
+                                and not self._c798_is_sql_format_clause(cred_literal)
                                 and not self._c798_is_regex_or_scanner_definition(
                                     cred_literal, cred_exact_name, self.file_paths.get(mod_name, ""),
                                     tree=tree, value_node=value_node)

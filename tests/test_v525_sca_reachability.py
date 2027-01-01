@@ -292,10 +292,10 @@ class TestVersionBump525(unittest.TestCase):
         pyproject_txt = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         m = re.search(r'^version\s*=\s*"([^"]+)"', pyproject_txt, re.MULTILINE)
         self.assertIsNotNone(m)
-        self.assertEqual(m.group(1), "5.3.0")
+        self.assertEqual(m.group(1), "5.3.2")
 
         banner_txt = (REPO_ROOT / "banner.py").read_text(encoding="utf-8")
-        self.assertIn('VERSION = "5.3.0"', banner_txt)
+        self.assertIn('VERSION = "5.3.2"', banner_txt)
 
 
 if __name__ == "__main__":

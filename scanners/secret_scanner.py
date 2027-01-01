@@ -504,6 +504,7 @@ def audit_secret_files(files: Dict[str, str]) -> List[Dict[str, Any]]:
                 "severity": severity,
                 "category": CATEGORY,
                 "confidence": "HIGH",
+                "proof_kind": "SECRET_PATTERN",
                 "secret_type": label,
                 "secret_kind": kind,
                 "evidence": redacted,

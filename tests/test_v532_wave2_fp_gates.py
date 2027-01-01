@@ -660,5 +660,241 @@ class TestSaltStackFPBatch3(unittest.TestCase):
         self.assertIn(3, tp_redos)
 
 
+class TestPhase1HotfixRegressions(unittest.TestCase):
+    def test_c117_opaque_id_arg_handles_empty_and_kwonly_calls(self):
+        import tempfile
+        from pathlib import Path
+        from ast_scanner import TaintTracker
+
+        src = "\n".join([
+            "import logging",
+            "from flask import Flask, request",
+            "app = Flask(__name__)",
+            "logger = logging.getLogger(__name__)",
+            "@app.route('/v')",
+            "def view():",
+            "    user_val = request.args.get('u')",
+            "    logger.info()",
+            "    logger.info(msg=user_val)",
+            "    logger.info('hi %s', user_val)",
+            "    return 'ok'",
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / "venafiapi.py"
+            fp.write_text(src, encoding="utf-8")
+            tr = TaintTracker(files={str(fp): src}, audit_all=False)
+            _, sinks, _ = tr.analyze()
+        c117_lines = {s.location.line_start for s in sinks if s.metadata.get("cwe") == "CWE-117"}
+        self.assertIn(9, c117_lines)
+        self.assertIn(10, c117_lines)
+        self.assertNotIn(8, c117_lines)
+
+    def test_cwe601_referrer_fallback_vs_url_for_and_validated(self):
+        from ast_scanner import TaintTracker
+
+        src = "\n".join([
+            "from flask import Flask, request, redirect, url_for",
+            "app = Flask(__name__)",
+            "@app.route('/tp_ref')",
+            "def tp_ref():",
+            "    return redirect(request.referrer or url_for('index'))",
+            "@app.route('/tp_ref1')",
+            "def tp_ref1():",
+            "    return redirect(request.referer or url_for('index'))",
+            "@app.route('/fp_urlfor')",
+            "def fp_urlfor():",
+            "    return redirect(url_for('index'))",
+            "@app.route('/fp_val')",
+            "def fp_val():",
+            "    target = request.referrer or url_for('index')",
+            "    if is_safe_url(target):",
+            "        return redirect(target)",
+            "    return redirect(url_for('index'))",
+        ])
+        for audit_all in (False, True):
+            tr = TaintTracker(files={"app.py": src}, audit_all=audit_all)
+            _, _, edges = tr.analyze()
+            c601 = {f["line"]: f for f in cli._findings_for(tr, edges) if f["cwe"] == "CWE-601"}
+            self.assertIn(5, c601, f"audit_all={audit_all} missed request.referrer fallback")
+            self.assertIn(8, c601, f"audit_all={audit_all} missed request.referer fallback")
+            self.assertNotIn(11, c601, f"audit_all={audit_all} falsely flagged url_for('index')")
+            self.assertNotIn(16, c601, f"audit_all={audit_all} falsely flagged validated redirect")
+
+    def test_cwe704_self_reassignment_preserves_low_clean_default_policy(self):
+        from ast_scanner import TaintTracker
+
+        src = "\n".join([
+            "from flask import Flask, request",
+            "app = Flask(__name__)",
+            "@app.route('/pay')",
+            "def pay():",
+            "    amount = request.form.get('amount')",
+            "    amount = float(amount)",
+            "    if amount <= 0:",
+            "        return 'bad'",
+            "    return 'ok'",
+            "@app.route('/safe')",
+            "def safe():",
+            "    val = float('1.5')",
+            "    return str(val)",
+        ])
+        tr_all = TaintTracker(files={"app.py": src}, audit_all=True)
+        _, sinks_all, edges_all = tr_all.analyze()
+        self.assertIn(6, {s.location.line_start for s in sinks_all if s.metadata.get("cwe") == "CWE-704"})
+        self.assertNotIn(12, {s.location.line_start for s in sinks_all if s.metadata.get("cwe") == "CWE-704"})
+        self.assertTrue(any(f["cwe"] == "CWE-704" and f["line"] == 6 for f in cli._findings_for(tr_all, edges_all)))
+
+        tr_clean = TaintTracker(files={"app.py": src}, audit_all=False)
+        _, _, edges_clean = tr_clean.analyze()
+        f_clean = [f for f in cli._findings_for(tr_clean, edges_clean) if f["cwe"] == "CWE-704"]
+        self.assertTrue(f_clean)
+        self.assertEqual(f_clean[0]["severity"], "LOW")
+        self.assertEqual(f_clean[0]["proof_kind"], "HEURISTIC_LOW")
+        kept, held = cli._apply_clean_default(f_clean)
+        self.assertEqual(kept, [])
+        self.assertEqual(len(held), 1)
+
+    def test_cwe798_sql_format_clause_vs_real_password(self):
+        from ast_scanner import TaintTracker
+
+        cases = [
+            ('password_sql = ",password=PASSWORD(%s)"\n', False),
+            ("password_sql = \" password=PASSWORD('%s')\"\n", False),
+            ('password_sql = "ALTER USER %s IDENTIFIED BY %s"\n', False),
+            ('password = "real%sSecret123!"\n', True),
+            ("password_sql = \",password=PASSWORD('RealSecret123')\"\n", True),
+        ]
+        for code, expect_loud in cases:
+            tr = TaintTracker(files={"mysql.py": code}, audit_all=False)
+            _, sinks, _ = tr.analyze()
+            has_798 = any(s.metadata.get("cwe") == "CWE-798" for s in sinks)
+            self.assertEqual(has_798, expect_loud, f"Unexpected CWE-798 verdict for {code!r}")
+
+    def test_cwe611_tostring_rejects_local_fake_et_alias(self):
+        import tempfile
+        from pathlib import Path
+        from ast_scanner import TaintTracker
+
+        src = "\n".join([
+            "import xml.etree.ElementTree as RealET",
+            "from xml.dom import minidom",
+            "class Fake:",
+            "    def tostring(self, x):",
+            "        return x",
+            "def fp_real(root):",
+            "    return minidom.parseString(RealET.tostring(root))",
+            "def tp_spoof(r):",
+            "    ET = Fake()",
+            "    return minidom.parseString(ET.tostring(r.text))",
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / "xml_spoof.py"
+            fp.write_text(src, encoding="utf-8")
+            tr = TaintTracker(files={str(fp): src}, audit_all=False)
+            _, sinks, edges = tr.analyze()
+            smap = {s.id: s for s in sinks}
+            lines = {
+                smap[e.target_id].location.line_start
+                for e in edges
+                if e.target_id in smap and smap[e.target_id].metadata.get("cwe") in ("CWE-611", "CWE-776")
+            }
+        self.assertNotIn(7, lines)
+        self.assertIn(10, lines)
+
+    def test_non_ast_emitters_backfill_truthful_proof_kind(self):
+        import iac_auditor
+        from scanners.sca_scanner import audit_sca_files
+
+        df = "FROM python:3.11\nENTRYPOINT [\"python\", \"app.py\"]\n"
+        iac_rows = iac_auditor.audit_dockerfile("Dockerfile", df, audit_all=False)
+        self.assertTrue(iac_rows)
+        # iac_auditor legacy rows are schema-pinned without proof_kind by container_iac_security_probe.py.
+        self.assertTrue(all("proof_kind" not in r for r in iac_rows))
+
+        sca_rows = audit_sca_files({"requirements.txt": "pyyaml==5.3.1\n"})
+        self.assertTrue(sca_rows)
+        self.assertTrue(all(r.get("proof_kind") == "MANIFEST_MATCH" for r in sca_rows))
+
+        sec_rows = audit_secret_files({"config.env": "API_KEY=ghp_" + "a1B2c3D4" * 5 + "\n"})
+        self.assertTrue(sec_rows)
+        self.assertTrue(all(r.get("proof_kind") == "SECRET_PATTERN" for r in sec_rows))
+
+        cf = cli.CrossFinding("CWE-89", "a.py", 10, "cross", "HIGH")
+        self.assertEqual(cf["proof_kind"], "CROSS_FILE_FLOW")
+        self.assertGreaterEqual(cli._PROOF_KIND_RANK["TAINT_PROOF"], cli._PROOF_KIND_RANK["MANIFEST_MATCH"])
+        self.assertGreaterEqual(cli._PROOF_KIND_RANK["TAINT_PROOF"], cli._PROOF_KIND_RANK["SECRET_PATTERN"])
+
+
+
+class TestCWE798BarePasswordClause(unittest.TestCase):
+    def test_bare_mysql_password_format_clause_vs_real_secret(self):
+        import tempfile
+        from pathlib import Path
+        from ast_scanner import TaintTracker
+
+        tok = "Zx9qLm4pK2v!"
+        src = "\n".join([
+            "def build_q(flag):",
+            "    if flag:",
+            "        password_sql = 'PASSWORD(%(password)s)'  # FP (line 3)",
+            "    else:",
+            "        password_sql = 'PASSWORD(%s)'  # FP (line 5)",
+            f"    password_sql_bad = \"PASSWORD('{tok}')\"  # TP (line 6)",
+            f"    password = '{tok}'  # TP (line 7)",
+            f"    passwd = 'pre%s{tok}'  # TP (line 8)",
+            "    return password_sql, password_sql_bad, password, passwd",
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / "mysql_clause.py"
+            fp.write_text(src, encoding="utf-8")
+            tr = TaintTracker(files={str(fp): src}, audit_all=False)
+            _, sinks, edges = tr.analyze()
+            smap = {s.id: s for s in sinks}
+            lines = {
+                smap[e.target_id].location.line_start
+                for e in edges
+                if e.target_id in smap and smap[e.target_id].metadata.get("cwe") == "CWE-798"
+            }
+        self.assertNotIn(3, lines)
+        self.assertNotIn(5, lines)
+        self.assertIn(6, lines)
+        self.assertIn(7, lines)
+        self.assertIn(8, lines)
+
+
+
+class TestCWE798ServiceUrlInPython(unittest.TestCase):
+    def test_embedded_db_url_password_vs_safe_templates(self):
+        import tempfile
+        from pathlib import Path
+        from ast_scanner import TaintTracker
+
+        tok = "Zx9qLm4pK2v8"
+        src = "\n".join([
+            f'db_url = "mysql://admin:{tok}@db.internal/app"  # TP (line 1)',
+            f'DATABASE_URL = "postgresql://app:{tok}@db.internal:5432/prod"  # TP (line 2)',
+            'broker = "sqla+mysql://airflow:airflow@localhost:3306/airflow"  # FP (line 3)',
+            'dsn_fmt = "mysql://admin:%s@db.internal/app"  # FP (line 4)',
+            'dsn_env = "postgresql://app:${DB_PASS}@db.internal/app"  # FP (line 5)',
+            'dsn_dummy = "mysql://admin:password@localhost/app"  # FP (line 6)',
+            'dsn_ex = "postgres://user:example_pass@db.internal/app"  # FP (line 7)',
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / "db_cfg.py"
+            fp.write_text(src, encoding="utf-8")
+            tr = TaintTracker(files={str(fp): src}, audit_all=False)
+            _, sinks, edges = tr.analyze()
+            smap = {s.id: s for s in sinks}
+            lines = {
+                smap[e.target_id].location.line_start
+                for e in edges
+                if e.target_id in smap and smap[e.target_id].metadata.get("cwe") == "CWE-798"
+            }
+        self.assertIn(1, lines)
+        self.assertIn(2, lines)
+        for fp_ln in (3, 4, 5, 6, 7):
+            self.assertNotIn(fp_ln, lines)
+
+
 if __name__ == "__main__":
     unittest.main()
