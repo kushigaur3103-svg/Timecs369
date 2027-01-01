@@ -1147,7 +1147,16 @@ def _family_message(family, primary, members_by_cwe):
     return f"{primary}: {operation}{suffix}"
 
 
-_PROOF_KIND_RANK = {"TAINT_PROOF": 4, "CONTEXT_FREE": 3, "SYNTHETIC_PATTERN": 2, "POTENTIAL": 1, "HEURISTIC_LOW": 0}
+_PROOF_KIND_RANK = {
+    "TAINT_PROOF": 4,
+    "CROSS_FILE_FLOW": 4,
+    "CONTEXT_FREE": 3,
+    "SECRET_PATTERN": 3,
+    "MANIFEST_MATCH": 2,
+    "SYNTHETIC_PATTERN": 2,
+    "POTENTIAL": 1,
+    "HEURISTIC_LOW": 0,
+}
 
 
 def _best_confidence_member(group):
@@ -2497,6 +2506,7 @@ class CrossFinding(dict):
             rule_id=cwe,
             severity="HIGH",
             confidence=confidence,
+            proof_kind="CROSS_FILE_FLOW",
             file_path=file_path,
             file=file_path,
             path=file_path,
@@ -2510,6 +2520,7 @@ class CrossFinding(dict):
         )
         self.category = "cross_file"
         self.confidence = confidence
+        self.proof_kind = "CROSS_FILE_FLOW"
         self.flow_trace = flow_trace or []
         self.cwe = cwe
         self.rule_id = cwe

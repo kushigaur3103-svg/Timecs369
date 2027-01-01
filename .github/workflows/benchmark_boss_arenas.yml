@@ -424,17 +424,46 @@ jobs:
           else:
               files, cwes, rules = set(), set(), set()
               for run_obj in data.get("runs", []):
-                  driver = run_obj.get("tool", {}).get("driver", {})
+                  tool = run_obj.get("tool", {}) or {}
+                  driver = tool.get("driver", {}) or {}
                   rule_list = driver.get("rules", []) or []
+                  ext_rules = [
+                      (ext.get("rules", []) or []) if isinstance(ext, dict) else []
+                      for ext in (tool.get("extensions", []) or [])
+                  ]
+                  # Join on ruleId across driver.rules and tool.extensions[].rules (CodeQL stores
+                  # rules under tool.extensions and references them via result.rule.toolComponent).
+                  catalog = {}
                   for rule in rule_list:
-                      rules.add(rule.get("id", ""))
-                  # Join on ruleId, not ruleIndex: Semgrep OSS SARIF carries `ruleIndex: None`, so an
-                  # index lookup loses every CWE stored in the rule metadata. Without this join a
-                  # finding whose only CWE is in `rules[].properties` would be reported as cwe=None.
-                  catalog = {rule.get("id"): rule for rule in rule_list
-                             if isinstance(rule, dict) and rule.get("id")}
+                      if isinstance(rule, dict) and rule.get("id"):
+                          rules.add(rule.get("id", ""))
+                          catalog[rule.get("id")] = rule
+                  for erules in ext_rules:
+                      for rule in erules:
+                          if isinstance(rule, dict) and rule.get("id"):
+                              rules.add(rule.get("id", ""))
+                              if rule.get("id") not in catalog:
+                                  catalog[rule.get("id")] = rule
                   for res in run_obj.get("results", []) or []:
-                      rule = catalog.get(res.get("ruleId", "")) or {}
+                      rule = catalog.get(res.get("ruleId", ""))
+                      if rule is None:
+                          res_rule = res.get("rule") if isinstance(res.get("rule"), dict) else None
+                          if res_rule is not None:
+                              rule = catalog.get(res_rule.get("id", ""))
+                              if rule is None:
+                                  tc = res_rule.get("toolComponent")
+                                  tc_idx = tc.get("index") if isinstance(tc, dict) else None
+                                  r_idx = res_rule.get("index")
+                                  if isinstance(tc_idx, int) and 0 <= tc_idx < len(ext_rules):
+                                      erules = ext_rules[tc_idx]
+                                      if isinstance(r_idx, int) and 0 <= r_idx < len(erules):
+                                          rule = erules[r_idx]
+                                  elif tc_idx is None and isinstance(r_idx, int) and 0 <= r_idx < len(rule_list):
+                                      rule = rule_list[r_idx]
+                      if rule is None:
+                          index = res.get("ruleIndex", -1)
+                          rule = rule_list[index] if isinstance(index, int) and 0 <= index < len(rule_list) else {}
+                      rule = rule or {}
                       uri, line = "?", 0
                       for loc in res.get("locations", []) or []:
                           place = loc.get("physicalLocation", {})
@@ -607,18 +636,51 @@ jobs:
                   return f"SARIF unreadable: {type(exc).__name__}", {}
 
 
+          def _resolve_sarif_rule(res, catalog, rules, ext_rules):
+              rule = catalog.get(res.get("ruleId", ""))
+              if rule is not None:
+                  return rule
+              res_rule = res.get("rule") if isinstance(res.get("rule"), dict) else None
+              if res_rule is not None:
+                  rule = catalog.get(res_rule.get("id", ""))
+                  if rule is not None:
+                      return rule
+                  tc = res_rule.get("toolComponent")
+                  tc_idx = tc.get("index") if isinstance(tc, dict) else None
+                  r_idx = res_rule.get("index")
+                  if isinstance(tc_idx, int) and 0 <= tc_idx < len(ext_rules):
+                      erules = ext_rules[tc_idx]
+                      if isinstance(r_idx, int) and 0 <= r_idx < len(erules):
+                          return erules[r_idx] or {}
+                  elif tc_idx is None and isinstance(r_idx, int) and 0 <= r_idx < len(rules):
+                      return rules[r_idx] or {}
+              index = res.get("ruleIndex", -1)
+              return (rules[index] if isinstance(index, int) and 0 <= index < len(rules) else {}) or {}
+
+
           def rows_of(path):
               """One row per finding: (file, line, cwe, ruleId, category, message)."""
               status, data = load_sarif(path)
               rows = []
               for run in data.get("runs", []):
-                  rules = run.get("tool", {}).get("driver", {}).get("rules", []) or []
-                  # Join on ruleId: Semgrep OSS SARIF results carry `ruleIndex: None`, so an
-                  # index-only lookup loses every CWE stored in the rule metadata.
-                  catalog = {rule.get("id"): rule for rule in rules
-                             if isinstance(rule, dict) and rule.get("id")}
+                  tool = run.get("tool", {}) or {}
+                  rules = (tool.get("driver", {}) or {}).get("rules", []) or []
+                  ext_rules = [
+                      (ext.get("rules", []) or []) if isinstance(ext, dict) else []
+                      for ext in (tool.get("extensions", []) or [])
+                  ]
+                  # Join on ruleId across driver.rules and tool.extensions[].rules (CodeQL puts
+                  # rules under tool.extensions and references them via result.rule.toolComponent).
+                  catalog = {}
+                  for r in rules:
+                      if isinstance(r, dict) and r.get("id"):
+                          catalog[r.get("id")] = r
+                  for erules in ext_rules:
+                      for r in erules:
+                          if isinstance(r, dict) and r.get("id") and r.get("id") not in catalog:
+                              catalog[r.get("id")] = r
                   for res in run.get("results", []):
-                      rule = catalog.get(res.get("ruleId", "")) or {}
+                      rule = _resolve_sarif_rule(res, catalog, rules, ext_rules)
                       uri, line = "?", 0
                       for loc in res.get("locations", []):
                           place = loc.get("physicalLocation", {})

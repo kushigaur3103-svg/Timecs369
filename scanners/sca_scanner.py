@@ -708,6 +708,7 @@ def audit_sca_files(files: Dict[str, str]) -> List[Dict[str, Any]]:
                 "related_cwes": ["CWE-1395"],
                 "reachability": "UNREACHABLE_MANIFEST_ONLY",
                 "confidence": "LOW",
+                "proof_kind": "MANIFEST_MATCH",
             }
             if marker_text:
                 finding["markers"] = [marker_text]
