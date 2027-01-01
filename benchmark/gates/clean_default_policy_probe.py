@@ -108,18 +108,18 @@ IMPORTER = module(
 )
 UNIFIED_TREE = {"requirements.txt": TWO_PIN, "importer.py": IMPORTER, "app.py": CMD_APP}
 
-# A HIGH-confidence hygiene carrier: hashlib.md5 is CWE-328 (MEDIUM severity, HIGH confidence), which
+# A HIGH-confidence hygiene carrier: os.umask(0) is CWE-276 (MEDIUM severity, HIGH confidence), which
 # the clean default holds back as hygiene/audit. --include-hygiene restores exactly this row while the
 # dormant LOW-confidence advisory stays held -- the end-to-end proof that a composable flag lifts one
 # dimension only. Written as a STRING constant, never executed in this process.
 WEAK_HASH = module(
-    "import hashlib",
+    "import os",
     "",
     "",
-    "def digest(data):",
-    "    return hashlib.md5(data).hexdigest()",
+    "def relax_perms():",
+    "    os.umask(0)",
 )
-# app.py CWE-78 CRITICAL/HIGH (always kept), h.py CWE-328 MEDIUM/HIGH (hygiene), requirements.txt a
+# app.py CWE-78 CRITICAL/HIGH (always kept), h.py CWE-276 MEDIUM/HIGH (hygiene), requirements.txt a
 # REACHABLE CWE-502 CRITICAL/HIGH (kept) and a dormant CWE-94 CRITICAL/LOW (held by reachability AND
 # by the confidence floor, so --include-unreachable alone must NOT restore it).
 COMPOSABLE_TREE = {"app.py": CMD_APP, "h.py": WEAK_HASH,
@@ -127,9 +127,10 @@ COMPOSABLE_TREE = {"app.py": CMD_APP, "h.py": WEAK_HASH,
 
 # The 19-file discovery layout. Every file carries the same loud carrier, so the discovered-file
 # count is exactly the number of files the walk read, whatever the report policy then does.
-PRODUCTION_FILES = ("app.py", "scripts/run.py", "ci_cd/deploy.py", "packaging/build.py", "setup.py")
+# `scripts/` is intentionally in cli.EXTRA_NON_PRODUCTION_DIRS (pinned by test_enterprise_cwe_dedup).
+PRODUCTION_FILES = ("app.py", "ci_cd/deploy.py", "packaging/build.py", "setup.py")
 NONPROD_DIR_FILES = ("docs/guide.py", "demos/demo_app.py", "migrations/0001.py",
-                     "cookbook/recipe.py", "tutorials/tut.py", "tests/test_x.py")
+                     "cookbook/recipe.py", "tutorials/tut.py", "tests/test_x.py", "scripts/run.py")
 NONPROD_NAME_FILES = ("test_unit.py", "helper_test.py", "conftest.py", "demo_show.py")
 VENDOR_DIR_FILES = ("vendor/lib.py", "_vendor/lib2.py", "third_party/lib3.py")
 VENDOR_NAME_FILES = ("api_pb2.py",)
@@ -230,23 +231,24 @@ TRUTH_TABLE = (
     ("critical high-conf kept", F("CWE-78", "CRITICAL", "HIGH"), True),
     ("high high-conf kept", F("CWE-89", "HIGH", "HIGH"), True),
     ("medium-sev high-conf kept", F("CWE-22", "MEDIUM", "HIGH"), True),
-    # Fix 1: the exploitable-MEDIUM allowlist must clear the CONFIDENCE floor. HIGH-confidence rows
-    # are kept (and still bypass the severity floor); LOW/MEDIUM-confidence rows are held back exactly
-    # like any other unconfirmed row -- a structural match is not a confirmed exploit.
+    # Fix 1 + hard sev_floor (fa1cf6e): the exploitable-MEDIUM allowlist and reachable SCA must clear
+    # BOTH the confidence floor AND the hard severity floor (LOW stays held even at HIGH confidence).
     ("open redirect HIGH-conf kept", F("CWE-601", "MEDIUM", "HIGH"), True),
     ("open redirect MED-conf held", F("CWE-601", "MEDIUM", "MEDIUM"), False),
     ("xml entity HIGH-conf kept", F("CWE-776", "MEDIUM", "HIGH"), True),
     ("xml entity LOW-conf held", F("CWE-776", "MEDIUM", "LOW"), False),
-    ("autoescape HIGH-conf kept bypasses sev", F("CWE-116", "LOW", "HIGH"), True),
+    ("autoescape MEDIUM HIGH-conf kept", F("CWE-116", "MEDIUM", "HIGH"), True),
+    ("autoescape LOW-sev held by hard floor", F("CWE-116", "LOW", "HIGH"), False),
     ("autoescape MED-conf held", F("CWE-116", "LOW", "MEDIUM"), False),
     ("insecure cipher HIGH-conf kept", F("CWE-327", "MEDIUM", "HIGH"), True),
     ("insecure cipher MED-conf held", F("CWE-327", "MEDIUM", "MEDIUM"), False),
     ("exploitable LOW-conf held", F("CWE-601", "LOW", "LOW"), False),
-    # Fix 1: a REACHABLE advisory likewise needs HIGH confidence. At HIGH it bypasses severity and
-    # hygiene; at LOW/MEDIUM it is held, so reachability alone never smuggles an unconfirmed row in.
-    ("reachable sca HIGH-conf kept", F("CWE-502", "LOW", "HIGH", SCA, "REACHABLE"), True),
+    # A REACHABLE advisory likewise needs HIGH confidence and >= MEDIUM severity (hard sev_floor).
+    ("reachable sca HIGH-conf kept", F("CWE-502", "MEDIUM", "HIGH", SCA, "REACHABLE"), True),
+    ("reachable sca LOW-sev held by hard floor", F("CWE-502", "LOW", "HIGH", SCA, "REACHABLE"), False),
     ("reachable sca LOW-conf held", F("CWE-502", "LOW", "LOW", SCA, "REACHABLE"), False),
-    ("reachable beats hygiene HIGH-conf", F("CWE-352", "LOW", "HIGH", SCA, "REACHABLE"), True),
+    ("reachable beats hygiene HIGH-conf", F("CWE-352", "MEDIUM", "HIGH", SCA, "REACHABLE"), True),
+    ("reachable hygiene LOW-sev held by hard floor", F("CWE-352", "LOW", "HIGH", SCA, "REACHABLE"), False),
     ("reachable hygiene LOW-conf held", F("CWE-352", "LOW", "LOW", SCA, "REACHABLE"), False),
     # held: severity floor
     ("low severity held", F("CWE-78", "LOW", "HIGH"), False),
@@ -387,7 +389,7 @@ def check_helpers():
     for name in ("docs", "doc", "demos", "demo", "benchmarks", "tutorials", "migrations", "cookbook"):
         if name not in nonprod:
             failures.append(f"extra non-production dir {name} missing from the nonprod prune set")
-    for name in ("tests", "testutils", "fixtures", "examples", "samples", "debug"):
+    for name in ("tests", "testutils", "fixtures", "examples", "samples", "debug", "scripts"):
         if name not in nonprod:
             failures.append(f"non-production dir {name} missing from the nonprod prune set")
     for name in ("vendor", "_vendor", "third_party"):
@@ -398,7 +400,7 @@ def check_helpers():
     for name in ("docs", "tests"):
         if name in vendor:
             failures.append(f"non-production dir {name} leaked into the vendor-only prune set")
-    for name in ("scripts", "ci_cd", "packaging", "src", "lib", "app"):
+    for name in ("ci_cd", "packaging", "src", "lib", "app"):
         for label, prune in (("nonprod", nonprod), ("vendor", vendor), ("both", both)):
             if name in prune:
                 failures.append(f"production dir {name} was pruned by the {label} set")
@@ -496,7 +498,7 @@ def check_unified():
                             f"JSON shows {len(def_findings)}")
         if "policy -> clean-default" not in def_err:
             failures.append("the scan-start policy banner is missing from stderr")
-        if "Held back" not in def_err or "--all" not in def_err:
+        if "held back" not in def_err or "--all" not in def_err:
             failures.append("the clean-default held-back note is missing or does not name --all")
 
         # Full-lift flags bypass the clean-default floor entirely: the complete emission set returns.
@@ -563,9 +565,9 @@ def check_discovery():
         tree = Path(tmp)
         write_tree(tree, LAYOUT_TREE)
         expectations = (
-            ("default", base_argv(), 5),
+            ("default", base_argv(), 4),
             ("include-tests", base_argv("--include-tests"), 15),
-            ("include-vendor", base_argv("--include-vendor"), 9),
+            ("include-vendor", base_argv("--include-vendor"), 8),
             ("all", base_argv("--all"), 19),
         )
         for label, argv, want in expectations:
@@ -697,11 +699,11 @@ MUTATIONS = {
     "hygiene_set_emptied": (((cli, "HYGIENE_AUDIT_CWES", frozenset()),),
                             lambda: _hygiene_case() is True),
     "prune_set_blind": (((cli, "_discovery_prune_set", _const(None)),),
-                        lambda: default_layout_discovered() > 5),
+                        lambda: default_layout_discovered() > 4),
     "nonprod_filename_blind": (((cli, "_is_nonprod_filename", _const(False)),),
-                               lambda: default_layout_discovered() > 5),
+                               lambda: default_layout_discovered() > 4),
     "vendor_filename_blind": (((cli, "_is_vendor_filename", _const(False)),),
-                              lambda: default_layout_discovered() > 5),
+                              lambda: default_layout_discovered() > 4),
     "severity_floor_blind": (((cli, "_filter_by_severity", lambda fs, m: fs),),
                              lambda: _severity_floor_case() == 2),
     "fix1_exploitable_conf_bypass": (((cli, "_clean_default_keep", _buggy_keep_no_conf_gate),),
@@ -805,7 +807,7 @@ def check_composable():
     if json.dumps(rows, sort_keys=True) != snapshot:
         failures.append("composable apply mutated its input")
 
-    # End-to-end through the real CLI: a HIGH-confidence hygiene carrier (CWE-328 MEDIUM/HIGH) and a
+    # End-to-end through the real CLI: a HIGH-confidence hygiene carrier (CWE-276 MEDIUM/HIGH) and a
     # dormant LOW-confidence advisory. include-hygiene restores the hygiene row only; the dormant row
     # stays held under every composable flag because its confidence floor is never lifted.
     with tempfile.TemporaryDirectory(prefix="tcs_policy_composable_") as tmp:
@@ -831,7 +833,7 @@ def check_composable():
         facts["e2e_hygiene"] = len(hyg_keys)
         if hyg_payload["output_policy"] != "clean-default":
             failures.append("include-hygiene left clean-default mode end-to-end")
-        if len(hyg_keys) != 3 or not any(cwe == "CWE-328" for _f, _l, cwe in hyg_keys):
+        if len(hyg_keys) != 3 or not any(cwe == "CWE-276" for _f, _l, cwe in hyg_keys):
             failures.append(f"include-hygiene did not restore exactly the hygiene row: {sorted(hyg_keys)}")
         if any(cwe == "CWE-94" for _f, _l, cwe in hyg_keys):
             failures.append("include-hygiene accidentally restored the dormant advisory")

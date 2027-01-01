@@ -779,5 +779,6 @@ def tag_reachability(findings: List[Dict[str, Any]],
         finding["reachability"] = "REACHABLE"
         finding["reachability_granularity"] = "import_level"
         finding["confidence"] = "HIGH"
+        finding["proof_kind"] = "IMPORT_REACHABILITY"
         finding["message"] = _describe(finding, evidence, include_floor_note=include_floor_note)
     return findings

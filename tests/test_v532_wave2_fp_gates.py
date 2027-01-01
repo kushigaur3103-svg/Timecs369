@@ -815,14 +815,50 @@ class TestPhase1HotfixRegressions(unittest.TestCase):
         self.assertTrue(sca_rows)
         self.assertTrue(all(r.get("proof_kind") == "MANIFEST_MATCH" for r in sca_rows))
 
+        from scanners.sca_scanner import tag_reachability
+        tagged = tag_reachability([dict(r) for r in sca_rows], {"yaml": ("app.py", 1)})
+        self.assertTrue(all(r.get("reachability") == "REACHABLE" for r in tagged))
+        self.assertTrue(all(r.get("proof_kind") == "IMPORT_REACHABILITY" for r in tagged))
+
+        from sca_reachability.engine import refine_sca_findings_with_reachability
+        downgraded = refine_sca_findings_with_reachability(
+            [{**tagged[0], "file": "requirements-test.txt"}],
+            {"requirements-test.txt": "pyyaml==5.3.1\n"},
+            {},
+            filter_unused_cves=True,
+        )
+        self.assertEqual(downgraded[0]["reachability"], "UNREACHABLE_MANIFEST_ONLY")
+        self.assertEqual(downgraded[0]["proof_kind"], "MANIFEST_MATCH")
+
         sec_rows = audit_secret_files({"config.env": "API_KEY=ghp_" + "a1B2c3D4" * 5 + "\n"})
         self.assertTrue(sec_rows)
         self.assertTrue(all(r.get("proof_kind") == "SECRET_PATTERN" for r in sec_rows))
 
         cf = cli.CrossFinding("CWE-89", "a.py", 10, "cross", "HIGH")
         self.assertEqual(cf["proof_kind"], "CROSS_FILE_FLOW")
-        self.assertGreaterEqual(cli._PROOF_KIND_RANK["TAINT_PROOF"], cli._PROOF_KIND_RANK["MANIFEST_MATCH"])
+        self.assertGreater(cli._PROOF_KIND_RANK["TAINT_PROOF"], cli._PROOF_KIND_RANK["IMPORT_REACHABILITY"])
+        self.assertGreater(cli._PROOF_KIND_RANK["IMPORT_REACHABILITY"], cli._PROOF_KIND_RANK["MANIFEST_MATCH"])
         self.assertGreaterEqual(cli._PROOF_KIND_RANK["TAINT_PROOF"], cli._PROOF_KIND_RANK["SECRET_PATTERN"])
+
+    def test_cwe798_password_default_self_name_placeholder_vs_real_secret(self):
+        from ast_scanner import TaintTracker
+
+        src = "\n".join([
+            "class SSHConnection:",
+            "    def __init__(self, username='root', password='password', host='127.0.0.1'):",
+            "        self.password = password",
+            "def connect_bad(username='root', password='Zx9qLm4pK2v!'):",
+            "    return username",
+            "def assign_bad():",
+            "    password = 'Zx9qLm4pK2v!'",
+            "    return password",
+        ])
+        tr = TaintTracker(files={"vt_helper.py": src}, audit_all=False)
+        _, sinks, _ = tr.analyze()
+        c798_lines = {s.location.line_start for s in sinks if s.metadata.get("cwe") == "CWE-798"}
+        self.assertNotIn(2, c798_lines)
+        self.assertIn(4, c798_lines)
+        self.assertIn(7, c798_lines)
 
 
 

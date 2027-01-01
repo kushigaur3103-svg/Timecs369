@@ -998,6 +998,7 @@ def refine_sca_findings_with_reachability(
                 finding["reachability"] = "UNREACHABLE_MANIFEST_ONLY"
                 finding["reachability_granularity"] = "dependency_group"
                 finding["confidence"] = "LOW"
+                finding["proof_kind"] = "MANIFEST_MATCH"
                 finding["message"] = (
                     f"{finding.get('message', '')} [DEV_MANIFEST_ONLY: "
                     f"{pkg} finding is from dev/test manifest {mname}; pass --all to display.]"
@@ -1018,6 +1019,7 @@ def refine_sca_findings_with_reachability(
                     finding["reachability"] = "UNREACHABLE_MANIFEST_ONLY"
                     finding["reachability_granularity"] = "dependency_group"
                     finding["confidence"] = "LOW"
+                    finding["proof_kind"] = "MANIFEST_MATCH"
                     label = (
                         "development/typing dependency group"
                         if dep_scope == "dev_group"
@@ -1073,6 +1075,7 @@ def refine_sca_findings_with_reachability(
             if filter_unused_cves:
                 finding["reachability"] = "UNREACHABLE_MANIFEST_ONLY"
                 finding["confidence"] = "LOW"
+                finding["proof_kind"] = "MANIFEST_MATCH"
                 syms_note = ", ".join(
                     sorted({s for c in unused_cves for s in (_ADVISORY_REQUIRED_SYMBOLS.get(c) or ())})
                 )
