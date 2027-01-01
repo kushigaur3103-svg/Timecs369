@@ -41318,10 +41318,12 @@ class TaintTracker:
                             if not self.audit_all and self._c798_value_is_non_credential_constant(text, arg.arg, file_path):
                                 continue
                             lowered = text.lower()
-                            if any(marker in lowered for marker in
-                                   ("changeme", "example", "dummy", "placeholder", "default",
-                                    "test", "none", "hello", "world", "foo", "bar", "sample",
-                                    "demo")):
+                            if (lowered == arg.arg.lower()
+                                    or _is_cwe798_dummy_string(text, arg.arg)
+                                    or any(marker in lowered for marker in
+                                           ("changeme", "example", "dummy", "placeholder", "default",
+                                            "test", "none", "hello", "world", "foo", "bar", "sample",
+                                            "demo"))):
                                 continue
                             _add(node, "HARDCODED_PASSWORD_DEFAULT", "HARDCODED_CREDENTIAL",
                                  "CWE-798")
