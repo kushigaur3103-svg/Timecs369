@@ -31175,7 +31175,12 @@ class TaintTracker:
                 return True
             if " " in stripped and len(stripped.split()) >= 4 and "://" not in stripped and not any(w in low for w in ("secret","password","passwd","token","apikey","api_key","bearer ","basic ")):
                 return True
-        if (len(stripped) <= 48 and not any(ch.isdigit() for ch in stripped) and not low.startswith(("sk_","sk-","pk_","pk-","ghp_","gho_","ghu_","ghs_","github_pat_","akia","asia","abia","acca","eyj","xox","glpat-","-----begin"))):
+        if (fp_low.endswith(("/constants.py", "constants.py"))
+                and len(stripped) <= 48
+                and not any(ch.isdigit() for ch in stripped)
+                and not low.startswith(_spfx)):
+            if self._c798_has_non_benign_mixed_secret_word(stripped):
+                return False
             if re.fullmatch(r"[a-z]+(?:[-_.:/][a-z]+)+", stripped):
                 return True
             if re.fullmatch(r"[A-Za-z]+(?:-[A-Za-z]+)+", stripped):
@@ -58175,8 +58180,9 @@ class TaintTracker:
                                 or "tests" in _parts798_c[:-1]
                                 or "test" in _parts798_c[:-1]):
                             _live_pfx = (
-                                "sk-", "sk_live_", "sk_test_", "AKIA", "ASIA",
+                                "sk-", "sk_live_", "sk_test_", "pk_live_", "AKIA", "ASIA",
                                 "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+                                "eyJ", "glpat-",
                                 "xoxb-", "xoxp-", "xoxa-", "AIza", "-----BEGIN",
                             )
                             _has_real_key = isinstance(record.node, ast.AST) and any(
