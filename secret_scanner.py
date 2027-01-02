@@ -454,6 +454,37 @@ def _is_placeholder_db_uri_comment(raw_line: str, raw_uri: str) -> bool:
     )
 
 
+_LOCAL_SERVICE_HOSTS = frozenset({
+    "localhost", "127.0.0.1", "0.0.0.0", "::1", "host.docker.internal",
+})
+
+
+def _service_host(authority: str) -> str:
+    """The bare host of an already-split `host` or `host:port`, IPv6 included."""
+    host = authority.lower()
+    if host.startswith("["):
+        return host[1:].split("]", 1)[0]
+    head, separator, tail = host.rpartition(":")
+    if separator and tail.isdigit():
+        return head
+    return host
+
+
+def _service_credential_is_dev_default(url: str) -> bool:
+    """True for `scheme://user:user@localhost/db`: the password is the username, on this machine."""
+    _scheme, separator, rest = url.partition("://")
+    if not separator:
+        return False
+    authority = rest.split("/", 1)[0]
+    userinfo, at, host = authority.rpartition("@")
+    if not at:
+        return False
+    user, colon, password = userinfo.partition(":")
+    if not colon or user != password:
+        return False
+    return _service_host(host) in _LOCAL_SERVICE_HOSTS
+
+
 def _mask_db_connection_uri(match: re.Match) -> str:
     """Mask credentials within a database connection URI match."""
     parsed = _parse_and_mask_db_uri(match.group(0))
@@ -992,12 +1023,15 @@ def scan_text(text: str, filename: str = "<string>") -> List[SecretFinding]:
 
         # 6. Database Connection String (Precedence 6)
         for m in _REGEX_DB_URI.finditer(clean_line):
-            if _is_placeholder_db_uri_comment(clean_line, m.group(0)):
+            raw_uri = m.group(0)
+            if _is_placeholder_db_uri_comment(clean_line, raw_uri):
                 continue
-            parsed = _parse_and_mask_db_uri(m.group(0))
+            parsed = _parse_and_mask_db_uri(raw_uri)
             if parsed is None:
                 continue
             masked_val, matched_len = parsed
+            if _service_credential_is_dev_default(raw_uri[:matched_len]):
+                continue
             cand_start = m.start()
             cand_end = cand_start + matched_len
             candidates.append(

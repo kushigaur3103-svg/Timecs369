@@ -2464,6 +2464,7 @@ def execute_tcs_ast_scan(
                     "confidence_label": "HIGH (PATTERN_MATCH)",
                     "confidence_score": 1.0,
                     "proof_type": "PATTERN_MATCH",
+                    "proof_kind": "SECRET_PATTERN",
                     "proof_label": "HIGH (PATTERN_MATCH) — Pattern-Verified Secret Exposure",
                     "line": sec.line_number,
                     "line_number": sec.line_number,

@@ -932,5 +932,231 @@ class TestCWE798ServiceUrlInPython(unittest.TestCase):
             self.assertNotIn(fp_ln, lines)
 
 
+
+class TestCWE798CleanDefaultConstKeyScope(unittest.TestCase):
+    def test_lowercase_kebab_secrets_stay_loud_outside_constants_py(self):
+        import tempfile
+        from pathlib import Path
+        from ast_scanner import TaintTracker
+
+        src_app = "\n".join([
+            'API_KEY = "live_token_abc"',
+            'print(API_KEY)',
+            'password = "admin_password"',
+            'connect(password)',
+            'API_KEY_ALT = "x-api-key-actual-secret"',
+            'connect(API_KEY_ALT)',
+            'SECRET_KEY = "my_org_secret"',
+            'connect(SECRET_KEY)',
+        ])
+        src_const = "\n".join([
+            'API_KEY_NAME = "x-request-id"',
+            'API_KEY_REAL = "Zx9qLm4pK2v!"',
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            app_fp = Path(tmp) / "cfg.py"
+            con_fp = Path(tmp) / "constants.py"
+            app_fp.write_text(src_app, encoding="utf-8")
+            con_fp.write_text(src_const, encoding="utf-8")
+            tr = TaintTracker(files={str(app_fp): src_app, str(con_fp): src_const}, audit_all=False)
+            _, sinks, edges = tr.analyze()
+            smap = {s.id: s for s in sinks}
+            by_file = {}
+            for e in edges:
+                s = smap.get(e.target_id)
+                if s and s.metadata.get("cwe") == "CWE-798":
+                    name = Path(s.location.file).name
+                    by_file.setdefault(name, set()).add(s.location.line_start)
+        self.assertEqual(by_file.get("cfg.py", set()), {1, 3, 5, 7})
+        self.assertNotIn(1, by_file.get("constants.py", set()))
+        self.assertIn(2, by_file.get("constants.py", set()))
+
+
+class TestCWE798LivePrefixTestFileSeverity(unittest.TestCase):
+    def test_jwt_and_glpat_stay_critical_while_dummy_downgrades_low(self):
+        import tempfile
+        from pathlib import Path
+        import cli
+        from ast_scanner import TaintTracker
+
+        jwt_tok = "eyJ" + "hbGciOiJIUzI1NiJ9"
+        gl_tok = "glpat-" + "AbCdEfGhIjKlMnOpQrSt"
+        pk_tok = "pk_live_" + "51AbCdEfGhIjKlMnOp"
+        dummy_pw = "Zx9qLm4pK2v!"
+
+        src_jwt = f'access_token = "{jwt_tok}"\nprint(access_token)\n'
+        src_gl = f'gitlab_token = "{gl_tok}"\nprint(gitlab_token)\n'
+        src_pk = f'api_key = "{pk_tok}"\nprint(api_key)\n'
+        src_dummy = f'password = "{dummy_pw}"\nprint(password)\n'
+
+        with tempfile.TemporaryDirectory() as tmp:
+            files = {}
+            for name, content in (
+                ("test_jwt.py", src_jwt),
+                ("test_gl.py", src_gl),
+                ("test_pk.py", src_pk),
+                ("test_dummy.py", src_dummy),
+            ):
+                p = Path(tmp) / name
+                p.write_text(content, encoding="utf-8")
+                files[str(p)] = content
+            tr = TaintTracker(files=files, audit_all=False)
+            _, _, edges = tr.analyze()
+            sev_by_file = {}
+            for row in cli._findings_for(tr, edges):
+                if row["cwe"] == "CWE-798":
+                    sev_by_file[Path(row["file"]).name] = row["severity"]
+
+        self.assertEqual(sev_by_file.get("test_jwt.py"), "CRITICAL")
+        self.assertEqual(sev_by_file.get("test_gl.py"), "CRITICAL")
+        self.assertEqual(sev_by_file.get("test_pk.py"), "CRITICAL")
+        self.assertEqual(sev_by_file.get("test_dummy.py"), "LOW")
+
+
+class TestRootSecretScannerDevDefaultDbUri(unittest.TestCase):
+    def test_dev_default_local_db_uri_suppressed_while_remote_stays_loud(self):
+        import secret_scanner
+
+        local_uri = "sqla+mysql://airflow:airflow@localhost:3306/airflow"
+        local_no_slash = "postgres://dev:dev@127.0.0.1:5432"
+        remote_uri = "postgres://app:" + "S3cr3tP4ss" + "@db.internal/prod"
+        remote_same_user = "postgres://app:app@db.internal/prod"
+
+        local_hits = secret_scanner.scan_text(f'BROKER = "{local_uri}"\n', filename="cfg.py")
+        local_ns_hits = secret_scanner.scan_text(f'connect("{local_no_slash}")\n', filename="cfg.py")
+        remote_hits = secret_scanner.scan_text(f'DATABASE_URL = "{remote_uri}"\n', filename="cfg.py")
+        remote_su_hits = secret_scanner.scan_text(f'DATABASE_URL = "{remote_same_user}"\n', filename="cfg.py")
+
+        self.assertEqual(local_hits, [])
+        self.assertEqual(local_ns_hits, [])
+        self.assertTrue(any(h.secret_type == "database_connection_string" for h in remote_hits))
+        self.assertTrue(any(h.secret_type == "database_connection_string" for h in remote_su_hits))
+
+
+class TestCWE798DottedConfigKeyPointer(unittest.TestCase):
+    def test_dotted_config_key_pointer_quiet_vs_secrets_loud(self):
+        import tempfile
+        from pathlib import Path
+        from ast_scanner import TaintTracker
+
+        src = "\n".join([
+            '_password_config_key = "core.trust_password"  # FP (line 1)',
+            'def check_cfg(name, user_pw):',
+            '    if name == _password_config_key:',
+            '        return True',
+            '    PASSWORD = "admin_password"  # TP (line 5)',
+            '    if user_pw == PASSWORD:',
+            '        return True',
+            '    return False',
+            'def real_cfg_secrets():',
+            '    DB_PASSWORD_CONFIG_KEY = "Zx9qLm4pK2v!"  # TP (line 10)',
+            '    return DB_PASSWORD_CONFIG_KEY',
+            'def plain_word_cfg_secret():',
+            '    DB_PASSWORD_CONFIG_KEY = "admin_password"  # TP (line 13)',
+            '    connect(DB_PASSWORD_CONFIG_KEY)',
+            'def dotted_multi_and_mismatch():',
+            '    DB_PASSWORD_CONFIG_KEY = "prod.secret.phrase"  # TP (line 16)',
+            '    connect(DB_PASSWORD_CONFIG_KEY)',
+            '    API_CONFIG_KEY = "core.pass12"  # TP (line 18)',
+            '    connect(API_CONFIG_KEY)',
+            '    AUTH_SETTING_KEY = "app.auth.token"  # TP (line 20)',
+            '    connect(AUTH_SETTING_KEY)',
+            '    USER_PASSWORD = "core.trust_password"  # TP (line 22)',
+            '    connect(USER_PASSWORD)',
+            '    PROD_SECRET_CONFIG_KEY = "my.secret.p4ss"  # TP (line 24)',
+            '    connect(PROD_SECRET_CONFIG_KEY)',
+            '    AUTH_SETTING_KEY = "app.token"  # TP (line 26)',
+            '    connect(AUTH_SETTING_KEY)',
+            '    CONFIG_KEY = "core.password"  # TP (line 28)',
+            '    connect(CONFIG_KEY)',
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / "lxd_cfg.py"
+            fp.write_text(src, encoding="utf-8")
+            tr = TaintTracker(files={str(fp): src}, audit_all=False)
+            _, sinks, edges = tr.analyze()
+            smap = {s.id: s for s in sinks}
+            lines = {
+                smap[e.target_id].location.line_start
+                for e in edges
+                if e.target_id in smap and smap[e.target_id].metadata.get("cwe") == "CWE-798"
+            }
+        self.assertNotIn(1, lines)
+        # End-to-end scan assertions for names matched by CWE-798 target matchers
+        for bad_ln in (5, 10, 13, 16, 22, 24):
+            self.assertIn(bad_ln, lines)
+        # Direct nameplate-predicate assertions for all cases (including names where
+        # CWE798_TARGET_RE is False, e.g. API_CONFIG_KEY, AUTH_SETTING_KEY, CONFIG_KEY)
+        self.assertTrue(TaintTracker._c798_value_is_identifier_nameplate("core.trust_password", "_password_config_key"))
+        for bad_val, bad_name in (
+            ("prod.secret.phrase", "DB_PASSWORD_CONFIG_KEY"),
+            ("core.pass12", "API_CONFIG_KEY"),
+            ("app.auth.token", "AUTH_SETTING_KEY"),
+            ("core.trust_password", "USER_PASSWORD"),
+            ("my.secret.p4ss", "PROD_SECRET_CONFIG_KEY"),
+            ("app.token", "AUTH_SETTING_KEY"),
+            ("core.password", "CONFIG_KEY"),
+        ):
+            self.assertFalse(
+                TaintTracker._c798_value_is_identifier_nameplate(bad_val, bad_name),
+                f"expected nameplate=False for {bad_name}={bad_val!r}",
+            )
+
+
+class TestCWE601ReferrerFallbackTaintProof(unittest.TestCase):
+    def test_referrer_fallback_is_high_taint_proof_and_kept(self):
+        import tempfile
+        from pathlib import Path
+        import cli
+        from ast_scanner import TaintTracker
+
+        src = "\n".join([
+            'from flask import Flask, request, redirect, url_for, make_response',
+            'app = Flask(__name__)',
+            '@app.route("/a")',
+            'def a():',
+            '    return redirect(request.referrer or url_for("index"))',
+            '@app.route("/b")',
+            'def b():',
+            '    return make_response(redirect(request.referrer or "/"))',
+            '@app.route("/c")',
+            'def c():',
+            '    return redirect(url_for("index"))',
+            '@app.route("/d")',
+            'def d():',
+            '    return redirect("/")',
+            '@app.route("/e")',
+            'def e():',
+            '    target = request.referrer or url_for("index")',
+            '    if is_safe_url(target):',
+            '        return redirect(target)',
+            '    return redirect(url_for("index"))',
+            '@app.route("/f")',
+            'def f():',
+            '    target = request.referrer or "/"',
+            '    if url_has_allowed_host_and_scheme(target, allowed_hosts={"example.com"}):',
+            '        return redirect(target)',
+            '    return redirect("/")',
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / "redir_app.py"
+            fp.write_text(src, encoding="utf-8")
+            tr = TaintTracker(files={str(fp): src}, audit_all=False)
+            _, _, edges = tr.analyze()
+            by_line = {
+                row["line"]: row
+                for row in cli._findings_for(tr, edges)
+                if row["cwe"] == "CWE-601"
+            }
+        for bad_ln in (5, 8):
+            self.assertIn(bad_ln, by_line)
+            row = by_line[bad_ln]
+            self.assertEqual(row["confidence"], "HIGH")
+            self.assertEqual(row["proof_kind"], "TAINT_PROOF")
+            self.assertTrue(cli._clean_default_keep(row))
+        for safe_ln in (11, 14, 19, 20, 25, 26):
+            self.assertNotIn(safe_ln, by_line)
+
+
 if __name__ == "__main__":
     unittest.main()

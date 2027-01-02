@@ -432,11 +432,11 @@ def check_vocabulary():
     asks = source.count('_is_cwe798_dummy_string(')
     concrete = len(re.findall(r'_credential_is_concrete\(cred_literal, cred_name\)',
                               gate[-1] if len(gate) > 1 else ''))
-    print(f'  wiring: asks inside TaintTracker={asks} (want 2: registry + gatekeeper)  '
+    print(f'  wiring: asks inside TaintTracker={asks} (want 4: registry + default + boto + gatekeeper)  '
           f'gatekeeper passes the target name={concrete == 1}')
-    if asks != 2 or concrete != 1:
-        failures.append(('wiring', 'two asks, and the gatekeeper passes the target name',
-                         (2, 1), (asks, concrete)))
+    if asks != 4 or concrete != 1:
+        failures.append(('wiring', 'four asks, and the gatekeeper passes the target name',
+                         (4, 1), (asks, concrete)))
     return failures
 
 
