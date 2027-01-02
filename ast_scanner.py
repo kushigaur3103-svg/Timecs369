@@ -2441,6 +2441,12 @@ CWE798_ROLE_WORDS = frozenset({
 # NAME of an environment variable (or header/param/field), not the credential it points at. Read on
 # the normalized identifier, so `_ENV_NAME`, `_EnvName` and `_env_name` are one spelling.
 CWE798_POINTER_ROLE_SUFFIXES = ("envname", "envvar", "envkey", "headername", "paramname", "fieldname")
+_REQUEST_BODY_ATTRS = frozenset({
+    "request.data", "request.json", "request.query_string",
+    "request.body", "request.META", "request.FILES",
+})
+_REQUEST_HEADER_ATTRS = frozenset({"request.referrer", "request.referer"})
+_REQUEST_TAINTED_ATTRS = _REQUEST_BODY_ATTRS | _REQUEST_HEADER_ATTRS
 # An HTTP header name: `x-` and nothing but lower-case identifier segments after it.
 CWE798_HEADER_VALUE_RE = re.compile(r"(?i)^x-[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
 # A constant whose own name declares it is a message, a URL, a hint or a payload. The value still has
@@ -28216,7 +28222,7 @@ class TaintTracker:
                 return TaintValue(state=TaintState.CLEAN, confidence=1.0, path=[f"{file_name}:{attr_name}", "path_containment_proven"], last_operation="path_containment_proven")
             canon_attr = self.resolve_canonical_name(node, scope_id) or attr_name
             norm_attr = canon_attr[6:] if (canon_attr and canon_attr.startswith("flask.")) else canon_attr
-            if norm_attr in ("request.data", "request.json", "request.query_string", "request.body", "request.META", "request.FILES") or (attr_name in ("request.data", "request.json", "request.query_string", "request.body", "request.META", "request.FILES")):
+            if norm_attr in _REQUEST_TAINTED_ATTRS or attr_name in _REQUEST_TAINTED_ATTRS:
                 loc = location(node, file_name)
                 existing = self._find_source_by_loc(loc)
                 if existing is not None:
@@ -28229,8 +28235,13 @@ class TaintTracker:
                         scope_id=scope_id
                     )
                     return TaintValue(state=TaintState.TAINTED, source_id=existing.id, confidence=1.0, path=[existing.id], last_operation=norm_attr, proof_nodes=[src_pn], proof_edges=[])
+                _src_op = (
+                    "HTTP_HEADER_ACCESS"
+                    if (norm_attr in _REQUEST_HEADER_ATTRS or attr_name in _REQUEST_HEADER_ATTRS)
+                    else "HTTP_BODY_ACCESS"
+                )
                 source_id = self.next_source_id()
-                src = SecurityNode(id=source_id, node_type=NodeType.SOURCE, symbol=norm_attr, operation="HTTP_BODY_ACCESS", location=loc, metadata={"source_type": "USER_CONTROLLED"})
+                src = SecurityNode(id=source_id, node_type=NodeType.SOURCE, symbol=norm_attr, operation=_src_op, location=loc, metadata={"source_type": "USER_CONTROLLED"})
                 self.sources.append(src)
                 src_pn = self.create_proof_node(
                     step_index=0,
@@ -30923,6 +30934,15 @@ class TaintTracker:
             if name_norm.endswith(role) and len(name_norm) > len(role) and (
                     value_norm == name_norm[:-len(role)]
                     or cls._c798_value_has_credential_noun(value)):
+                return True
+        if (any(name_norm.endswith(r) and len(name_norm) > len(r) for r in ("configkey", "settingkey"))
+                and value.count(".") == 1
+                and not any(ch.isdigit() for ch in value)
+                and CWE798_FIELD_PATH_VALUE_RE.match(value)):
+            _name_toks = {t for t in CWE798_NAMEPLATE_SPLIT_RE.split(target_name.lower())
+                          if t and t not in ("config", "setting", "key")}
+            _leaf_toks = {t for t in CWE798_NAMEPLATE_SPLIT_RE.split(value.rsplit(".", 1)[-1].lower()) if t}
+            if (_name_toks & _leaf_toks) & CWE798_NAMEPLATE_NOUNS:
                 return True
         if target_name.endswith(("_header", "_header_name")) and value.strip() in {
             "Authorization", "X-API-Key", "Bearer", "Content-Type", "Accept"
@@ -36843,6 +36863,8 @@ class TaintTracker:
                 continue
             if self._c601_validated(target, table, node.lineno, call_node=node, filename=filename):
                 continue
+            _c601_m = None
+            _c601_s = None
             if not self.audit_all and self._c601_is_auth_manager_module(filename):
                 _c601_m = self._c89_module_of(filename)
                 _c601_s = self._node_enclosing_scope(node, f"{_c601_m}:global") if _c601_m else ""
@@ -36850,10 +36872,13 @@ class TaintTracker:
                     continue
             if self._blindspot_line_suppressed(source_lines, node):
                 continue
+            if _c601_m is None:
+                _c601_m = self._c89_module_of(filename)
+                _c601_s = self._node_enclosing_scope(node, f"{_c601_m}:global") if _c601_m else None
             self._add_blindspot_sink(
                 node, filename, "CWE-601", "OPEN_REDIRECT", "OPEN_REDIRECT",
                 "CWE-601: Potential open redirect using unvalidated user input parameter",
-                "OPEN_REDIRECT", reuse_existing=True)
+                "OPEN_REDIRECT", reuse_existing=True, scope_id=_c601_s or None)
 
     @staticmethod
     def _c601_redirect_target(node):

@@ -1033,5 +1033,130 @@ class TestRootSecretScannerDevDefaultDbUri(unittest.TestCase):
         self.assertTrue(any(h.secret_type == "database_connection_string" for h in remote_su_hits))
 
 
+class TestCWE798DottedConfigKeyPointer(unittest.TestCase):
+    def test_dotted_config_key_pointer_quiet_vs_secrets_loud(self):
+        import tempfile
+        from pathlib import Path
+        from ast_scanner import TaintTracker
+
+        src = "\n".join([
+            '_password_config_key = "core.trust_password"  # FP (line 1)',
+            'def check_cfg(name, user_pw):',
+            '    if name == _password_config_key:',
+            '        return True',
+            '    PASSWORD = "admin_password"  # TP (line 5)',
+            '    if user_pw == PASSWORD:',
+            '        return True',
+            '    return False',
+            'def real_cfg_secrets():',
+            '    DB_PASSWORD_CONFIG_KEY = "Zx9qLm4pK2v!"  # TP (line 10)',
+            '    return DB_PASSWORD_CONFIG_KEY',
+            'def plain_word_cfg_secret():',
+            '    DB_PASSWORD_CONFIG_KEY = "admin_password"  # TP (line 13)',
+            '    connect(DB_PASSWORD_CONFIG_KEY)',
+            'def dotted_multi_and_mismatch():',
+            '    DB_PASSWORD_CONFIG_KEY = "prod.secret.phrase"  # TP (line 16)',
+            '    connect(DB_PASSWORD_CONFIG_KEY)',
+            '    API_CONFIG_KEY = "core.pass12"  # TP (line 18)',
+            '    connect(API_CONFIG_KEY)',
+            '    AUTH_SETTING_KEY = "app.auth.token"  # TP (line 20)',
+            '    connect(AUTH_SETTING_KEY)',
+            '    USER_PASSWORD = "core.trust_password"  # TP (line 22)',
+            '    connect(USER_PASSWORD)',
+            '    PROD_SECRET_CONFIG_KEY = "my.secret.p4ss"  # TP (line 24)',
+            '    connect(PROD_SECRET_CONFIG_KEY)',
+            '    AUTH_SETTING_KEY = "app.token"  # TP (line 26)',
+            '    connect(AUTH_SETTING_KEY)',
+            '    CONFIG_KEY = "core.password"  # TP (line 28)',
+            '    connect(CONFIG_KEY)',
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / "lxd_cfg.py"
+            fp.write_text(src, encoding="utf-8")
+            tr = TaintTracker(files={str(fp): src}, audit_all=False)
+            _, sinks, edges = tr.analyze()
+            smap = {s.id: s for s in sinks}
+            lines = {
+                smap[e.target_id].location.line_start
+                for e in edges
+                if e.target_id in smap and smap[e.target_id].metadata.get("cwe") == "CWE-798"
+            }
+        self.assertNotIn(1, lines)
+        # End-to-end scan assertions for names matched by CWE-798 target matchers
+        for bad_ln in (5, 10, 13, 16, 22, 24):
+            self.assertIn(bad_ln, lines)
+        # Direct nameplate-predicate assertions for all cases (including names where
+        # CWE798_TARGET_RE is False, e.g. API_CONFIG_KEY, AUTH_SETTING_KEY, CONFIG_KEY)
+        self.assertTrue(TaintTracker._c798_value_is_identifier_nameplate("core.trust_password", "_password_config_key"))
+        for bad_val, bad_name in (
+            ("prod.secret.phrase", "DB_PASSWORD_CONFIG_KEY"),
+            ("core.pass12", "API_CONFIG_KEY"),
+            ("app.auth.token", "AUTH_SETTING_KEY"),
+            ("core.trust_password", "USER_PASSWORD"),
+            ("my.secret.p4ss", "PROD_SECRET_CONFIG_KEY"),
+            ("app.token", "AUTH_SETTING_KEY"),
+            ("core.password", "CONFIG_KEY"),
+        ):
+            self.assertFalse(
+                TaintTracker._c798_value_is_identifier_nameplate(bad_val, bad_name),
+                f"expected nameplate=False for {bad_name}={bad_val!r}",
+            )
+
+
+class TestCWE601ReferrerFallbackTaintProof(unittest.TestCase):
+    def test_referrer_fallback_is_high_taint_proof_and_kept(self):
+        import tempfile
+        from pathlib import Path
+        import cli
+        from ast_scanner import TaintTracker
+
+        src = "\n".join([
+            'from flask import Flask, request, redirect, url_for, make_response',
+            'app = Flask(__name__)',
+            '@app.route("/a")',
+            'def a():',
+            '    return redirect(request.referrer or url_for("index"))',
+            '@app.route("/b")',
+            'def b():',
+            '    return make_response(redirect(request.referrer or "/"))',
+            '@app.route("/c")',
+            'def c():',
+            '    return redirect(url_for("index"))',
+            '@app.route("/d")',
+            'def d():',
+            '    return redirect("/")',
+            '@app.route("/e")',
+            'def e():',
+            '    target = request.referrer or url_for("index")',
+            '    if is_safe_url(target):',
+            '        return redirect(target)',
+            '    return redirect(url_for("index"))',
+            '@app.route("/f")',
+            'def f():',
+            '    target = request.referrer or "/"',
+            '    if url_has_allowed_host_and_scheme(target, allowed_hosts={"example.com"}):',
+            '        return redirect(target)',
+            '    return redirect("/")',
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / "redir_app.py"
+            fp.write_text(src, encoding="utf-8")
+            tr = TaintTracker(files={str(fp): src}, audit_all=False)
+            _, _, edges = tr.analyze()
+            by_line = {
+                row["line"]: row
+                for row in cli._findings_for(tr, edges)
+                if row["cwe"] == "CWE-601"
+            }
+        for bad_ln in (5, 8):
+            self.assertIn(bad_ln, by_line)
+            row = by_line[bad_ln]
+            self.assertEqual(row["confidence"], "HIGH")
+            self.assertEqual(row["proof_kind"], "TAINT_PROOF")
+            self.assertTrue(cli._clean_default_keep(row))
+        for safe_ln in (11, 14, 19, 20, 25, 26):
+            self.assertNotIn(safe_ln, by_line)
+
+
 if __name__ == "__main__":
     unittest.main()
